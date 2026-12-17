@@ -2,7 +2,7 @@
 
 # Pro 技术说明
 
-**简体中文** · [English](technical-notes.en.md) · [日本語](technical-notes.ja.md) · [项目首页](../README.md)
+**简体中文** · [English](technical-notes.en.md) · [日本語](technical-notes.ja.md) · [项目首页](../README_ZH.md)
 
 [源码](#source-map) · [驱动](#driver) · [显示与游戏](#display) · [语音与智能体](#voice-agent) · [通信](#transport) · [独立实验](#vision-audio) · [状态与证据](#implementation-status)
 

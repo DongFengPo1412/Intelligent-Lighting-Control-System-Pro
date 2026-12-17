@@ -1,7 +1,9 @@
 # Intelligent Lighting Control System — Pro
 
-**2026-11-11 Pro v2.3.1 终极大师冻结版（Master Frozen Release）：**  
-ESP32-S3 生产固件已完成全系统终极工程审计、缺陷闭环、单元与集成测试（2,090+ 项测试 100% 通过），并成功烧录至 COM9 开发板通过回读逐字节 SHA-256 校验，**固件正式彻底冻结**。所有硬件光影渲染、100合1街机、I2S音频、WiFi UDP/TCP、四态会话仲裁与通用 16×16 画布协议均已就绪。Jetson 组员可直接基于纯 Python 独立开发视觉模型与原创像素动画，**后续无需重新烧录 ESP32**。  
+**2026 年 11 月系统验证记录。** 11 月 5 日的灯板检查与 APK 2.0.4 构建属于早期里程碑。后续报告记录了 ESP32-S3、PC 与 Android 上的部分灯效、语音音频、相机互动、街机控制和画布实测。结果适用于报告中的版本和设备，Jetson UART 不在验收范围内。仓库最新提交为六章节拍摄脚本。[实机验收记录](docs/PRO_FULL_HARDWARE_ACCEPTANCE.md) · [演示脚本](docs/PRO_BILIBILI_VIDEO_SCRIPT.md)。
+
+**2026-11-11 Pro v2.3.1 固件里程碑：**
+该版本的生产固件已完成当次软件审计、烧录与 SHA-256 回读校验。后续版本及硬件验证范围见上方记录。
 [全系统终审报告](docs/PRO_MASTER_FINAL_AUDIT.md) · [缺陷闭环报告](docs/PRO_MASTER_DEFECT_CLOSURE.md) · [51项主验收矩阵](docs/PRO_MASTER_ACCEPTANCE_MATRIX.csv) · [性能与时序报告](docs/PRO_MASTER_PERFORMANCE_REPORT.md) · [UI/UX审计](docs/PRO_MASTER_UI_UX_AUDIT.md) · [正式发布清册](docs/PRO_MASTER_RELEASE.md) · [组员交接指南](docs/PRO_MASTER_HANDOFF.md)。
 
 **2026-11-05 整机软件收尾审计：** 采用[明确验证的兼容运行配置](docs/PRO_HARDWARE_READINESS.md)后，可进入经授权的首次受控上板验证。默认本机GPU/cuDNN语音仍有失败；兼容配置为CPU ASR、禁用cuDNN的CUDA TTS及隔离依赖覆盖。已修复APK基础灯控断链与启动假健康。不是实机/最终品质验收，不承诺中阶延迟。[最终需求](docs/PRO_FINAL_REQUIREMENTS_BASELINE.md) · [51项审计](docs/PRO_FINAL_FEATURE_AUDIT.md)。小游戏保持100注册/56成功路径，其余非阻断品质项列P2。

@@ -1,6 +1,6 @@
 # 高阶功能实现与运行接口
 
-**简体中文** · [English](PRO_FEATURES.en.md) · [日本語](PRO_FEATURES.ja.md) · [项目首页](../README.md)
+**简体中文** · [English](PRO_FEATURES.en.md) · [日本語](PRO_FEATURES.ja.md) · [项目首页](../README_ZH.md)
 
 2026-11-05 收尾基线：[最终需求与来源](PRO_FINAL_REQUIREMENTS_BASELINE.md)、[逐项软件审计](PRO_FINAL_FEATURE_AUDIT.md)、[首次上板条件与兼容运行配置](PRO_HARDWARE_READINESS.md)。下方2026-10-25内容保留其历史范围，不能代替最新验收或宣称已上板。正常音频默认已改为Wi-Fi，USB仅显式诊断。
 

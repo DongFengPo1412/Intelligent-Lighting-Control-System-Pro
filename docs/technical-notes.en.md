@@ -2,7 +2,7 @@
 
 # Pro technical notes
 
-[简体中文](technical-notes.zh-CN.md) · **English** · [日本語](technical-notes.ja.md) · [Project overview](../README_EN.md)
+[简体中文](technical-notes.zh-CN.md) · **English** · [日本語](technical-notes.ja.md) · [Project overview](../README.md)
 
 [Source](#source-map) · [Driver](#driver) · [Display and games](#display) · [Voice/agent](#voice-agent) · [Transport](#transport) · [Independent programs](#vision-audio) · [Status/evidence](#implementation-status)
 

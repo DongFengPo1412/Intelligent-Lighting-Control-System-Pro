@@ -2,7 +2,7 @@
 
 2026-11-05: use the [final requirements and audit](PRO_FINAL_FEATURE_AUDIT.md) and [explicit compatible deployment profile](PRO_HARDWARE_READINESS.md). Older sections below are historical; normal PCM now defaults to Wi-Fi and paired v2, not the old v1/USB settings. No current hardware acceptance is claimed.
 
-[简体中文](PRO_FEATURES.md) · **English** · [日本語](PRO_FEATURES.ja.md) · [Overview](../README_EN.md)
+[简体中文](PRO_FEATURES.md) · **English** · [日本語](PRO_FEATURES.ja.md) · [Overview](../README.md)
 
 Implementation status as of 2026-10-25: source integration, offline checks and build evidence, with limited board communication, audio, gesture and music-following acceptance. **Full-system hardware acceptance remains incomplete.** Each test applies only to its recorded version and conditions; see the [board records](hardware-checks-20261023.en.md).
 

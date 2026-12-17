@@ -2,7 +2,7 @@
 
 # Pro 部署与操作
 
-**简体中文** · [English](setup.en.md) · [日本語](setup.ja.md) · [项目首页](../README.md)
+**简体中文** · [English](setup.en.md) · [日本語](setup.ja.md) · [项目首页](../README_ZH.md)
 
 [结构](#structure) · [硬件](#hardware) · [固件](#firmware) · [PC与模型](#pc) · [运行](#operation) · [检查与排查](#verification)
 
