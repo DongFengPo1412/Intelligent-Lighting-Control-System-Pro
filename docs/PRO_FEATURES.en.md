@@ -1,6 +1,6 @@
 # Pro implementation and deployment
 
-2026-11-05: use the [final requirements and audit](PRO_FINAL_FEATURE_AUDIT.md) and [explicit compatible deployment profile](PRO_HARDWARE_READINESS.md). Older sections below are historical; normal PCM now defaults to Wi-Fi and paired v2, not the old v1/USB settings. No current hardware acceptance is claimed.
+2026-11-05: use the [final requirements and audit](PRO_FINAL_FEATURE_AUDIT.md) and [explicit compatible deployment profile](PRO_HARDWARE_READINESS.md). Dated checks apply to the versions tested. See the [later ESP32-S3, PC and Android results](PRO_FULL_HARDWARE_ACCEPTANCE.md).
 
 [简体中文](PRO_FEATURES.md) · **English** · [日本語](PRO_FEATURES.ja.md) · [Overview](../README.md)
 
@@ -18,18 +18,18 @@ The [historical SRS](HIGH_STAGE_SYSTEM_SPEC_18.md) is a design reference, not a 
 | 4 Effects | Existing modes 0–25, with 18 unused; configurable wiring for one 16×16 panel | Not a claim of frame-by-frame identity with Mid. |
 | 5 Local LLM | Ollama, `Modelfile.kurisu`, validated semantic plans | Qwen2.5-based configuration, not newly trained model research. |
 | 6 Memory | SQLite facts/preferences/conversation, document chunks, deletable RAG | Default lexical hash vectors; optional local embeddings. Not Mem0. |
-| 7 Conversation/MCP/XiaoZhi | Continuous turns, HTTP/WS MCP, separate v1 Opus adapter; optional Wi-Fi duplex/reference echo processing/interruption | Wake detection stays on the PC, not board WakeNet. Duplex has no acoustic acceptance. |
+| 7 Conversation/MCP/XiaoZhi | Continuous turns, HTTP/WS MCP, separate v1 Opus adapter; optional Wi-Fi duplex/reference echo processing/interruption | Wake detection stays on the PC, not board WakeNet. [Hardware tests](PRO_HARDWARE_FINAL_TEST_PLAN.md) cover selected interruption scenarios only. |
 | 8 Countdown | Dedicated 1–86400-second command, pixel progress, completion animation and asynchronous cue | Not granular physics; actual timing/audio require measurement. |
 | 9 Worldline | Mode 28: rolling digits settle at `1.048596`, decimal point and cue sequence | A fictional display effect, not an instrument; cues are not sampled electrical sounds. |
 | 10 Hand sandbox | Shared camera, 21 landmarks, pinch/grab/throw, relative-z input, gravity/bounce/ripples | Monocular relative depth, not calibrated metric 3D; no >60 FPS measurement. |
 | 11 Gaze/head pose | Iris ratios, nine-point affine calibration, approximate solvePnP | Calibration fit error is not independent gaze accuracy; approximate intrinsics. |
 | 12 Expression cues | EAR/PERCLOS, mouth/brow geometry, fatigue/frown hints, smile celebration | Heuristic interaction cues, not psychological or medical classifiers. |
 | 13 Pet lifecycle | Idle/closed-eye/mouth frames, night/rest/presence/fatigue context | Existing user palette overrides retained; mouth animation is not phoneme synchronization. |
-| 14 Wireless music | TCP PCM, local catalog/search, web/voice requests, previous/next, shuffle/repeat, uploads/direct URLs | 16 kHz mono PCM16, separate music gain 0.25; original-source losslessness is not claimed. See the [library guide](LOCAL_MUSIC.en.md). |
+| 14 Wireless music | TCP PCM, local catalog/search, web/voice requests, previous/next, shuffle/repeat, uploads/direct URLs | 16 kHz mono PCM16, default music gain 0.20; original-source losslessness is not claimed. See the [library guide](LOCAL_MUSIC.en.md). |
 | 15 MIR music halo | 1024-point FFT, 16 logarithmic bands, RMS, spectral flux, onset and beat phase drive concentric square rings; optional 16-column spectrum | Stale-input decay and heuristic rhythm estimation. Band distribution is not separate fundamental-frequency extraction from polyphonic songs; no song-library accuracy or objective audiovisual latency result. |
 | 16 Motion games | Dwell/debounce hand or calibrated-gaze controls for Snake/Tetris | One camera owner; manual incompatible mode changes pause automatic control. |
 | 17 DDA | Manual 0–1 difficulty and bounded adaptive hints from input intervals/expression cues | Speed floors remain; no demonstrated psychological flow-state result. |
-| 18 Clients/preview | Pixel editor, completed-frame readback, WebGL, configurable Android host/DNS-SD | Optional real C++ WASM preview. Not a calibrated optical twin; Android not installed/tested. |
+| 18 Clients/preview | Pixel editor, completed-frame readback, WebGL, configurable Android host/DNS-SD | Optional real C++ WASM preview. The preview approximates light output. Front-camera input and game controls were tested on an HONOR 90 Pro. |
 
 Native WakeNet, physical sand, original-format lossless music and physical-light simulation differ from the SRS. Source coverage does not establish performance or subjective quality.
 
@@ -46,8 +46,9 @@ The entry remains `pc-agent-vision/web_server.py`. Since 2026-10-25, `/` serves 
 | `KURISU_DATA_DIR` | `%LOCALAPPDATA%/KurisuPro`: memory, faces, gaze calibration and device address; outside Git. |
 | `KURISU_CACHE_DIR` | `~/.codex/cache/tasks/kurisu-runtime-<pid>`: voice cache/diagnostics; explicitly isolate tests. |
 | `KURISU_CONTINUOUS` | `1`: listen again after replies; exit after 10 s idle or a closing phrase. `0` selects a single turn. |
-| `KURISU_AUDIO_TRANSPORT` | Current default `wifi`; `usb` is explicit diagnostics only. Existing board volume/audio processing retained. |
-| `KURISU_BARGE_IN` | Off; `1` with Wi-Fi enables experimental reference-echo processing and wake interruption, still followed by unprompted ASR confirmation. |
+| `KURISU_AUDIO_TRANSPORT` | Current default `wifi`; `usb` is explicit diagnostics only. |
+| `KURISU_MUSIC_GAIN` | Music output gain, default `0.20`, range `(0,5]`. |
+| `KURISU_BARGE_IN` | Off for direct launches. `scripts/start_pro_demo.ps1` defaults to `1` for Wi-Fi echo-reference processing and wake interruption with ASR confirmation. |
 | `KURISU_ECHO_DELAY_MS` | `120`: experimental reference alignment, not a calibrated acoustic delay. |
 | `KURISU_AUTO_MEMORY` | `1`: explicit first-person preferences/names/habits may be saved; `记住：…` saves manually. View/delete/clear through the console; `0` disables automatic extraction. |
 | `KURISU_EMBED_MODEL` | Unset: lexical hashes; an installed Ollama embedding model enables `/api/embed`. Stored records are re-embedded when the representation changes. |
@@ -87,7 +88,7 @@ The build uses production Effect/Game/Spectrum/Interaction/Fingertip sources wit
 - Selecting an incompatible mode/countdown pauses automatic switching; re-enable the visual mode to resume. Local LBPH greetings are not secure identity authentication.
 - Face enrollment requires a running camera, a currently detected face and a sample no older than **1 second**. Missing/empty crops and stopped/failed capture invalidate the cache; enrollment uses a detached image under the sample lock. This is an offline-tested freshness guard, not a recognition-accuracy claim.
 - Audio upload/direct links are limited to 20 MiB and 30 minutes. Account/DRM/redirect-dependent music services are not universally supported. Failures appear in status; stopping interrupts playback/feature output.
-- The halo maps low-to-high bands from inner to outer rings, RMS to overall intensity, attacks to expanding pulses, and beat phase to motion. Analysis follows the actual PCM send-start clock and skips stale windows under slow ACKs. `music.analysis` reports command dispatch statistics, not speaker-to-panel optical latency. Playback pauses an active voice listener and restores only the pause it owns.
+- The halo maps low-to-high bands from inner to outer rings, RMS to overall intensity, attacks to expanding pulses, and beat phase to motion. Analysis follows the actual PCM send-start clock and skips stale windows under slow ACKs. `music.analysis` reports command dispatch statistics, not speaker-to-panel optical latency. Playback suspends normal listening. Wi-Fi music can still monitor wake words when enabled and both KWS and ASR are ready.
 - DDA input intervals and facial geometry are hints. Adaptive control can be disabled and difficulty set manually; existing game rules/results remain.
 
 ## Protocols
@@ -122,7 +123,7 @@ Tools include existing lighting/volume/countdown, `self.matrix.set_canvas/get_fr
 
 ### Two different wireless audio paths
 
-**Pro PCM:** `KURISU_AUDIO_TRANSPORT=wifi`, S3 TCP 8889; `KAP1 + kind(u8) + length(u16BE)`, at most 2048 payload bytes, PCM16LE/16000/mono. Kind 4 handshake is `pcm16le/16000/mono/v1`, 1 playback, 2 microphone, 5 heartbeat. Control remains UDP ACK; playback checks I2S sample counts.
+**Pro PCM:** `KURISU_AUDIO_TRANSPORT=wifi`, S3 TCP 8889; `KAP1 + kind(u8) + length(u16BE)`, at most 2048 payload bytes, PCM16LE/16000/mono. Kind 4 sends `pcm16le/16000/mono/v2|<token>` and expects `pcm16le/16000/mono/v2` in reply. Kinds 1, 2 and 5 carry playback, microphone and heartbeat traffic. Control remains UDP ACK; playback checks I2S sample counts.
 
 **Native XiaoZhi Opus:** set `KURISU_XIAOZHI_BRIDGE=1` before launch. Connect the native client to `ws://<PC-IP>:8080/xiaozhi/v1/` with `Protocol-Version: 1`, hello Opus/16000/mono and 20/40/60 ms. It adapts listen/start/stop, abort, STT/LLM/TTS, Opus frames and bidirectional MCP discovery. Do not simultaneously start the Pro PC microphone listener.
 
@@ -146,7 +147,7 @@ Use new output/work paths. The independently test-signed APK does not replace th
 
 Test entries: `tests/test_pro_runtime.py`, `tests/test_controller_validation.py`, `tests/test_face_enrollment.py`, `scripts/test_interaction_regressions.py`, `scripts/test_semantic_control.py`, `tests/test_kurisu_palette.py`, `tests/test_display_engines.py` and renderer `--test`. Set `KURISU_TEST_TMP` to an isolated task cache; optionally set `KURISU_TEST_RENDERER_WASM` for the compiled C++ integration. Do not confuse them with similarly named physical-board scripts.
 
-Remaining measurements include wireless audio interruption/quality, AEC/false barge-in, continuous voice, visual thresholds/independent gaze error, brightness/gamma/cues, FPS/CPU/stack, Android installation/discovery and endurance. Source and simulation do not replace those results.
+The October 25 baseline listed pending checks for wireless audio interruption/quality, AEC/false barge-in, continuous voice, visual thresholds/independent gaze error, brightness/gamma/cues, FPS/CPU/stack, Android installation/discovery and endurance. Source and simulation do not replace those results.
 
 References: [XiaoZhi WebSocket](https://xiaozhi.dev/docs/development/websocket/), [XiaoZhi MCP](https://xiaozhi.dev/docs/development/mcp/protocol/), [Ollama embeddings](https://docs.ollama.com/api/embed), [Android apksigner](https://developer.android.com/tools/apksigner). The locally available XiaoZhi 2.2.4 WebSocket v1 implementation was also consulted.
 

@@ -2,7 +2,7 @@
 
 **简体中文** · [English](PRO_FEATURES.en.md) · [日本語](PRO_FEATURES.ja.md) · [项目首页](../README_ZH.md)
 
-2026-11-05 收尾基线：[最终需求与来源](PRO_FINAL_REQUIREMENTS_BASELINE.md)、[逐项软件审计](PRO_FINAL_FEATURE_AUDIT.md)、[首次上板条件与兼容运行配置](PRO_HARDWARE_READINESS.md)。下方2026-10-25内容保留其历史范围，不能代替最新验收或宣称已上板。正常音频默认已改为Wi-Fi，USB仅显式诊断。
+2026-11-05 收尾基线：[最终需求与来源](PRO_FINAL_REQUIREMENTS_BASELINE.md)、[逐项软件审计](PRO_FINAL_FEATURE_AUDIT.md)、[首次上板条件与兼容运行配置](PRO_HARDWARE_READINESS.md)。下方带日期的检查仅适用于当时版本。后续 ESP32-S3、PC 与 Android 测试见[实机验收记录](PRO_FULL_HARDWARE_ACCEPTANCE.md)。
 
 2026-10-25 实现状态。新增功能完成源码接入、离线检查与构建，并有部分板卡通信、音频、手势及音乐随动验收记录；**全功能实机验收尚未完成**。各项测试只适用于所记录的版本与条件，详见[实机记录](hardware-checks-20261023.zh-CN.md)。
 
@@ -18,18 +18,18 @@
 | 4 经典灯效 | 原 0–25（18 空缺），单块 16×16 可配置走线映射 | 保留现有高阶算法与坐标，不声称和 Mid 每帧相同。 |
 | 5 本地 LLM | `Modelfile.kurisu`、`semantic_control.py`、Ollama | 角色配置基于 Qwen2.5；没有新训练模型或重新评测模型性能。 |
 | 6 人格／长期记忆 | `memory_store.py`、`kurisu_agent.py`；SQLite、偏好记忆、资料分块、RAG | 默认为本地词汇哈希检索；配置 embedding 模型后可用本地语义向量。不是 Mem0 集成。 |
-| 7 对话／MCP／小智 | 连续轮次；MCP HTTP/WS；独立小智 v1 Opus 适配；可选 Wi-Fi 双工／回声参考／打断 | 当前 Pro 固件仍是 **PC 声学唤醒**，没有移植板端 WakeNet。小智原生客户端可连接适配入口；不等于把 Pro 固件换成原生小智。双工路径尚未声学验收。 |
+| 7 对话／MCP／小智 | 连续轮次；MCP HTTP/WS；独立小智 v1 Opus 适配；可选 Wi-Fi 双工／回声参考／打断 | 当前 Pro 固件仍是 **PC 声学唤醒**，没有移植板端 WakeNet。小智原生客户端可连接适配入口；不等于把 Pro 固件换成原生小智。[实机记录](PRO_HARDWARE_FINAL_TEST_PLAN.md)覆盖部分打断场景，声学表现仍需按环境复测。 |
 | 8 倒计时 | 专用 1–86400 秒命令、像素进度、结束动画与异步提示音 | 保留用户此前验收的进度显示；不是物理砂粒仿真。计时精度与提示音需以后实测。 |
 | 9 世界线 | 模式 28：数字滚动后固定 `1.048596`，小数点与提示音序列 | 作品彩蛋，不是真实测量仪；声音是提示音，不是采样电流音效。 |
 | 10 手势沙盒 | `multimodal_hub.py`、`interaction_engine.cc`；21 点、捏合抓取、释放投掷、相对 z 推动、重力反弹和波纹 | 单目相对深度，不是标定的米制 3D。没有 >60 FPS 实测。 |
 | 11 视线／头姿 | 虹膜比值＋九点仿射校准、solvePnP 头姿、瞳孔偏移、离席环境微光 | 头姿内参为近似；训练点拟合误差不是独立视线准确率。 |
 | 12 表情提示 | EAR、PERCLOS、嘴部／眉部几何；疲劳／皱眉提示、暖光关怀、持续微笑烟花 | 启发式互动信号，不是已验证的心理／医疗分类器。 |
 | 13 桌宠生命周期 | 不同的待机／闭眼／口型帧，夜间闭眼、晚间哈欠、缺席与疲劳变暗、时钟上下文 | 原待机配色及用户四格肤色、两格熄灭、裤子同外套的覆盖保留。口型仍非音素同步。 |
-| 14 无线音乐 | TCP 8889 双向 PCM；本地曲库搜索／网页与语音点歌／队列切歌和循环；上传与音频直链 | 统一 16 kHz/PCM16/单声道；歌曲独立电平默认 0.25，原音乐并非无损保留。见[本地曲库指南](LOCAL_MUSIC.md)。 |
+| 14 无线音乐 | TCP 8889 双向 PCM；本地曲库搜索／网页与语音点歌／队列切歌和循环；上传与音频直链 | 统一 16 kHz/PCM16/单声道；歌曲输出默认增益 0.20，原音乐并非无损保留。见[本地曲库指南](LOCAL_MUSIC.md)。 |
 | 15 MIR 音乐光环 | 1024 点 FFT、16 个对数频带、RMS、频谱通量、onset、节拍相位共同驱动同心方形光环；可切换 16 列频谱 | 断流衰减；节奏估计是启发式。频带分布不是复调歌曲的独立基频提取，没有曲库准确率或客观音画延迟测量。 |
 | 16 体感游戏 | 手势／校准视线经停留防抖控制蛇与方块 | 同一摄像头所有者；手动选别的模式会暂停自动接管，重新启用视觉恢复。 |
 | 17 DDA | 手动 0–1 难度、启用／关闭自适应、依据操作间隔和表情提示有界微调 | 蛇／方块速度有下限；不是已证明维持“心流”的研究结果。 |
-| 18 跨端／3D | `/pro.html`、真实帧回读、像素编辑导入导出、原生 WebGL；Android 可配置主机与 DNS-SD 发现 | 可用真实 C++ WASM 引擎离线预览。曝光／光晕是屏幕可视化，不是光学数字孪生或物理漫反射求解。Android 未安装实测。 |
+| 18 跨端／3D | `/pro.html`、真实帧回读、像素编辑导入导出、原生 WebGL；Android 可配置主机与 DNS-SD 发现 | 可用真实 C++ WASM 引擎离线预览。曝光／光晕是屏幕可视化，不是光学数字孪生或物理漫反射求解。已在荣耀 90 Pro 验证前置摄像头与手机手柄。 |
 
 以上是功能层的实现映射。原生板端 WakeNet、物理沙粒、原音乐规格无损和物理光照仿真仍与原 SRS 有差异；不能将这些条款标为原样全部实现。性能与主观体验也不由编译结果推定。
 
@@ -46,11 +46,11 @@ PC 3.10 环境安装 `pc-agent-vision/requirements-pro.txt`。它覆盖控制、
 | `KURISU_DATA_DIR` | `%LOCALAPPDATA%/KurisuPro`；持久记忆、登记人脸、视线校准和设备地址。不是仓库文件。 |
 | `KURISU_CACHE_DIR` | `~/.codex/cache/tasks/kurisu-runtime-<pid>`；语音缓存和诊断。测试时显式使用本次任务缓存。 |
 | `KURISU_CONTINUOUS` | `1`；回复后继续等下一句，空闲 10 秒或明确结束语退出。设 `0` 使用单轮。 |
-| `KURISU_AUDIO_TRANSPORT` | 当前默认 `wifi`；`usb` 仅显式诊断。保留70%板端音量与原处理基线，USB供电不自动选择USB音频。 |
+| `KURISU_AUDIO_TRANSPORT` | 当前默认 `wifi`；`usb` 仅显式诊断。USB 供电不自动选择 USB 音频。 |
 | `KURISU_MUSIC_DIR` | 可选本地曲库路径，覆盖已保存目录，详见[指南](LOCAL_MUSIC.md)。 |
-| `KURISU_MUSIC_GAIN` | 默认 `0.25`，仅衰减歌曲扬声器输出，MIR 与助手音量不变。 |
+| `KURISU_MUSIC_GAIN` | 默认 `0.20`，范围 `(0,5]`，仅调整歌曲扬声器输出。 |
 | `KURISU_MUSIC_WAKE` | 默认 `1`，仅完整语音服务的 Wi-Fi 音乐中保留唤醒监测。 |
-| `KURISU_BARGE_IN` | 默认关闭；`1` 且 Wi-Fi 音频时启用实验性参考回声处理和唤醒打断。KWS 后仍需无提示 ASR 确认。 |
+| `KURISU_BARGE_IN` | 直接启动服务时默认关闭，`scripts/start_pro_demo.ps1` 默认设为 `1`。Wi-Fi 下启用参考回声处理与唤醒打断，仍需 ASR 确认。 |
 | `KURISU_ECHO_DELAY_MS` | `120`；只用于实验性软件回声参考对齐，不代表已标定声学延迟。 |
 | `KURISU_AUTO_MEMORY` | `1`；明确的第一人称称呼／喜好／习惯句可保存为偏好。`记住：…` 手动保存；页面可查看、删单条或清空。设 `0` 关闭自动偏好抽取。 |
 | `KURISU_EMBED_MODEL` | 不设时用词汇哈希；设为已安装的 Ollama embedding 模型后使用 `/api/embed`。切换表示时按记录重新生成向量。 |
@@ -91,7 +91,7 @@ python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086
 - 在页面启用视觉才打开摄像头；默认不启用。先选择游戏 19／21，再选择手势／视线游戏；视线游戏需要九点校准，注视橙色点后按空格采样。改变摄像头索引前先停止。
 - 用户选择其他显示模式／倒计时后，自动视觉切模暂停；重新启用相应视觉功能恢复。人脸登记是本地 LBPH 问候，不是身份安全认证。 登记要求摄像头运行、当前检测到人脸且样本年龄不超过 1 秒；无人／空裁剪／停止／采集失败会失效缓存，并在锁内使用图像副本。6 项离线回归通过，不代表识别精度验证。
 - 上传音频或提供能直接返回音频的 HTTP(S) 地址；最大 20 MiB、最长 30 分钟。并非接入所有需要账户、DRM 或跳转解析的音乐平台。播放和特征发送失败会在状态中显示；停止音乐会中断推送。
-- 音乐光环将低频至高频映射到内外光环，RMS 控制整体强度，瞬态触发中心扩散，节拍相位控制流动。特征使用实际 PCM 发送起点的当前时间窗；网络变慢时跳过过期帧。状态中的 `music.analysis` 是命令发送统计，不是扬声器至灯板的光学延迟。播放期间暂停运行中的语音监听，结束时仅恢复由本次播放暂停的监听。
+- 音乐光环将低频至高频映射到内外光环，RMS 控制整体强度，瞬态触发中心扩散，节拍相位控制流动。特征使用实际 PCM 发送起点的当前时间窗；网络变慢时跳过过期帧。状态中的 `music.analysis` 是命令发送统计，不是扬声器至灯板的光学延迟。播放时暂停常规监听。Wi-Fi 下启用音乐唤醒且 KWS 和 ASR 就绪时，仍可监听唤醒词。
 - DDA 的操作间隔、面部几何只是调节提示；可关闭自适应并手动设置。原有游戏规则和结算保留。
 
 ## 协议
@@ -126,7 +126,7 @@ HTTP `/mcp` 支持 initialize、ping、tools/list、tools/call 和会话删除�
 
 ### 两种无线音频入口
 
-**Pro PCM**：PC 配置 `KURISU_AUDIO_TRANSPORT=wifi`，连接 S3 TCP 8889。帧头 `KAP1 + kind(u8) + length(u16BE)`；负载最多 2048 字节，PCM16LE/16000/mono。kind 4 握手串 `pcm16le/16000/mono/v1`，1 下行音频，2 上行麦克风，5 心跳。控制仍走 UDP ACK，播放结果核对 I2S 采样计数。
+**Pro PCM**：PC 配置 `KURISU_AUDIO_TRANSPORT=wifi`，连接 S3 TCP 8889。帧头 `KAP1 + kind(u8) + length(u16BE)`；负载最多 2048 字节，PCM16LE/16000/mono。kind 4 请求发送 `pcm16le/16000/mono/v2|<token>`，板端确认返回 `pcm16le/16000/mono/v2`。1 为下行音频，2 为上行麦克风，5 为心跳。控制仍走 UDP ACK，播放结果核对 I2S 采样计数。
 
 **原生小智 Opus 适配**：启动前配置 `KURISU_XIAOZHI_BRIDGE=1`，原生客户端连接 `ws://<PC-IP>:8080/xiaozhi/v1/`，`Protocol-Version: 1`，hello 指定 Opus/16000/mono、20/40/60 ms。适配 listen/start/stop、abort、STT/LLM/TTS、Opus 帧和双向 MCP 工具发现。此模式不再同时启动 Pro 的 PC 麦克风监听器，避免两个语音入口争用。
 
@@ -152,7 +152,7 @@ ESP32 构建继续使用 ESP-IDF 5.5.4。正式入口关闭 `PRO_MATRIX_DIAGNOST
 
 测试入口 `tests/test_pro_runtime.py`、`tests/test_controller_validation.py`、`tests/test_face_enrollment.py`、`scripts/test_interaction_regressions.py`、`scripts/test_semantic_control.py`、`tests/test_kurisu_palette.py`、`tests/test_display_engines.py` 和离线渲染器 `--test`。测试时设置 `KURISU_TEST_TMP` 为独立任务缓存；可用 `KURISU_TEST_RENDERER_WASM` 启用真实 C++ 渲染联通检查。不要运行名称相似的历史上板测试脚本。
 
-需要以后实测的内容包括：无线音频断线／丢包与音质，AEC／误打断，连续语音，视觉阈值和校准独立误差，灯光亮度与 Gamma，提示音，刷新率／CPU／栈余量，Android 安装／服务发现与长时间运行。源代码和模拟器提供实现依据，不替代这些结果。
+2026-10-25 基线中待实测的内容包括无线音频断线／丢包与音质，AEC／误打断，连续语音，视觉阈值和校准独立误差，灯光亮度与 Gamma，提示音，刷新率／CPU／栈余量，Android 安装／服务发现与长时间运行。源代码和模拟器提供实现依据，不替代这些结果。
 
 协议参考：[小智 WebSocket](https://xiaozhi.dev/docs/development/websocket/)、[小智 MCP](https://xiaozhi.dev/docs/development/mcp/protocol/)、[Ollama embeddings](https://docs.ollama.com/api/embed)、[Android apksigner](https://developer.android.com/tools/apksigner)。同时参考了本机小智 2.2.4 的 WebSocket v1 实现。
 

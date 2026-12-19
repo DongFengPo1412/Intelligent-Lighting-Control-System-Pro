@@ -1,6 +1,6 @@
 # Intelligent Lighting Control System — Pro
 
-**2026 年 11 月系统验证记录。** 11 月 5 日的灯板检查与 APK 2.0.4 构建属于早期里程碑。后续报告记录了 ESP32-S3、PC 与 Android 上的部分灯效、语音音频、相机互动、街机控制和画布实测。结果适用于报告中的版本和设备，Jetson UART 不在验收范围内。仓库最新提交为六章节拍摄脚本。[实机验收记录](docs/PRO_FULL_HARDWARE_ACCEPTANCE.md) · [演示脚本](docs/PRO_BILIBILI_VIDEO_SCRIPT.md)。
+**2026 年 11 月系统验证记录。** 11 月 5 日的灯板检查与 APK 2.0.4 构建属于早期里程碑。后续报告记录了 ESP32-S3、PC 与 Android 上的部分灯效、语音音频、相机互动、街机控制和画布实测。结果适用于报告中的版本和设备，Jetson UART 不在验收范围内。11 月 19 日补充了六章演示脚本。[实机验收记录](docs/PRO_FULL_HARDWARE_ACCEPTANCE.md) · [演示脚本](docs/PRO_BILIBILI_VIDEO_SCRIPT.md)。
 
 **2026-11-11 Pro v2.3.1 固件里程碑：**
 该版本的生产固件已完成当次软件审计、烧录与 SHA-256 回读校验。后续版本及硬件验证范围见上方记录。
@@ -31,24 +31,24 @@ PC 本地语音智能体与单颗 ESP32-S3 协同的灯板、红莉栖桌宠和�
 | 模块 | 实现 |
 | --- | --- |
 | 灯板底座 | ESP-IDF RMT DMA、单块16×16映射（当前实测板每行同向，蛇形可选）、显示状态锁、完成帧PWM快照、可选Gamma。 |
-| 语音与语义 | PC声学KWS＋Whisper确认、经过校验的全模式语义计划、Ollama角色对话、GPT-SoVITS中日回复；默认支持回复后继续听取，空闲或结束语退出。 |
+| 语音与语义 | PC 端检测唤醒词，默认用 Whisper 识别语音，也可选 SenseVoice。系统校验控制计划，由 Ollama 生成角色对话、GPT-SoVITS 合成中日语音。空闲超时或说出结束语后退出连续对话。 |
 | 长期记忆 | SQLite持久偏好与对话、资料分块、可删除的RAG；默认词汇检索，可配置本地embedding模型。 |
-| 具身交互 | 统一摄像头入口，指尖追踪、捏合抓投／重力／碰撞波纹、校准视线、近似头姿、离席／疲劳／微笑提示与桌宠昼夜状态。 |
+| 具身交互 | PC 摄像头与 Android 前置摄像头共用视觉处理入口，支持指尖追踪、捏合抓投／重力／碰撞波纹、校准视线、近似头姿、离席／疲劳／微笑提示与桌宠昼夜状态。 |
 | 显示与游戏 | 原有灯效、表情、蛇与方块；数字世界线、计时结束提示、像素画布、MIR流体、环境微光、体感游戏、手动／自适应难度。 |
-| 协议与客户端 | UDP ACK控制、既有USB音频、可选Wi-Fi双向PCM；MCP HTTP/WS、小智v1 Opus适配；像素编辑、PWM回读WebGL预览、Android服务器配置与局域网发现。 |
-| 本地曲库 | 网页／语音点歌、歌名和歌手检索、上一首／下一首、随机与循环；电脑解码后由板载扬声器播放并驱动音乐光环，无需 SD 卡。[使用说明](docs/LOCAL_MUSIC.md)。 |
+| 协议与客户端 | UDP 命令回执、默认双向 Wi-Fi PCM、诊断用 USB 音频、MCP HTTP/WS、小智v1 Opus适配；像素编辑、PWM回读WebGL预览、Android服务器配置与局域网发现。 |
+| 本地曲库 | 网页／语音点歌、歌名和歌手检索、暂停／继续、进度跳转、切歌、随机与循环；电脑解码后由板载扬声器播放并驱动音乐光环，无需 SD 卡。[使用说明](docs/LOCAL_MUSIC.md)。 |
 | 无硬件预览 | 明确标注的模拟服务，可运行从正式C++源码编译的离线WASM引擎。 |
 
 ```mermaid
 flowchart LR
-    Input[Board microphone] -->|USB or optional Wi-Fi PCM| Voice[PC KWS / Whisper]
+    Input[Board microphone] -->|Wi-Fi PCM by default| Voice[PC KWS / ASR]
     Voice --> Agent[Validated plans / persona / persistent memory]
-    Camera[Opt-in PC camera] --> Vision[Shared visual input and arbitration]
+    Camera[PC or Android front camera] --> Vision[Shared visual input and arbitration]
     Web[Web / Android / MCP] --> Agent
     Agent -->|UDP command and ACK| S3[One ESP32-S3]
     Vision -->|UDP command and ACK| S3
     Agent --> TTS[Character speech synthesis]
-    TTS -->|USB or optional Wi-Fi PCM| S3
+    TTS -->|Wi-Fi PCM by default| S3
     Music[Audio file or direct URL] --> MIR[PC decoding and MIR]
     MIR --> S3
     S3 --> Matrix[16x16 WS2812B / games / pet]
@@ -56,7 +56,7 @@ flowchart LR
     S3 -->|Completed frame| Preview[WebGL preview]
 ```
 
-直接模式为0–31、排除18和25；25必须传倒计时时长。26–31分别为指尖、光球、世界线、画布、音乐流体和环境微光。桌宠原待机配色及用户指定局部覆盖保留。
+PC 直接模式为0–31、排除18和25；25必须传倒计时时长。26–31分别为指尖、光球、世界线、画布、音乐流体和环境微光。PC 将 19 和 21 分别转到 33 号和 41 号卡带。街机会话内部使用模式 32，已注册 [101 款卡带](docs/ARCADE_101_MICROLIGHT_INTEGRATION.md)。桌宠原待机配色及用户指定局部覆盖保留。
 
 ## 运行与验证
 

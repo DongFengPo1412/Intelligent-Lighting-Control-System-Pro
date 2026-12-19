@@ -2,7 +2,9 @@
 
 There is one frontend source: `../pc-agent-vision/web_app/`. `build_apk.py` copies it into the APK at build time; do not maintain another `assets/www` source tree. `/pro.html` is a compatibility redirect to `/`.
 
-The native host provides saved server selection, DNS-SD discovery, system insets, explicit file selection and canvas export. The packaged page also supports paired, asynchronous direct UDP arcade control of the 13 registered ESP32 Target IDs without a PC. This is a separate mode from the PC Web connection; no automatic simulator fallback is used. Voice and camera processing remain on the PC / ESP32, and the app requests no phone camera or microphone permission. See [Phase A pairing and validation limits](../docs/PHASE_A_NETWORK.md).
+The native host provides saved server selection, DNS-SD discovery, system insets, explicit file selection and canvas export. Paired direct UDP mode controls the ESP32 arcade without a PC. The Android client accepts game IDs 1–101. See [Phase A pairing](../docs/PHASE_A_NETWORK.md) for the original setup and [cartridge 101](../docs/ARCADE_101_MICROLIGHT_INTEGRATION.md) for the later expansion.
+
+In PC-connected mode, the app can preview the PC camera or request `CAMERA` permission to send front-camera JPEG frames to the PC for processing. Voice input uses the board microphone. The app does not request `RECORD_AUDIO`. [Hardware test record](../docs/PRO_FULL_HARDWARE_ACCEPTANCE.md).
 
 Build a debug APK outside the repository:
 

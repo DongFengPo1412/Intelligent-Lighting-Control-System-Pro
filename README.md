@@ -1,6 +1,6 @@
 # Intelligent Lighting Control System — Pro
 
-**November 2026 system records.** The November 5 panel checks and APK 2.0.4 build are earlier milestones. The later acceptance report records selected ESP32-S3, PC and Android checks for lighting, voice and audio, camera interaction, arcade controls and the canvas. Its scope covers the tested versions and excludes Jetson UART. The latest repository entry is a six-part filming plan. [Hardware acceptance record](docs/PRO_FULL_HARDWARE_ACCEPTANCE.md) · [Demo script](docs/PRO_BILIBILI_VIDEO_SCRIPT.md).
+**November 2026 system records.** The November 5 panel checks and APK 2.0.4 build are earlier milestones. The later acceptance report records selected ESP32-S3, PC and Android checks for lighting, voice and audio, camera interaction, arcade controls and the canvas. Its scope covers the tested versions and excludes Jetson UART. A six-part demo script was added on November 19. [Hardware acceptance record](docs/PRO_FULL_HARDWARE_ACCEPTANCE.md) · [Demo script](docs/PRO_BILIBILI_VIDEO_SCRIPT.md).
 
 **2026-11-05 board-first closure:** firmware `pro-final-46065a9fd1da` was authorized for an App-only update, independently read back, and booted successfully. Before first boot, all Flash outside the approved App sectors matched pre-write checksums. Four USB queries produced one correlated JSON each;40 paired Wi-Fi status/frame reads passed with no retries. The owner confirmed the physical panel remained uniformly deep blue at brightness20. These are limited first-group results, not full-system acceptance. APK2.0.4 is built but **not installed**; phone, games, audio and remaining system acceptance are pending. [Hardware evidence](docs/PRO_BOARD_ACCEPTANCE.md) · [Software closure](docs/PRO_FINAL_CLOSURE.md) · [Asset provenance](docs/PRO_UI_ASSET_AUDIT.md).
 
@@ -31,24 +31,24 @@ A local PC voice agent and one ESP32-S3 drive a 16×16 light matrix, a Kurisu pi
 | Area | Implementation |
 | --- | --- |
 | Firmware | Native RMT DMA, single 16×16 panel addressing (straight rows on the currently measured panel; serpentine optional), shared display lock, completed PWM frame snapshots and optional gamma. |
-| Voice and agent | PC acoustic KWS plus Whisper confirmation, validated semantic plans for the mode catalog, local Ollama persona and bilingual GPT-SoVITS replies. Continuous turns end on idle timeout or an explicit closing phrase. |
+| Voice and agent | PC keyword spotting and speech recognition (Whisper by default, SenseVoice optional), validated control plans, local Ollama dialogue and bilingual GPT-SoVITS replies. Continuous turns end on idle timeout or an explicit closing phrase. |
 | Memory | Persistent SQLite facts, preferences, conversation and chunked reference documents; deletable RAG with lexical vectors or a configured local embedding model. |
-| Vision | One camera owner, fingertip tracking, pinch/throw physics, calibrated gaze, approximate head pose, presence/fatigue/smile cues and pet life states. |
-| Local music | Search the PC library and request songs by web/voice, with previous/next, shuffle/repeat, board speaker playback and the music halo. No SD card required. [Guide](docs/LOCAL_MUSIC.en.md). |
+| Vision | Shared input from a PC camera or Android front camera, fingertip tracking, pinch/throw physics, calibrated gaze, approximate head pose, presence/fatigue/smile cues and pet life states. |
+| Local music | Search the PC library by web or voice. Pause, resume, seek, skip, shuffle or repeat songs while the board plays audio and displays the music halo. No SD card required. [Guide](docs/LOCAL_MUSIC.en.md). |
 | Interaction | Existing effects and games, worldline digits, countdown completion signal, pixel canvas, MIR wave field, ambient mode, gesture/gaze games and bounded manual/adaptive difficulty. |
-| Protocols and UI | UDP ACK control; existing USB audio and optional bidirectional Wi-Fi PCM; MCP HTTP/WS and a separate XiaoZhi v1 Opus adapter; pixel editor, PWM-driven WebGL preview and configurable Android host/DNS-SD discovery. |
+| Protocols and UI | UDP ACK control; bidirectional Wi-Fi PCM by default, USB audio for diagnostics; MCP HTTP/WS and a separate XiaoZhi v1 Opus adapter; pixel editor, PWM-driven WebGL preview and configurable Android host/DNS-SD discovery. |
 | Offline preview | A clearly labelled simulation service can execute the real C++ engines compiled to WASM. |
 
 ```mermaid
 flowchart LR
-    Input[Board microphone] -->|USB or optional Wi-Fi PCM| Voice[PC KWS / Whisper]
+    Input[Board microphone] -->|Wi-Fi PCM by default| Voice[PC KWS / ASR]
     Voice --> Agent[Validated plans / persona / persistent memory]
-    Camera[Opt-in PC camera] --> Vision[Shared visual input and arbitration]
+    Camera[PC or Android front camera] --> Vision[Shared visual input and arbitration]
     Web[Web / Android / MCP] --> Agent
     Agent -->|UDP command and ACK| S3[One ESP32-S3]
     Vision -->|UDP command and ACK| S3
     Agent --> TTS[Character speech synthesis]
-    TTS -->|USB or optional Wi-Fi PCM| S3
+    TTS -->|Wi-Fi PCM by default| S3
     Music[Audio file or direct URL] --> MIR[PC decoding and MIR]
     MIR --> S3
     S3 --> Matrix[16x16 WS2812B / games / pet]
@@ -56,7 +56,7 @@ flowchart LR
     S3 -->|Completed frame| Preview[WebGL preview]
 ```
 
-Direct modes are 0–31 except 18 and 25. Countdown mode 25 requires a duration. New modes 26–31 are fingertip, sandbox, worldline, canvas, music fluid and ambient. The accepted idle pet palette and user pixel overrides are retained.
+The PC accepts direct modes 0–31 except 18 and 25. Countdown mode 25 requires a duration. New modes 26–31 are fingertip, sandbox, worldline, canvas, music fluid and ambient. The PC routes 19 and 21 to cartridges 33 and 41. Arcade sessions use mode 32 internally. The catalog lists [101 cartridges](docs/ARCADE_101_MICROLIGHT_INTEGRATION.md). The accepted idle pet palette and user pixel overrides are retained.
 
 ## Run and validation
 

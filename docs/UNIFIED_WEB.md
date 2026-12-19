@@ -8,8 +8,8 @@
 | --- | --- |
 | 概览 | 红莉栖主题欢迎页、实际帧预览、快捷灯效、文字／板载语音对话、亮度与音量 |
 | 灯光 | 全部直接模式、分类、2D／3D 实际帧预览、倒计时、世界线彩蛋、像素草稿与 JSON 导入导出 |
-| 音乐 | 电脑本地曲库、中文歌名／歌手搜索、分页点播、上一首／下一首／停止、顺序／随机、单曲／列表循环、音乐光环／频谱切换、临时上传／直链 |
-| 互动 | 蛇与方块触控手柄、聚焦后的键盘方向键、手动／自适应难度、主动启用的电脑视觉、视线校准与人脸登记 |
+| 音乐 | 电脑本地曲库、中文歌名／歌手搜索、分页点播、暂停／继续、进度跳转、切歌／停止、顺序／随机、单曲／列表循环、音乐光环／频谱切换、临时上传 |
+| 互动 | 街机选单与触控手柄、聚焦后的键盘方向键、手动／自适应难度、手机或电脑摄像头、视线校准与人脸登记 |
 | 设置 | 服务与灯板连接、电脑曲库目录、记忆查看／删除、资料导入、状态诊断与主动播放自检提示 |
 
 桌面采用侧栏；850 CSS 像素及以下采用底部导航，650 及以下主要卡片单列。支持键盘焦点、减少动画偏好和页面缩放。所有字体、图标与插画随项目提供，界面加载不依赖外部字体服务。
@@ -18,15 +18,15 @@
 
 对话灵感按钮只填写输入框，点击发送才执行。实际语音仍由板载麦克风和电脑服务承担。支持 SpeechRecognition 的安全浏览器上下文可额外显示浏览器听写按钮，仅填入文字，由浏览器提供识别服务；Android 外壳不使用此入口，也不请求手机麦克风权限。加载页面不会启动音乐、摄像头或自检声音。
 
-视觉仍使用电脑摄像头，不是手机摄像头；视线校准宜在电脑浏览器上进行。人脸登记会保存电脑本地样本，需用户主动点击。曲库目录也是电脑目录，手机只是遥控器。
+在互动页选择手机前置摄像头或电脑摄像头，点击启用后开始采集。Android 原生相机需获授权，采集的 JPEG 帧交给电脑处理。也可在手机上预览电脑摄像头画面。人脸登记由用户主动触发，样本与曲库保存在电脑端。
 
 ## Android 同源
 
 `android-app/build_apk.py` 在构建时直接复制 `pc-agent-vision/web_app/`，排除历史 APK。旧 `android-app/assets/www` 维护副本已移除，避免修改两套界面。主机选择保存后总是打开 `/`，兼容迁移原有 `/pro.html` 配置。网页连接按钮在 APK 内调用原生连接设置；支持 DNS-SD 发现。
 
-原生外壳处理系统栏／刘海边距、明确的文件选择、像素画布另存为，以及主页面连接失败时的同源离线外壳。离线不表示能控制硬件或独立运行模型。局域网服务需继续运行在电脑上。[构建说明](../android-app/README.md)。
+原生外壳处理系统栏／刘海边距、明确的文件选择、像素画布另存为，以及主页面连接失败时的同源离线外壳。配对后可通过 UDP 直连 ESP32 控制街机。语音、视觉和曲库仍依赖电脑服务。[构建说明](../android-app/README.md)。
 
-Android 15 的系统栏适配参考 [Android 官方 edge-to-edge 文档](https://developer.android.com/develop/ui/views/layout/edge-to-edge)，WebView 行为参考 [Android 官方 WebView 文档](https://developer.android.com/develop/ui/views/layout/webapps/webview)。调试签名 APK 不等于正式发布版，物理手机安装、系统键盘／刘海、服务发现和文件选择尚需在目标手机验收。
+Android 15 的系统栏适配参考 [Android 官方 edge-to-edge 文档](https://developer.android.com/develop/ui/views/layout/edge-to-edge)，WebView 行为参考 [Android 官方 WebView 文档](https://developer.android.com/develop/ui/views/layout/webapps/webview)。调试签名 APK 不等于正式发布版，部分手机功能已有[实机记录](PRO_FULL_HARDWARE_ACCEPTANCE.md)，系统键盘／刘海、服务发现和文件选择需在目标设备上核对。
 
 ## 视觉方向与素材
 
@@ -36,6 +36,6 @@ Android 15 的系统栏适配参考 [Android 官方 edge-to-edge 文档](https:/
 
 > Create one polished transparent-background character illustration asset for a personal Steins;Gate-themed smart lighting controller dashboard. Subject: Makise Kurisu from Steins;Gate, recognizable adult young scientist, long deep auburn red hair with subtle dark red shadows, violet-blue eyes, calm confident slightly curious expression, white collared shirt, vivid red necktie, classic tan brown jacket worn loosely over the shoulders, black shorts only partly visible. Tasteful nonsexual portrait, from head to upper thighs, no cropping of the hair/head, balanced natural anatomy. Three-quarter view slightly turned toward the viewer's left so she can sit on the right side of a website hero and look toward its text. High-quality anime editorial illustration, refined clean linework, restrained cel shading, soft warm amber rim light and burgundy accents, elegant and intelligent rather than cutesy. The character alone, no desk, no laboratory background, no frame, no text, no logo, no interface, no glow cloud, no checkerboard. Genuine transparent background and clean alpha edges. Compact vertical composition, useful as a responsive web hero cutout.
 
-## 本次验证边界
+## 2026-10-25 界面验证记录
 
 已检查 JavaScript 语法、统一入口全部本地资源交付；服务／曲库／交付回归共 46 项，45 项通过，1 项可选 WASM 引擎测试因未配置而跳过。浏览器检查覆盖 320／390／768／1280 像素宽度，五页导航无横向溢出，模拟服务中检查灯效回读、中文曲库检索与点播／停止、倒计时、游戏手柄和像素画布／3D 切换。正式服务上已只读确认设备连接、2236 首曲库和实际灯板帧预览。Android 调试包完成编译、签名及打包资源与网页源的一致性检查。没有以模拟播放代替实际听音验收，没有重新打开摄像头或烧录固件；沿用此前已验收的音频和音乐随动链路。本次前端改动仍需用户在真实手机上确认操作手感。

@@ -1,6 +1,6 @@
 # Intelligent Lighting Control System — Pro
 
-**2026年11月のシステム検証記録。** 11月5日のパネル確認とAPK 2.0.4のビルドは初期の記録です。後続の報告書では、ESP32-S3・PC・Androidでの照明、音声、カメラ連携、ゲーム操作、ピクセルキャンバスの確認結果を記録しています。対象は報告書に記載したバージョンと機器で、Jetson UARTは対象外です。最新の提出物は全6章の撮影台本です。[実機検証記録（中国語）](docs/PRO_FULL_HARDWARE_ACCEPTANCE.md) · [撮影台本（中国語）](docs/PRO_BILIBILI_VIDEO_SCRIPT.md)。
+**2026年11月のシステム検証記録。** 11月5日のパネル確認とAPK 2.0.4のビルドは初期の記録です。後続の報告書では、ESP32-S3・PC・Androidでの照明、音声、カメラ連携、ゲーム操作、ピクセルキャンバスの確認結果を記録しています。対象は報告書に記載したバージョンと機器で、Jetson UARTは対象外です。11月19日に全6章の撮影台本を追加しました。[実機検証記録（中国語）](docs/PRO_FULL_HARDWARE_ACCEPTANCE.md) · [撮影台本（中国語）](docs/PRO_BILIBILI_VIDEO_SCRIPT.md)。
 
 **2026-11-05 Pro最終ソフトウェア監査：** [検証した明示的な実行設定](docs/PRO_HARDWARE_READINESS.md)を使い、承認後の初回実機検証に進めます。標準GPU/cuDNN音声設定の不具合は残り、互換設定はCPU ASR・cuDNN無効のCUDA TTS・分離した依存パッケージです。APK基本操作と起動状態を修正。実機・最終品質・Mid相当の遅延を保証しません。[要求](docs/PRO_FINAL_REQUIREMENTS_BASELINE.md) · [51項目の監査](docs/PRO_FINAL_FEATURE_AUDIT.md)。ゲームは100登録/56成功経路で、残りの改善はP2です。
 
@@ -27,24 +27,24 @@ PCのローカル音声エージェントと1台のESP32-S3による、16×16 LE
 | 機能 | 実装 |
 | --- | --- |
 | 基盤 | RMT DMA、単一16×16パネルの座標変換（現在の実機は各行同方向、蛇行配線も選択可能）、表示状態の共通ロック、完成PWMフレームの取得、任意のGamma変換。 |
-| 音声・対話 | PCでKWS＋Whisper確認、検証付き意味計画、Ollamaのキャラクター設定、GPT-SoVITSの中日応答。応答後も受付を続け、無操作時間または終了句で待機に戻ります。 |
+| 音声・対話 | PCでのキーワード検出、音声認識（既定はWhisper、SenseVoiceも選択可）、制御計画の検証、Ollamaのキャラクター設定、GPT-SoVITSの中日応答。応答後も受付を続け、無操作時間または終了句で待機に戻ります。 |
 | 長期記憶 | SQLiteによる事実・好み・会話の保存、資料分割、削除可能なRAG。既定は語彙検索、ローカルembeddingモデルも設定できます。 |
-| 視覚 | カメラ所有者の統一、指先追跡、つまみ・投擲・反発、校正付き視線、近似頭部姿勢、在席・疲労・微笑の手がかりとペットの生活状態。 |
-| ローカル音楽 | PC曲庫の検索、Web／音声選曲、前後曲・シャッフル・リピート、基板スピーカーと光環。SDカード不要。[ガイド](docs/LOCAL_MUSIC.ja.md)。 |
+| 視覚 | PCカメラまたはAndroidの前面カメラからの入力、指先追跡、つまみ・投擲・反発、校正付き視線、近似頭部姿勢、在席・疲労・微笑の手がかりとペットの生活状態。 |
+| ローカル音楽 | PCの音楽ライブラリ検索、Web／音声での選曲、一時停止・再開・シーク・前後の曲への移動・シャッフル・リピート、基板スピーカーと光環。SDカード不要。[ガイド](docs/LOCAL_MUSIC.ja.md)。 |
 | 表示・ゲーム | 既存効果・ゲーム、世界線数字、終了通知、ピクセル編集、MIR波動、環境光、視線／手振り操作、手動／適応難度。 |
-| 通信・UI | UDP ACK、既存USB音声と任意の双方向Wi-Fi PCM、MCP HTTP/WS、独立した小智v1 Opusアダプター、WebGL、設定可能なAndroid接続先とDNS-SD。 |
+| 通信・UI | UDP ACK、既定の双方向Wi-Fi PCMと診断用USB音声、MCP HTTP/WS、独立した小智v1 Opusアダプター、WebGL、設定可能なAndroid接続先とDNS-SD。 |
 | 実機なしの表示 | 正式C++エンジンをWASM化して動かせる、明示的なシミュレーション環境。 |
 
 ```mermaid
 flowchart LR
-    Input[Board microphone] -->|USB or optional Wi-Fi PCM| Voice[PC KWS / Whisper]
+    Input[Board microphone] -->|Wi-Fi PCM by default| Voice[PC KWS / ASR]
     Voice --> Agent[Validated plans / persona / persistent memory]
-    Camera[Opt-in PC camera] --> Vision[Shared visual input and arbitration]
+    Camera[PC or Android front camera] --> Vision[Shared visual input and arbitration]
     Web[Web / Android / MCP] --> Agent
     Agent -->|UDP command and ACK| S3[One ESP32-S3]
     Vision -->|UDP command and ACK| S3
     Agent --> TTS[Character speech synthesis]
-    TTS -->|USB or optional Wi-Fi PCM| S3
+    TTS -->|Wi-Fi PCM by default| S3
     Music[Audio file or direct URL] --> MIR[PC decoding and MIR]
     MIR --> S3
     S3 --> Matrix[16x16 WS2812B / games / pet]
@@ -52,7 +52,7 @@ flowchart LR
     S3 -->|Completed frame| Preview[WebGL preview]
 ```
 
-直接選べるモードは0〜31（18と25を除く）です。25のタイマーには時間指定が必要です。26〜31は指先、サンドボックス、世界線、キャンバス、音楽流体、環境光です。待機ペットの既存配色とユーザー指定画素を維持しています。
+PCから直接選べるモードは0〜31（18と25を除く）です。25のタイマーには時間指定が必要です。26〜31は指先、サンドボックス、世界線、キャンバス、音楽流体、環境光です。PC側では19と21をそれぞれカートリッジ33と41に割り当てます。アーケードは内部でモード32を使い、[101本のカートリッジ](docs/ARCADE_101_MICROLIGHT_INTEGRATION.md)を登録しています。待機ペットの既存配色とユーザー指定画素を維持しています。
 
 ## 実行と検証
 
