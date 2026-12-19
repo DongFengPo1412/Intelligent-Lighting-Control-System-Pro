@@ -112,6 +112,8 @@ A name plus command can execute immediately; a name alone produces a reply and w
 
 `semantic_control.py` implements effect names, JSON Schema, exact-command routes, explicit numeric-clause parsing, validation, and at most one repair request. Names map to mode numbers in code. Invalid arguments, actions attached to chat, and contradictory timer start/stop are rejected. Competing display requests require clarification; plans contain at most four actions.
 
+Literal timers must resolve to 1–86,400 whole seconds. For example, 一百二十秒 means 120 seconds and 一个半小时 means 5,400 seconds. Invalid durations and cartridge IDs outside 1–101 trigger a clarification.
+
 `kurisu_agent.py` executes only control plans, never tool-looking persona prose, and deduplicates identical tool/argument pairs within a turn. Success depends on board ACK. Conversation keeps roughly twelve recent complete turns in memory, without Mem0, persistent vectors, or long-term memory. `Modelfile.kurisu` adds persona/sampling settings to `qwen2.5:7b`; it is not LLM training.
 
 Although `light_tools.py` uses MCP naming and function schemas, execution is local Python dispatch, without a complete MCP JSON-RPC discovery/session service. The S3 does not run Mid's XiaoZhi client. A board-side bidirectional XiaoZhi/MCP integration is not established.

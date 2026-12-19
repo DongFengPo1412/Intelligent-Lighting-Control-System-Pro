@@ -116,7 +116,7 @@ def parse_chinese_number_1_to_100(s: str) -> Optional[int]:
     if not s:
         return None
     s = str(s).strip()
-    if s.isdigit():
+    if s.isdecimal() and len(s) <= 3:
         val = int(s)
         return val if 1 <= val <= 101 else None
     if s in ('一百零一', '一百一', '一百零1'):
@@ -127,7 +127,7 @@ def parse_chinese_number_1_to_100(s: str) -> Optional[int]:
     s = s.replace('两', '二')
     if len(s) == 1 and s in digits and digits[s] > 0:
         return digits[s]
-    if '十' in s:
+    if re.fullmatch(r'[一二三四五六七八九]?十[一二三四五六七八九]?', s):
         parts = s.split('十')
         if len(parts) == 2:
             left, right = parts
@@ -186,7 +186,7 @@ def resolve_arcade_game(query: Any) -> Optional[Tuple[int, str]]:
         return None
 
     # Digits direct lookup
-    if raw.isdigit():
+    if raw.isdecimal() and len(raw) <= 3:
         val = int(raw)
         if 1 <= val <= 101 and val in _CATALOG_CACHE:
             return val, _CATALOG_CACHE[val]["name"]

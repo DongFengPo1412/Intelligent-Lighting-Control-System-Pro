@@ -3,6 +3,7 @@ import json
 import os
 import re
 import threading
+from decimal import Decimal
 from typing import Optional, Tuple, Set
 import urllib.request
 
@@ -323,6 +324,40 @@ _LIGHT_MODE_ALIASES = {
 }
 
 
+def _countdown_seconds(number, unit):
+    """Accept only unambiguous durations that resolve to whole device seconds."""
+    if number == '半':
+        value = Decimal('0.5')
+    elif re.fullmatch(r'\d{1,8}(?:\.\d{1,8})?', number):
+        value = Decimal(number)
+    else:
+        digits = dict(zip('一二三四五六七八九', range(1, 10)))
+        number = number.replace('两', '二')
+        # Separate hundreds to reject ambiguous abbreviations such as 一百二.
+        value = 0
+        if len(number) >= 2 and number[0] in digits and number[1] == '百':
+            value = digits[number[0]] * 100
+            number = number[2:]
+            if len(number) == 2 and number[0] == '零' and number[1] in digits:
+                value += digits[number[1]]
+                number = ''
+            elif number and (len(number) < 2 or number[1] != '十'):
+                return None
+        if number in digits:
+            value += digits[number]
+        elif number:
+            match = re.fullmatch(r'([一二三四五六七八九]?)十([一二三四五六七八九]?)', number)
+            if not match:
+                return None
+            value += 10 * digits.get(match[1], 1) + digits.get(match[2], 0)
+    if unit == '个半小时':
+        if not value or number == '半' or '.' in number:
+            return None
+        value += Decimal('0.5')
+    seconds = value * (3600 if '小时' in unit else 60 if '分' in unit else 1)
+    return int(seconds) if 1 <= seconds <= 86400 and int(seconds) == seconds else None
+
+
 def exact_plan(text):
     """Fast path for an entire literal command; everything else uses semantic planning."""
     compact = re.sub(r'[，,。.!！\s]', '', text)
@@ -397,47 +432,24 @@ def exact_plan(text):
     if re.fullmatch(r'(?:请)?(?:帮我|给我)?(?:停止|结束|关掉|取消|暂停)(?:倒计时|计时|沙漏)(?:吧|一下)?', compact):
         return {'kind': 'control', 'actions': [{'tool': 'stop_countdown', 'value': 0}]}
 
-    # 1.2 Countdown start fast-path
+    # 1.2 Parse before punctuation removal so 1.5 minutes never becomes 15.
     cd_start = re.fullmatch(
         r'(?:请)?(?:帮我|给我)?(?:开始|启动|开启|打开|设定|设置|来个|计时)?(?:倒计时|计时|沙漏)'
-        r'([零一二三四五六七八九十百两\d]+|半)(秒钟|秒|分钟|分|小时|个半小时)?(?:吧|一下)?',
-        compact
+        r'([零一二三四五六七八九十百千万两半点负\d.,，+-]+)(秒钟|秒|分钟|分|小时|个半小时)?(?:吧|一下)?',
+        re.sub(r'\s+', '', text).rstrip('。.!！')
     )
-    if cd_start and not re.search(r'不要|别|不想|不用|不玩|停止|关掉|结束', compact):
-        raw_num, unit = cd_start.group(1), cd_start.group(2) or '秒'
-        sec = None
-        if raw_num == '半':
-            if '分' in unit: sec = 30
-            elif '小时' in unit: sec = 1800
-        else:
-            digits = dict(zip('零一二三四五六七八九', range(10)))
-            if raw_num.isdigit():
-                val = int(raw_num)
-            elif raw_num == '一百':
-                val = 100
-            elif raw_num in digits:
-                val = digits[raw_num]
-            elif '十' in raw_num:
-                parts = raw_num.split('十')
-                tens = digits.get(parts[0], 1) if parts[0] else 1
-                units_d = digits.get(parts[1], 0) if len(parts) > 1 and parts[1] else 0
-                val = tens * 10 + units_d
-            else:
-                val = None
-            if val is not None:
-                if '小时' in unit: sec = val * 3600
-                elif '分' in unit: sec = val * 60
-                else: sec = val
-        if sec is not None:
-            if 1 <= sec <= 86400:
-                return {'kind': 'control', 'actions': [{'tool': 'start_countdown', 'value': sec}]}
+    if cd_start:
+        sec = _countdown_seconds(cd_start[1], cd_start[2] or '秒')
+        if sec is None:
             return {'kind': 'clarify', 'actions': []}
+        return {'kind': 'control', 'actions': [{'tool': 'start_countdown', 'value': sec}]}
 
     # 1.3 Ambiguous countdown without duration
     if re.fullmatch(r'(?:请)?(?:帮我|给我)?(?:开始|启动|开启|打开|进入)?(?:倒计时|计时|沙漏)(?:模式)?(?:吧|一下)?', compact):
         return {'kind': 'clarify', 'actions': []}
 
-    from arcade_catalog import find_arcade_games, resolve_arcade_game, resolve_spoken_arcade_game, RESERVED_LIGHTING_WORDS, _NAME_TO_ID
+    from arcade_catalog import (find_arcade_games, parse_chinese_number_1_to_100, resolve_arcade_game,
+                                resolve_spoken_arcade_game, RESERVED_LIGHTING_WORDS, _NAME_TO_ID)
 
     # 2. Arcade negations, conditions, mixed clauses, and disclaimers
     has_game_intent = bool(re.search(r'(?:小?游戏|街机|卡带)', compact) or find_arcade_games(text) or find_arcade_games(compact))
@@ -486,7 +498,15 @@ def exact_plan(text):
     if game_m:
         candidate = game_m.group(1).strip()
         if not re.search(r'(?:不是|不要|别|但|不过|先不|暂不|吗|呢|\?|？)', candidate):
-            res = resolve_spoken_arcade_game(candidate)
+            numbered = re.fullmatch(r'[#＃第]?([\d零一二三四五六七八九十百千万两]+)[号款关个]?', candidate)
+            if numbered:
+                # Only bare numbers can be titles. Never fuzzy-match an invalid ID.
+                query = candidate if candidate == numbered[1] else parse_chinese_number_1_to_100(numbered[1])
+                res = resolve_arcade_game(query)
+                if not res:
+                    return {'kind': 'clarify', 'actions': []}
+            else:
+                res = resolve_spoken_arcade_game(candidate)
             if res:
                 return {'kind': 'control', 'actions': [{'tool': 'start_game', 'value': res[0]}]}
 
@@ -494,7 +514,7 @@ def exact_plan(text):
     if len(games) == 1 and not has_non_exec_guard and re.match(
         r'^(?:请|麻烦)?(?:帮我|给我)?(?:我想|我要)?(?:玩|完|打开|开启|启动|进入|运行|来一[局盘把]|体验一下)', compact
     ):
-        return {'kind': 'control', 'actions': [{'tool': 'start_game', 'value': games[0]}]}
+        return {'kind': 'control', 'actions': [{'tool': 'start_game', 'value': next(iter(games))}]}
 
     # 7. Direct exact standalone game alias fallback
     if compact not in RESERVED_LIGHTING_WORDS and compact in _NAME_TO_ID:
@@ -602,7 +622,8 @@ class SemanticControl:
             raise InterruptedError("Semantic plan aborted before start")
         compact = re.sub(r'[，,。.!！?？\s]', '', text or '')
         if (
-            re.match(r'^(?:如果|假如|要是|假设).*(?:会怎样|会怎么样|怎么办|什么效果|如何)$', compact)
+            re.fullmatch(r'(?:音量|声音)(?:目前|现在)?(?:很|也很)?正常(?:没有问题|没问题)?', compact)
+            or re.match(r'^(?:如果|假如|要是|假设).*(?:会怎样|会怎么样|怎么办|什么效果|如何)$', compact)
             or re.match(r'^(?:我)?(?:不是|并不是|没|没有|并非)(?:让你|叫你|要你).*', compact)
             or re.fullmatch(r'(?:请)?(?:不要|别|先不要|先别|不想|不用|不准|禁止)(?:打开|开启|开|切到|切换成|换成|调成|变成)?(?:红|蓝|绿|幻彩|霓虹|极光|流星|星空|雨滴|波纹|火焰|代码雨|全屏)?(?:色)?(?:灯光?|灯效|模式|亮灯)', compact)
         ):

@@ -279,7 +279,7 @@ class TestSemanticGamePlan(unittest.TestCase):
 
         zh, ja = describe_action(action)
         self.assertIn("超级马里奥", zh)
-        self.assertIn("超级马里奥", ja)
+        self.assertIn("スーパーマリオ", ja)
 
 
 class TestLightControllerArcadeExecution(unittest.TestCase):

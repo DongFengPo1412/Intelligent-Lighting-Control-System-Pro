@@ -30,7 +30,27 @@ CASES = [
 ]
 
 
+def literal_action(mode):
+    if mode in (19, 21):
+        return {'tool': 'start_game', 'value': {19: 33, 21: 41}[mode]}
+    return {'tool': 'set_light_mode', 'value': mode}
+
+
 class PlanningTests(unittest.TestCase):
+    def test_duration_to_whole_seconds(self):
+        for duration, seconds in [('1.5分钟', 90), ('一百二十秒', 120), ('一个半小时', 5400),
+                                  ('两百零五秒', 205), ('半分钟', 30), ('半小时', 1800),
+                                  ('十一分', 660), ('24小时', 86400), ('1秒', 1)]:
+            self.assertEqual(exact_plan('倒计时' + duration + '。')['actions'],
+                             [{'tool': 'start_countdown', 'value': seconds}], duration)
+
+    def test_unclear_or_invalid_numbers_do_not_execute(self):
+        for duration in ('0秒', '-1分钟', '1.5秒', '24.5小时', '1,5分钟', '一百二秒', '十十秒', '半秒'):
+            self.assertEqual(exact_plan('倒计时' + duration), {'kind': 'clarify', 'actions': []}, duration)
+        for game in ('一百二十', '120', '零', '十十'):
+            self.assertEqual(exact_plan('我想玩' + game + '号游戏'), {'kind': 'clarify', 'actions': []})
+        self.assertEqual(exact_plan('我想玩一百零一号游戏')['actions'], [{'tool': 'start_game', 'value': 101}])
+
     def test_test_feedback_is_chat_even_after_prior_control_turns(self):
         history = [{'role':'user','content':'切换成绿色'},
                    {'role':'assistant','content':'已切换为绿灯。'}]
@@ -76,7 +96,7 @@ class PlanningTests(unittest.TestCase):
         for mode, (name, _, _) in EFFECTS.items():
             if mode == 25:
                 continue
-            self.assertEqual(exact_plan('我想看' + name)['actions'][0]['value'], mode)
+            self.assertEqual(exact_plan('我想看' + name)['actions'], [literal_action(mode)])
 
     def test_invalid_and_ambiguous_plans_never_execute(self):
         for value in (18, 32, -1, True, '2'):
@@ -106,7 +126,7 @@ def live(report):
             elif expected == 25:
                 passed = actions == [{'tool': 'start_countdown', 'value': 180}]
             else:
-                passed = actions == [{'tool': 'set_light_mode', 'value': expected}]
+                passed = actions == [literal_action(expected)]
             item = {'text': text, 'expected_mode': expected, 'plan': plan, 'passed': passed}
         except Exception as error:
             item = {'text': text, 'passed': False, 'error': str(error)}

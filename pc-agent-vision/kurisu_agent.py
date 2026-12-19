@@ -242,7 +242,11 @@ class KurisuAgent:
                         return ''
 
                     if plan['kind'] == 'clarify':
-                        reply = self._finish_reply('请说清想要哪一种灯效；如果是倒计时，也请告诉我时长。\nどの光の効果にするか教えて。カウントダウンなら時間も教えてね。', turn_id=turn_id)
+                        if re.search(r'游戏|街机|卡带|[号款]|[#＃第]\d|玩', user_message):
+                            prompt = '请告诉我游戏名称或 1 到 101 之间的编号。\nゲーム名か、1から101までの番号を教えてね。'
+                        else:
+                            prompt = '请说清想要哪一种灯效；如果是倒计时，也请告诉我时长。\nどの光の効果にするか教えて。カウントダウンなら時間も教えてね。'
+                        reply = self._finish_reply(prompt, turn_id=turn_id)
                     elif plan['kind'] == 'control':
                         zh, ja, facts = [], [], []
                         hw_ok = True
