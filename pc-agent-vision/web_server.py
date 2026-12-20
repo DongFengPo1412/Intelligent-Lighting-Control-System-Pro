@@ -21,7 +21,7 @@ if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
 from kurisu_agent import KurisuAgent
-from light_controller import get_light_controller
+from light_controller import get_light_controller, release_light_controller
 
 # ==========================================
 # 全局状态与实例初始化
@@ -1163,13 +1163,23 @@ async def process_voice_interaction(speech_text: str, turn_id: Optional[int] = N
 async def on_startup(app: web.Application):
     # 先做完整检查；若被拒绝，严禁修改当前 shutting_down 状态
     check_reinit_allowed()
-    global server_loop, listener, HOST_IP, agent, controller, voice, pro_api, shutting_down
+    global server_loop, agent, controller, pro_api, shutting_down
+    controller = get_light_controller(simulate=app['simulate'])
     shutting_down = False
     server_loop = asyncio.get_running_loop()
+    agent = pro_api = None
+    try:
+        await _start_services(app)
+    except BaseException:
+        # aiohttp may skip cleanup handlers when startup fails.
+        await on_cleanup(app)
+        raise
+
+
+async def _start_services(app: web.Application):
+    global listener, HOST_IP, agent, voice, pro_api
     if app['simulate']:
-        from simulator import SimulatedController,SilentVoice
-        import light_controller
-        controller=SimulatedController();light_controller._controller_instance=controller
+        from simulator import SilentVoice
         voice=SilentVoice();agent=KurisuAgent(controller=controller,voice=voice)
         from semantic_control import exact_plan
         class OfflinePlanner:
@@ -1191,8 +1201,7 @@ async def on_startup(app: web.Application):
         else:
             from simulator import SilentVoice
             voice = SilentVoice(enable_translation=True)
-        agent = KurisuAgent(voice=voice)
-        controller = agent.controller; voice = agent.voice
+        agent = KurisuAgent(controller=controller, voice=voice)
     from advanced_api import ProApi
     pro_api=ProApi(controller,agent,voice)
     pro_api.start()
@@ -1483,11 +1492,13 @@ async def on_cleanup(app: web.Application):
 
     # 3. 确认所有使用者（监听器与底层聊天工作）退出后，再关闭记忆数据库和控制器；超时则保留资源、报告未完成
     target_ctrl = controller
+    target_listener = listener
     target_api = pro_api
     target_agent = agent
     target_memory = getattr(agent, 'memory', None) or (pro_api.agent.memory if pro_api and hasattr(pro_api, 'agent') else None)
 
     def _close_shared_resources():
+        global listener
         if 'close_errors' not in cleanup_state:
             cleanup_state['close_errors'] = {}
 
@@ -1527,6 +1538,9 @@ async def on_cleanup(app: web.Application):
         if target_ctrl and hasattr(target_ctrl, 'close'):
             try:
                 target_ctrl.close()
+                release_light_controller(target_ctrl)
+                if listener is target_listener and getattr(listener, 'controller', None) is target_ctrl:
+                    listener = None
                 cleanup_state['controller_closed'] = True
             except Exception as ex:
                 cleanup_state['controller_closed'] = False
@@ -1651,6 +1665,7 @@ def create_app(simulate=False,no_audio=False) -> web.Application:
     app.router.add_post('/api/auth/challenge', auth_challenge)
     app.router.add_get('/api/health', handle_health)
     app.router.add_get('/api/auth/challenge', auth_challenge)
+    simulate = simulate or os.environ.get('KURISU_SIMULATE') == '1'
     app['simulate']=simulate;app['no_audio']=no_audio
     warmup_abort_ev = threading.Event()
     app['warmup_state'] = {

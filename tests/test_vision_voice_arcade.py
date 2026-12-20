@@ -282,6 +282,8 @@ class TestSemanticGamePlan(unittest.TestCase):
         self.assertIn("スーパーマリオ", ja)
 
 
+@patch.dict(os.environ, {"KURISU_AUDIO_TRANSPORT": "wifi"})
+@patch("light_controller.LightController.auto_detect_port", new=lambda self: "TEST")
 class TestLightControllerArcadeExecution(unittest.TestCase):
     """Issue 4: LightController.start_arcade and tool execution with offline handling."""
 

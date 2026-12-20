@@ -438,14 +438,17 @@ class LibraryPlayback:
         self.player.play_file(path, fluid=visual == "fluid")
         with self.state:
             self.generation += 1
-            generation = self.generation
             self.queue, self.cursor = list(ids), cursor
             self.current = self.library.get(track_id)
             self.error, self.candidates = None, []
+        self._watch_end()
+
+    def _watch_end(self):
         worker = self.player.thread
-        threading.Thread(
-            target=self._after_song, args=(worker, generation), daemon=True
-        ).start()
+        if worker:
+            threading.Thread(
+                target=self._after_song, args=(worker, self.generation), daemon=True
+            ).start()
 
     def _after_song(self, worker, generation):
         worker.join()
@@ -456,6 +459,10 @@ class LibraryPlayback:
                 self.error = self.player.error
                 return
             try:
+                # Temporary uploads have no catalog position, even after resume/seek.
+                if not 0 <= self.cursor < len(self.queue):
+                    self._restore_display()
+                    return
                 if self.repeat == "one":
                     index = self.cursor
                 elif self.cursor + 1 < len(self.queue):
@@ -501,13 +508,8 @@ class LibraryPlayback:
             self.player.resume()
             with self.state:
                 self.generation += 1
-                generation = self.generation
                 self.error = None
-            worker = self.player.thread
-            if worker:
-                threading.Thread(
-                    target=self._after_song, args=(worker, generation), daemon=True
-                ).start()
+            self._watch_end()
         return self.status()
 
     def seek(self, position_seconds):
@@ -518,13 +520,9 @@ class LibraryPlayback:
             self.player.seek(position_seconds)
             with self.state:
                 self.generation += 1
-                generation = self.generation
                 self.error = None
-            worker = self.player.thread
-            if was_running and worker:
-                threading.Thread(
-                    target=self._after_song, args=(worker, generation), daemon=True
-                ).start()
+            if was_running:
+                self._watch_end()
         return self.status()
 
     def stop(self, restore=True):
@@ -546,6 +544,7 @@ class LibraryPlayback:
             # Drop the library queue only after decoding and board acceptance.
             self.player.play(raw, fluid)
             self._clear_queue()
+            self._watch_end()
 
     def detach(self, *, restore=False):
         with self.operations:

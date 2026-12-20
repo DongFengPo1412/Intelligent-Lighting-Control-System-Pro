@@ -46,6 +46,19 @@ class ListenerLifecycleTests(unittest.TestCase):
         self.assertLessEqual(start, 260)  # Previously below the 300 RMS floor.
         self.assertLessEqual(continuing, 170)  # Preserve quiet trailing syllables.
 
+    def test_listener_switches_controller_only_after_previous_workers_stop(self):
+        import voice_listener
+
+        old = types.SimpleNamespace(controller=object(), has_live_threads=lambda: True)
+        with patch.object(voice_listener, "_voice_listener_instance", old), \
+             patch.object(voice_listener, "get_light_controller", return_value=object()), \
+             patch.object(voice_listener, "VoiceListener") as constructor:
+            with self.assertRaisesRegex(RuntimeError, "still active"):
+                voice_listener.get_voice_listener()
+            constructor.assert_not_called()
+            old.has_live_threads = lambda: False
+            self.assertIs(voice_listener.get_voice_listener(), constructor.return_value)
+
     def test_soft_wake_gate_still_tracks_louder_background(self):
         listener = self._create_isolated_listener()
         start, continuing = listener._speech_energy_thresholds(500)
@@ -504,6 +517,23 @@ class ListenerLifecycleTests(unittest.TestCase):
     def setUp(self):
         tmp_base = os.environ.get("KURISU_TEST_TMP") or tempfile.gettempdir()
         self.tmp_dir = tempfile.mkdtemp(dir=tmp_base, prefix="lifecycle_test_")
+        # A normal restart now constructs its own controller. Keep these service
+        # tests independent of USB discovery, the LAN and other test instances.
+        for mock in (
+            patch("light_controller._controller_instance", None),
+            patch("light_controller.LightController.auto_detect_port", return_value="TEST"),
+            patch.dict(os.environ, {
+                "KURISU_AUDIO_TRANSPORT": "wifi", "KURISU_SIMULATE": "0", "KURISU_RENDERER_WASM": "",
+            }),
+            patch("web_server.get_local_ip", return_value="127.0.0.1"),
+            patch("wifi_gateway.get_wifi_gateway", return_value=types.SimpleNamespace(
+                board_sta_ip=None, request=lambda _: {"status": "offline"},
+                get_status=lambda: {"wifi_online": False}, is_online=lambda: False,
+                send_command=lambda _: False,
+            )),
+        ):
+            mock.start()
+            self.addCleanup(mock.stop)
         web_server.shutting_down = False
         with web_server.chat_job_lock:
             web_server.active_chat_jobs.clear()
@@ -2496,6 +2526,8 @@ class ListenerLifecycleTests(unittest.TestCase):
     # 7l. 关停结果真实：资源关闭失败时不误报 exit_complete
     # -------------------------------------------------------------
     def test_7l_close_failure_does_not_falsely_report_exit_complete(self):
+        import light_controller
+
         async def run_test():
             web_server.shutting_down = False
             app = web_server.create_app(simulate=True, no_audio=True)
@@ -2519,6 +2551,7 @@ class ListenerLifecycleTests(unittest.TestCase):
             orig_agent = web_server.agent
             orig_listener = web_server.listener
 
+            light_controller._controller_instance = faulty_ctrl
             web_server.controller = faulty_ctrl
             web_server.agent = types.SimpleNamespace(memory=faulty_mem)
             web_server.listener = None
@@ -2537,6 +2570,9 @@ class ListenerLifecycleTests(unittest.TestCase):
                 self.assertIn('memory', cleanup_st.get('close_errors', {}))
                 self.assertIs(cleanup_st.get('retained_resources', {}).get('controller'), faulty_ctrl)
                 self.assertIs(cleanup_st.get('retained_resources', {}).get('memory'), faulty_mem)
+                self.assertIs(light_controller.get_light_controller(), faulty_ctrl)
+                with self.assertRaisesRegex(RuntimeError, "active controller"):
+                    await web_server.on_startup(app)
             finally:
                 web_server.shutting_down = False
                 web_server.controller = orig_ctrl

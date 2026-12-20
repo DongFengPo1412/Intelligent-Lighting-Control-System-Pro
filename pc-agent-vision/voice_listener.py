@@ -1581,6 +1581,10 @@ _voice_listener_instance: Optional[VoiceListener] = None
 
 def get_voice_listener(callback: Optional[Callable[[str], None]] = None) -> VoiceListener:
     global _voice_listener_instance
+    if _voice_listener_instance is not None and _voice_listener_instance.controller is not get_light_controller():
+        if _voice_listener_instance.has_live_threads():
+            raise RuntimeError("Previous voice listener is still active")
+        _voice_listener_instance = None
     if _voice_listener_instance is None:
         _voice_listener_instance = VoiceListener(callback)
     elif callback is not None:

@@ -34,10 +34,10 @@ A local PC voice agent and one ESP32-S3 drive a 16×16 light matrix, a Kurisu pi
 | Voice and agent | PC keyword spotting and speech recognition (Whisper by default, SenseVoice optional), validated control plans, local Ollama dialogue and bilingual GPT-SoVITS replies. Removing the wake word preserves a final question mark, so `助手，下一首？` does not skip a track. Continuous turns end on timeout or an explicit farewell. Questions about ending the conversation, negated farewells and `退出游戏` keep it open. |
 | Memory | Persistent SQLite facts, preferences, conversation and chunked reference documents; deletable RAG with lexical vectors or a configured local embedding model. |
 | Vision | Shared input from a PC camera or Android front camera, fingertip tracking, pinch/throw physics, calibrated gaze, approximate head pose, presence/fatigue/smile cues and pet life states. |
-| Local music | Search the PC library by web or voice. Pause, resume, seek, skip, shuffle or repeat songs while the board plays audio and displays the music halo. Text chat keeps the current track playing on repeated resume requests, phrases such as `不要暂停播放音乐` or `暂停一下？`, option changes and failed searches. Switching back from shuffle restores the playlist order at the current track. Library selections and temporary web uploads share a playback lock. A decode error or rejected music mode preserves the queue and the previous track’s resume position. No SD card required. [Guide](docs/LOCAL_MUSIC.en.md). |
+| Local music | Search the PC library by web or voice. Pause, resume, seek, skip, shuffle or repeat songs while the board plays audio and displays the music halo. Text chat keeps the current track playing on repeated resume requests, phrases such as `不要暂停播放音乐` or `暂停一下？`, option changes and failed searches. Switching back from shuffle restores the playlist order at the current track. Library selections and temporary web uploads share a playback lock. Uploads play once, even after a seek or resume with repeat enabled. At the end, the pet returns only if a music mode is still active. A decode error or rejected music mode preserves the queue and the previous track’s resume position. No SD card required. [Guide](docs/LOCAL_MUSIC.en.md). |
 | Interaction | Existing effects and games, worldline digits, countdown completion signal, pixel canvas, MIR wave field, ambient mode, gesture/gaze games and bounded manual/adaptive difficulty. |
 | Protocols and UI | UDP ACK control; bidirectional Wi-Fi PCM by default, USB audio for diagnostics; MCP HTTP/WS and a separate XiaoZhi v1 Opus adapter; pixel editor, PWM-driven WebGL preview and configurable Android host/DNS-SD discovery. |
-| Offline preview | A clearly labelled simulation service can execute the real C++ engines compiled to WASM. |
+| Offline preview | The preview runs the C++ engines compiled to WASM. After a clean shutdown, restarting the service selects a fresh controller. `KURISU_SIMULATE=1` keeps it in preview mode even without `--simulate`. |
 
 ```mermaid
 flowchart LR
@@ -68,7 +68,9 @@ python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086
 
 Open `http://127.0.0.1:8086/`. This path does not discover hardware, load models, capture sensors or play sound. Full animated simulation requires building the WASM engine and setting `KURISU_RENDERER_WASM`; otherwise only limited static fixtures are provided.
 
-Offline validation covers a complete ESP-IDF build, Python runtime/protocol and voice regressions, real C++ engine tests, real Opus encode/decode, browser simulation checks and Android compilation/signature verification. **Those offline checks involved no device operation. Later board receipts and audio-sample checks are documented separately and do not establish full-system acceptance.** Generated binaries, APKs, logs and models are excluded from commits.
+Static preview tests run separately from WASM frame tests. The [display tests](tests/test_display_engines.py) use local timer and random-number stubs with `ESP_PLATFORM` defined.
+
+Project validation includes a complete ESP-IDF build, Python runtime/protocol and voice regressions, real C++ engine tests, real Opus encode/decode, browser simulation checks and Android compilation/signature verification. **Those offline checks involved no device operation. Later board receipts and audio-sample checks are documented separately and do not establish full-system acceptance.** Generated binaries, APKs, logs and models are excluded from commits.
 
 ## Design differences and attribution
 

@@ -221,6 +221,40 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(self.queue.cursor, 1)
         self.assertIsNone(self.queue.error)
 
+    def test_upload_ends_outside_library_repeat_after_resume_or_seek(self):
+        path = self.root / "upload.wav"
+        sf.write(path, np.zeros(16000), 16000)
+        self.queue.set_options(repeat="one")
+        for control in ("direct", "resume", "seek", "paused_seek"):
+            with self.subTest(control=control):
+                self.queue.play_upload(path.read_bytes(), fluid=control != "seek")
+                if control in ("resume", "paused_seek"):
+                    self.queue.pause()
+                if control in ("seek", "paused_seek"):
+                    self.queue.seek(0.8)
+                if control in ("resume", "paused_seek"):
+                    self.queue.resume()
+                self.wait_idle()
+                self.assertEqual((self.queue.queue, self.queue.cursor), ([], -1))
+                self.assertEqual(self.queue.repeat, "one")
+                self.assertIsNone(self.queue.error)
+
+    def test_upload_end_keeps_later_manual_display(self):
+        # Join the end callback deterministically, including its display check.
+        finished = threading.Event()
+        original = self.queue._after_song
+
+        def finish(*args):
+            original(*args)
+            finished.set()
+
+        with patch.object(self.queue, "_after_song", side_effect=finish):
+            with self.queue.operations:
+                self.queue.play_upload(next(self.music.glob("*.wav")).read_bytes(), fluid=True)
+                self.device.set_mode(1)
+            self.assertTrue(finished.wait(3))
+        self.assertEqual(self.device.mode, 1)
+
     def test_stop_invalidates_pending_auto_next(self):
         self.queue.play(self.library.tracks[0]["id"])
         self.assertTrue(self.device.started.wait(2))

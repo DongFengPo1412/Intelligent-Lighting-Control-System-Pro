@@ -80,7 +80,8 @@ extern "C" int run_tests(){
 '''
     path=out/'tests.cpp';wasm=out/'tests.wasm';path.write_text(cpp,encoding='utf-8')
     env=os.environ.copy();env['TMP']=env['TEMP']=str(out.resolve())
-    subprocess.run([a.clang,'--target=wasm32','-std=c++17','-fno-builtin','-nostdlib','-nostdinc++','--sysroot='+a.sysroot,'-I',str(out),'-Wl,--no-entry','-Wl,--export=run_tests',str(path),'-o',str(wasm)],check=True,env=env)
+    # Select our ESP timer/random stubs, as in scripts/build_offline_renderer.py.
+    subprocess.run([a.clang,'--target=wasm32','-std=c++17','-DESP_PLATFORM','-fno-builtin','-nostdlib','-nostdinc++','--sysroot='+a.sysroot,'-I',str(out),'-Wl,--no-entry','-Wl,--export=run_tests',str(path),'-o',str(wasm)],check=True,env=env)
     js='WebAssembly.instantiate(require("fs").readFileSync(process.argv[1])).then(x=>{let n=x.instance.exports.run_tests();console.log({cases:11,failedCase:n});process.exitCode=n;})'
     subprocess.run([a.node,'-e',js,str(wasm)],check=True)
 

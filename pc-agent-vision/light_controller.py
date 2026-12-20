@@ -704,13 +704,28 @@ class LightController(ProControlMixin):
 
 # 单例导出
 _controller_instance: Optional[LightController] = None
+_controller_lock = threading.Lock()
 
-def get_light_controller() -> LightController:
+
+def get_light_controller(*, simulate: Optional[bool] = None) -> LightController:
+    """Services request a fresh owner. Helpers share the current instance."""
     global _controller_instance
-    if _controller_instance is None:
-        if os.environ.get('KURISU_SIMULATE') == '1':
+    with _controller_lock:
+        if _controller_instance is not None:
+            if simulate is not None:
+                raise RuntimeError("Close the active controller before starting another service")
+            return _controller_instance
+        if simulate or os.environ.get('KURISU_SIMULATE') == '1':
             from simulator import SimulatedController
             _controller_instance = SimulatedController()
         else:
             _controller_instance = LightController()
-    return _controller_instance
+        return _controller_instance
+
+
+def release_light_controller(controller: LightController) -> None:
+    """Forget only the instance whose owner completed shutdown."""
+    global _controller_instance
+    with _controller_lock:
+        if _controller_instance is controller:
+            _controller_instance = None

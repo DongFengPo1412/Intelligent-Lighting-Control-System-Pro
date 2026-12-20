@@ -712,20 +712,25 @@ class F09F10BilingualAndNackTests(unittest.TestCase):
 
                 ctrl = SimulatedController()
                 ctrl.port = "COM9"
-                ctrl.command_result = lambda payload: {"status": "error", "error": "hardware_nack"}
+                self.addCleanup(ctrl.close)
                 agent = KurisuAgent(controller=ctrl, voice=CaptureVoice(), memory=store)
                 # Explicit device NACK on mode command must NOT pretend success
-                reply = agent.chat("帮我打开星空模式", speak=True)
+                with patch("light_tools.get_light_controller", return_value=ctrl), \
+                     patch.object(ctrl, "send_json", return_value=False) as send:
+                    reply = agent.chat("帮我打开星空模式", speak=True)
+                self.assertEqual(send.call_args.args[0]["cmd"], "mode")
                 self.assertTrue(spoken, "NACK/error reply must still be spoken")
                 self.assertNotIn("已切换为星空模式，你可以", reply)
 
                 # Explicit negative non-command ("别开灯") must NOT switch controller on
                 sent_modes = []
                 ctrl2 = SimulatedController()
-                ctrl2.command_result = lambda p: (sent_modes.append(p), {"status": "ok"})[1]
+                self.addCleanup(ctrl2.close)
+                ctrl2.send_json = lambda p: (sent_modes.append(p), True)[1]
                 agent2 = KurisuAgent(controller=ctrl2, voice=CaptureVoice(), memory=store)
                 agent2.semantic.plan = lambda text, ctx=(): {"kind": "chat", "actions": []}
-                agent2.chat("别开灯，我们只是聊聊天", speak=True)
+                with patch("light_tools.get_light_controller", return_value=ctrl2):
+                    agent2.chat("别开灯，我们只是聊聊天", speak=True)
                 self.assertEqual([c for c in sent_modes if c.get("cmd") == "mode"], [])
             finally:
                 store.close()

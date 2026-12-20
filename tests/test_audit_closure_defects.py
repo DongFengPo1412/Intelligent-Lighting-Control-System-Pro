@@ -568,9 +568,9 @@ class TestClosureDefectsRound4(unittest.TestCase):
             dispatched_turns.append((text, turn_id))
         mock_callback.is_async_turn = True
 
-        vl = VoiceListener(callback=mock_callback)
+        with patch("voice_listener.get_light_controller"):
+            vl = VoiceListener(callback=mock_callback)
         vl.is_listening = True
-        vl.controller = MagicMock()
         vl.controller._music_player = None
 
         # 1. Trigger utterance execution

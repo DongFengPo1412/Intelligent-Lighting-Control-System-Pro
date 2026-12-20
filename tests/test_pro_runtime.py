@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "pc-agent-vision"))
 from memory_store import MemoryStore
@@ -478,6 +478,74 @@ class XiaoZhiContracts(unittest.IsolatedAsyncioTestCase):
         await c.close()
 
 
+class ControllerRestartTests(unittest.IsolatedAsyncioTestCase):
+    async def test_environment_preview_skips_device_startup(self):
+        import light_controller
+        import web_server
+        from aiohttp.test_utils import TestClient, TestServer
+
+        with task_directory() as tmp, patch.dict(os.environ, {
+            "KURISU_DATA_DIR": tmp, "KURISU_SIMULATE": "1", "KURISU_MUSIC_DIR": "",
+        }), patch.object(light_controller, "_controller_instance", None), \
+                patch.object(light_controller, "LightController") as constructor, \
+                patch("wifi_gateway.get_wifi_gateway") as gateway:
+            app = web_server.create_app(simulate=False)
+            self.assertTrue(app["simulate"])
+            async with TestClient(TestServer(app)):
+                self.assertIsInstance(web_server.controller, SimulatedController)
+                constructor.assert_not_called()
+                gateway.assert_not_called()
+            self.assertIsNone(light_controller._controller_instance)
+
+    async def test_startup_error_releases_only_the_failed_service_controller(self):
+        import light_controller
+        import web_server
+
+        with patch.object(light_controller, "_controller_instance", None), \
+                patch.object(web_server, "KurisuAgent", side_effect=RuntimeError("agent failed")):
+            app = web_server.create_app(simulate=True)
+            with self.assertRaisesRegex(RuntimeError, "agent failed"):
+                await web_server.on_startup(app)
+            self.assertTrue(app["cleanup_state"]["controller_closed"])
+            self.assertIsNone(light_controller._controller_instance)
+            failed = web_server.controller
+            replacement = light_controller.get_light_controller(simulate=True)
+            try:
+                light_controller.release_light_controller(failed)
+                self.assertIs(light_controller.get_light_controller(), replacement)
+            finally:
+                replacement.close()
+                light_controller.release_light_controller(replacement)
+
+    async def test_simulation_then_normal_start_uses_a_fresh_controller(self):
+        import light_controller
+        import web_server
+        from aiohttp.test_utils import TestClient, TestServer
+
+        with task_directory() as tmp, patch.dict(os.environ, {
+            "KURISU_DATA_DIR": tmp, "KURISU_SIMULATE": "0", "KURISU_MUSIC_DIR": "",
+        }), patch.object(light_controller, "_controller_instance", None), \
+                patch.object(light_controller, "LightController") as constructor, \
+                patch.object(web_server, "get_local_ip", return_value="127.0.0.1"), \
+                patch("wifi_gateway.get_wifi_gateway"), patch("service_discovery.ServiceAdvertisement"), \
+                patch.object(web_server, "background_model_warmup"):
+            constructor.return_value.wait_for_control.return_value = False
+            async with TestClient(TestServer(web_server.create_app(simulate=True, no_audio=True))):
+                preview = web_server.controller
+                self.assertIsInstance(preview, SimulatedController)
+                self.assertIs(light_controller.get_light_controller(), preview)
+                constructor.assert_not_called()
+            self.assertIsNone(light_controller._controller_instance)
+            if preview.renderer:
+                self.assertTrue(preview.renderer.closed)
+            async with TestClient(TestServer(web_server.create_app(simulate=False, no_audio=True))):
+                constructor.assert_called_once_with()
+                self.assertIs(web_server.controller, constructor.return_value)
+                self.assertIs(light_controller.get_light_controller(), web_server.controller)
+            constructor.return_value.close.assert_called_once_with()
+            self.assertIsNone(light_controller._controller_instance)
+
+
 class WebContracts(unittest.IsolatedAsyncioTestCase):
     async def test_unified_entry_delivers_all_local_assets_and_legacy_alias(self):
         from html.parser import HTMLParser
@@ -528,7 +596,10 @@ class WebContracts(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         base_dir = os.environ.get("KURISU_TEST_TMP") or tempfile.gettempdir()
         self.tmp = tempfile.mkdtemp(dir=base_dir)
-        self.env = patch.dict(os.environ, {"KURISU_DATA_DIR": self.tmp, "KURISU_SIMULATE": "1"})
+        # Static frame fixtures are independent of the optional C++ renderer suite.
+        self.env = patch.dict(os.environ, {
+            "KURISU_DATA_DIR": self.tmp, "KURISU_SIMULATE": "1", "KURISU_RENDERER_WASM": "",
+        })
         self.env.start()
         from aiohttp.test_utils import TestClient, TestServer
         import web_server
@@ -663,6 +734,7 @@ class RealtimeClockAndWeatherTests(unittest.TestCase):
                 agent = KurisuAgent(
                     api_base="http://127.0.0.1:11434/v1",
                     model="kurisu",
+                    controller=Mock(port="TEST"),
                     voice=SilentStub(),
                     memory=mem,
                 )
