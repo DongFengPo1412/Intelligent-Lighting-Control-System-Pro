@@ -253,6 +253,10 @@ class MusicPlayer:
             raise ValueError("Music visual must be fluid or spectrum")
         pcm = _decoded_pcm if _decoded_pcm is not None else decode_audio(raw)
         self._stop(keep_paused=True)
+        # The queue still identifies the old song until playback is accepted.
+        # Keep its resume data and cancellation flag intact on transport failure.
+        if not self.controller.set_mode(30 if fluid else 15):
+            raise ConnectionError("Board rejected music mode")
         self._full_pcm = pcm
         self.cancel.clear()
         self._explicit_stop = False
@@ -268,8 +272,6 @@ class MusicPlayer:
             self.controller.playback_started_at = None
         self.analysis_stats = dict(frames=0, skipped_frames=0, max_dispatch_lag_ms=0)
         self.visual_fluid = fluid
-        if not self.controller.set_mode(30 if fluid else 15):
-            raise ConnectionError("Board rejected music mode")
         self.running = True
         listener = getattr(self.controller, "_voice_listener", None)
         if listener and listener.is_listening and hasattr(listener, "prepare_music"):

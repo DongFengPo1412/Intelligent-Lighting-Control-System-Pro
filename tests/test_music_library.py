@@ -431,6 +431,56 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
             pause.assert_called_once_with()
             stop.assert_not_called()
 
+    async def test_rejected_mode_never_publishes_the_requested_track(self):
+        api = self.web_server.pro_api
+        sf.write(self.songs / "A.wav", np.zeros(16000 * 8), 16000)
+        sf.write(self.songs / "B.wav", np.zeros(16000 * 12), 16000)
+        await self.client.post("/api/pro/library", json={"action": "configure", "root": str(self.songs)})
+        ids = {t["title"]: t["id"] for t in api.library.tracks}
+        started = threading.Event()
+        sent = []
+
+        def play_silently(pcm):
+            api.controller.playback_cancel.clear()
+            api.controller.playback_started_at = time.monotonic()
+            sent.append(len(pcm))
+            started.set()
+            return not api.controller.playback_cancel.wait(len(pcm) / 32000)
+
+        async def music(status=200, **body):
+            response = await self.client.post("/api/pro/music", json=body)
+            self.assertEqual(response.status, status)
+
+        with patch.object(api.controller, "play_audio_pcm", side_effect=play_silently):
+            try:
+                with patch.object(api.controller, "set_mode", return_value=False):
+                    await music(503, track_id=ids["B"])
+                self.assertEqual(len(api.music._full_pcm), 0)
+                self.assertFalse(api.playback.current or api.playback.queue)
+                await music(400, action="resume")
+                self.assertFalse(sent)
+                await music(track_id=ids["A"], single=True)
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                await music(action="pause")
+                await music(action="seek", position=2)
+                started.clear()
+                with patch.object(api.controller, "set_mode", return_value=False):
+                    await music(503, track_id=ids["B"], visual="spectrum")
+                self.assertEqual(api.playback.current["id"], ids["A"])
+                self.assertEqual(api.playback.queue, [ids["A"]])
+                self.assertTrue(api.music.paused and api.music.visual_fluid)
+                self.assertEqual((api.music.duration, api.music.position), (8, 2))
+                await music(action="resume")
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                started.clear()
+                await music(track_id=ids["B"], single=True)
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                self.assertEqual(api.playback.current["id"], ids["B"])
+                self.assertEqual(api.playback.queue, [ids["B"]])
+                self.assertEqual(sent, [32000 * seconds for seconds in (8, 6, 12)])
+            finally:
+                await music(action="stop")
+
     async def test_chat_options_keep_the_current_track_running(self):
         api = self.web_server.pro_api
         sf.write(self.songs / "演唱者 - 测试.wav", np.zeros(16000 * 12), 16000)
