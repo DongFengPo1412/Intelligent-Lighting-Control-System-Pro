@@ -334,7 +334,7 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
         api = self.web_server.pro_api
         with patch.object(api.music, "running", True), patch.object(api.playback, "stop") as stop, \
                 patch.object(api.playback, "pause") as pause, patch.object(api.playback, "step") as step:
-            for message in ("下一首？", "暂停？", "“停止音乐”", "现在放的什么歌？"):
+            for message in ("下一首？", "暂停？", "“停止音乐”", "现在放的什么歌？", "下一首，取消一下吧"):
                 result = await self.client.post("/api/chat", json={"message": message})
                 self.assertEqual(result.status, 200)
                 self.assertTrue((await result.json())["reply"])
@@ -345,6 +345,40 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
             self.assertIn("已暂停", (await result.json())["reply"])
             pause.assert_called_once_with()
             stop.assert_not_called()
+
+    async def test_chat_options_keep_the_current_track_running(self):
+        api = self.web_server.pro_api
+        sf.write(self.songs / "演唱者 - 测试.wav", np.zeros(16000 * 12), 16000)
+        await self.client.post("/api/pro/library", json={"action": "configure", "root": str(self.songs)})
+        catalog = await (await self.client.get("/api/pro/library?q=测试")).json()
+        track_id = catalog["items"][0]["id"]
+        started = threading.Event()
+
+        def play_silently(pcm):
+            api.controller.playback_cancel.clear()
+            api.controller.playback_started_at = time.monotonic()
+            started.set()
+            return not api.controller.playback_cancel.wait(len(pcm) / 32000)
+
+        with patch.object(api.controller, "play_audio_pcm", side_effect=play_silently) as output:
+            try:
+                result = await self.client.post("/api/pro/music", json={"track_id": track_id})
+                self.assertEqual(result.status, 200)
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                for message, option, expected in (
+                    ("单曲循环", "repeat", "one"), ("列表循环", "repeat", "all"),
+                    ("取消循环", "repeat", "off"), ("随机播放", "order", "shuffle"),
+                    ("顺序播放", "order", "sequential"),
+                ):
+                    result = await self.client.post("/api/chat", json={"message": message})
+                    self.assertEqual(result.status, 200)
+                    self.assertEqual(getattr(api.playback, option), expected)
+                    self.assertTrue(api.music.running, message)
+                    self.assertFalse(api.music.paused)
+                    self.assertEqual(api.playback.current["id"], track_id)
+                    output.assert_called_once()
+            finally:
+                await self.client.post("/api/pro/music", json={"stop": True})
 
     async def test_malformed_commands_and_root_are_rejected(self):
         for url, payload in (

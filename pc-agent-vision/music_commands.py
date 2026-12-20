@@ -79,9 +79,10 @@ def parse_music_request(text, *, include_mentions=False):
         return dict(action="status")
     quoted = text.startswith(("“", "‘", '"', "'", "「", "『", "《"))
     question = bool(re.search(r"[？?]|(?:吗|呢)$", text))
-    withdrawn = bool(re.search(r"(?:取消|算了|撤销)(?:吧|了)?$", text))
+    withdrawal = r"(?:取消|算了|撤销)(?:一下)?(?:吧|了|啊|呀|啦)?"
+    withdrawn = bool(re.search(withdrawal + "$", compact))
     if quoted or question or withdrawn:
-        verb = re.sub(r"(?:吗|呢|取消|算了|撤销)(?:吧|了)?$", "", compact)
+        verb = re.sub(rf"(?:吗|呢|{withdrawal})$", "", compact)
         if include_mentions and (verb in controls or re.match(r"^(?:播放|点播|放一首|我想听)", verb)):
             return dict(action="mention")
         return None
@@ -165,7 +166,8 @@ class MusicCommands:
                         "repeat_one": "已设置单曲循环。",
                         "repeat_all": "已设置列表循环。",
                         "repeat_off": "已取消循环，按列表顺序播放到末尾。",
-                    }[action]
+                    }[action],
+                    speak=not self.playback.player.running,
                 )
             if action in ("shuffle", "sequential"):
                 self.playback.set_options(

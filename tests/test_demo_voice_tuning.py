@@ -118,13 +118,22 @@ class SpokenCommandTests(unittest.TestCase):
         agent.semantic.is_farewell = Mock(return_value=False)
         return agent
 
+    def test_planner_cannot_turn_a_question_into_a_device_change(self):
+        from semantic_control import validate_plan
+        for text, tool in (("打开红灯？", "set_light_mode"), ("打开1号游戏?", "start_game")):
+            plan = {"kind": "control", "actions": [{"tool": tool, "value": 1}]}
+            self.assertFalse(validate_plan(plan, user_text=text)["actions"])
+        query = {"kind": "control", "actions": [{"tool": "get_device_status", "value": 0}]}
+        self.assertEqual(validate_plan(query, user_text="设备状态？"), query)
+
     def test_retracted_game_commands_do_not_reach_the_device(self):
         from semantic_control import validate_plan
         agent = self.make_agent()
         agent._converse = Mock(return_value='ok')
         with patch("kurisu_agent.execute_tool", return_value={"status": "ok"}) as execute:
             for text in ("启动1号游戏，取消", "启动1号游戏，算了", "我想玩第三款游戏，取消",
-                         "启动1号游戏取消吧", "打开贪吃蛇，算了。"):
+                         "启动1号游戏取消吧", "打开贪吃蛇，算了。", "启动1号游戏，取消一下",
+                         "打开贪吃蛇取消一下吧！", "启动1号游戏，撤销一下"):
                 with self.subTest(text=text):
                     agent.chat(text, speak=False)
                     for tool, value, argument in (("start_game", 1, "game"), ("set_light_mode", 19, "mode")):

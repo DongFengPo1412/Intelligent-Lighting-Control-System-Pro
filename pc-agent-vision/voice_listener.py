@@ -320,7 +320,8 @@ class VoiceListener:
         match = re.match(r'^(?:你好[，, ]*)?(牧濑红莉栖|克里斯蒂娜|红莉栖|克里斯|助手)(?:[，,。！!？?\s]*\1)*(?:[，,。！!？?\s]*)', text.strip())
         if not match:
             return False, ''
-        remaining = text.strip()[match.end():].strip('，,。！!？? ')
+        # A trailing question mark distinguishes e.g. 下一首？ from a skip request.
+        remaining = text.strip()[match.end():].rstrip('，,。！! ')
         # Words discussing an assistant are not direct address.
         if remaining.startswith(('是什么', '的', '这个词', '这两个字', '不是', '怎么写', '什么意思')):
             return False, ''

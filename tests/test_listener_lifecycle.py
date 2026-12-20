@@ -216,15 +216,18 @@ class ListenerLifecycleTests(unittest.TestCase):
 
     def test_wake_with_attached_question_acknowledges_before_dispatch_in_both_states(self):
         for awake in (False, True):
-            listener = self._create_isolated_listener()
-            listener.is_awake = awake
-            listener.wake_detector.detect = lambda pcm: '助手'
-            listener.whisper_model.transcribe = lambda *a, **k: ([types.SimpleNamespace(text='助手，你是谁？')], object())
-            events = []
-            listener._acknowledge_wake = lambda keyword=None: events.append(('wake', keyword))
-            listener.callback = lambda text: events.append(('question', text))
-            listener._process_utterance(bytes(1600))
-            self.assertEqual(events, [('wake', '助手'), ('question', '你是谁')])
+            for question in ('你是谁？', '下一首？', '暂停?', '停止音乐？', '打开1号游戏？', '打开红灯?'):
+                with self.subTest(awake=awake, question=question):
+                    listener = self._create_isolated_listener()
+                    listener.is_awake = awake
+                    listener.wake_detector.detect = lambda pcm: '助手'
+                    segment = types.SimpleNamespace(text='助手，' + question)
+                    listener.whisper_model.transcribe = lambda *a, **k: ([segment], object())
+                    events = []
+                    listener._acknowledge_wake = lambda keyword=None: events.append(('wake', keyword))
+                    listener.callback = lambda text: events.append(('question', text))
+                    listener._process_utterance(bytes(1600))
+                    self.assertEqual(events, [('wake', '助手'), ('question', question)])
 
     def test_waiting_led_matches_mid_listening_and_retries_rejected_update(self):
         listener = self._create_isolated_listener()

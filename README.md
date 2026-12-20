@@ -31,10 +31,10 @@ A local PC voice agent and one ESP32-S3 drive a 16×16 light matrix, a Kurisu pi
 | Area | Implementation |
 | --- | --- |
 | Firmware | Native RMT DMA, single 16×16 panel addressing (straight rows on the currently measured panel; serpentine optional), shared display lock, completed PWM frame snapshots and optional gamma. |
-| Voice and agent | PC keyword spotting and speech recognition (Whisper by default, SenseVoice optional), validated control plans, local Ollama dialogue and bilingual GPT-SoVITS replies. Continuous turns end on idle timeout or an explicit closing phrase. |
+| Voice and agent | PC keyword spotting and speech recognition (Whisper by default, SenseVoice optional), validated control plans, local Ollama dialogue and bilingual GPT-SoVITS replies. Removing the wake word preserves a final question mark, so `助手，下一首？` does not skip a track. Continuous turns end on idle timeout or an explicit closing phrase. |
 | Memory | Persistent SQLite facts, preferences, conversation and chunked reference documents; deletable RAG with lexical vectors or a configured local embedding model. |
 | Vision | Shared input from a PC camera or Android front camera, fingertip tracking, pinch/throw physics, calibrated gaze, approximate head pose, presence/fatigue/smile cues and pet life states. |
-| Local music | Search the PC library by web or voice. Pause, resume, seek, skip, shuffle or repeat songs while the board plays audio and displays the music halo. The text router treats `下一首？` and `“停止音乐”` as mentions and leaves playback unchanged. No SD card required. [Guide](docs/LOCAL_MUSIC.en.md). |
+| Local music | Search the PC library by web or voice. Pause, resume, seek, skip, shuffle or repeat songs while the board plays audio and displays the music halo. In text chat, changing the play order or repeat mode keeps the current track playing. No SD card required. [Guide](docs/LOCAL_MUSIC.en.md). |
 | Interaction | Existing effects and games, worldline digits, countdown completion signal, pixel canvas, MIR wave field, ambient mode, gesture/gaze games and bounded manual/adaptive difficulty. |
 | Protocols and UI | UDP ACK control; bidirectional Wi-Fi PCM by default, USB audio for diagnostics; MCP HTTP/WS and a separate XiaoZhi v1 Opus adapter; pixel editor, PWM-driven WebGL preview and configurable Android host/DNS-SD discovery. |
 | Offline preview | A clearly labelled simulation service can execute the real C++ engines compiled to WASM. |
@@ -56,7 +56,7 @@ flowchart LR
     S3 -->|Completed frame| Preview[WebGL preview]
 ```
 
-The PC accepts direct modes 0–31 except 18 and 25. Mode 25 requires a duration. Both `倒计时1.5分钟` and `打开1.5分钟倒计时` set a 90-second timer. `打开30%的亮度` sets brightness to 18/60. Durations, percentages and numbered LEDs, effects or songs are kept separate from game IDs. Requests such as `打开第33个灯珠` prompt clarification. Firmware text commands accept only complete integer arguments. New modes 26–31 are fingertip, sandbox, worldline, canvas, music fluid and ambient. The PC routes 19 and 21 to cartridges 33 and 41. Arcade sessions use mode 32 internally. The [101-cartridge catalog](docs/ARCADE_101_MICROLIGHT_INTEGRATION.md) assigns #101 to MicroLight. SpyHunter uses that number only in the separate Python registry. A request ending in `取消` or `算了` cancels the launch. The accepted idle pet palette and user pixel overrides are retained.
+The PC accepts direct modes 0–31 except 18 and 25. Mode 25 requires a duration. Both `倒计时1.5分钟` and `打开1.5分钟倒计时` set a 90-second timer. `打开30%的亮度` sets brightness to 18/60. Durations, percentages and numbered LEDs, effects or songs are kept separate from game IDs. Requests such as `打开第33个灯珠` prompt clarification. Firmware text commands accept only complete integer arguments. New modes 26–31 are fingertip, sandbox, worldline, canvas, music fluid and ambient. The PC routes 19 and 21 to cartridges 33 and 41. Arcade sessions use mode 32 internally. The [101-cartridge catalog](docs/ARCADE_101_MICROLIGHT_INTEGRATION.md) assigns #101 to MicroLight. SpyHunter uses that number only in the separate Python registry. Ending a request with `取消`, `取消一下` or `算了` cancels the launch. The accepted idle pet palette and user pixel overrides are retained.
 
 ## Run and validation
 

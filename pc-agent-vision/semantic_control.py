@@ -235,6 +235,10 @@ def validate_plan(plan, user_text=None):
             normalized.append(action)
 
     if user_text:
+        # A question can request status, but a generated plan must not change the device.
+        if re.search(r'[?？][?？。.!！\s]*$', user_text) and any(
+                action['tool'] != 'get_device_status' for action in normalized):
+            return {'kind': 'chat', 'actions': []}
         negs = extract_negations(user_text)
         for a in normalized:
             tool, val = a['tool'], a['value']
@@ -318,7 +322,7 @@ _LIGHT_MODE_ALIASES = {
     14: ('瞬息万变', '动态表情', '眨眼表情', '表情轮换'),
     15: ('音乐随动', '音乐频谱', '频谱'),
     16: ('ai反馈', '对话反馈'),
-    17: ('红莉栖桌宠', '红莉栖立绘', '桌面宠物', '桌宠', '宠物模式'),
+    17: ('红莉栖桌宠', '红莉栖立绘', '桌面宠物', '桌宠', '回桌宠', '宠物模式'),
     23: ('赛博烈焰', '壁炉火焰', '火焰灯', '火焰', '烈焰', '篝火', '壁炉'),
     24: ('代码雨pro', '代码雨', '黑客帝国', '数字雨'),
     26: ('指尖追踪',),
@@ -368,7 +372,8 @@ def cancel_game_request(text):
     # ASR can omit punctuation between a game name and a retraction.
     compact = re.sub(r'\s+', '', text)
     return bool(re.search(
-        r'不(?:启动|打开|开启|运行|进入)|取消(?:启动|打开|开启|运行|进入|玩)|(?:取消|算了|撤销)(?:吧|了)?(?:[，,。.!！?？；;]|$)',
+        r'不(?:启动|打开|开启|运行|进入)|取消(?:启动|打开|开启|运行|进入|玩)'
+        r'|(?:取消|算了|撤销)(?:一下)?(?:吧|了|啊|呀|啦)?(?:[，,。.!！?？；;]|$)',
         compact,
     ))
 
