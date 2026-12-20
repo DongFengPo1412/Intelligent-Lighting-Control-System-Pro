@@ -239,6 +239,10 @@ def validate_plan(plan, user_text=None):
         for a in normalized:
             tool, val = a['tool'], a['value']
             if tool == 'start_game':
+                if _malformed_game_id(user_text):
+                    return {'kind': 'clarify', 'actions': []}
+                if _non_game_quantity(user_text) and not re.search(r'游戏|街机|卡带|玩|[#＃]', user_text):
+                    return {'kind': 'clarify', 'actions': []}
                 if negs.get('all_games') or val in negs.get('games', set()):
                     from arcade_catalog import resolve_arcade_game
                     res = resolve_arcade_game(val)
@@ -358,6 +362,16 @@ def _countdown_seconds(number, unit):
     return int(seconds) if 1 <= seconds <= 86400 and int(seconds) == seconds else None
 
 
+def _non_game_quantity(text):
+    # Keep punctuation until quantities have been disambiguated.
+    return bool(re.search(r'倒?计时|沙漏|亮度|音量|声音|[%％]|秒|分钟|小时|[0-9]分', text))
+
+
+def _malformed_game_id(text):
+    digit = r'[\d零一二三四五六七八九十百两]'
+    return bool(re.search(rf'[+\-−负]\s*{digit}|{digit}\s*[.,，。．点/]\s*{digit}|\d\s+\d', text))
+
+
 def exact_plan(text):
     """Fast path for an entire literal command; everything else uses semantic planning."""
     compact = re.sub(r'[，,。.!！\s]', '', text)
@@ -433,16 +447,30 @@ def exact_plan(text):
         return {'kind': 'control', 'actions': [{'tool': 'stop_countdown', 'value': 0}]}
 
     # 1.2 Parse before punctuation removal so 1.5 minutes never becomes 15.
-    cd_start = re.fullmatch(
-        r'(?:请)?(?:帮我|给我)?(?:开始|启动|开启|打开|设定|设置|来个|计时)?(?:倒计时|计时|沙漏)'
-        r'([零一二三四五六七八九十百千万两半点负\d.,，+-]+)(秒钟|秒|分钟|分|小时|个半小时)?(?:吧|一下)?',
-        re.sub(r'\s+', '', text).rstrip('。.!！')
-    )
+    raw = re.sub(r'\s+', '', text).rstrip('。.!！')
+    prefix = r'(?:请)?(?:帮我|给我)?(?:开始|启动|开启|打开|设定|设置|来个|计时)?'
+    duration = r'([零一二三四五六七八九十百千万两半点负\d.,，+-]+)'
+    units = r'(秒钟|秒|分钟|分|小时|个半小时)'
+    timer = r'(?:倒计时|计时|沙漏)'
+    suffix = r'(?:吧|一下)?'
+    cd_start = (re.fullmatch(prefix + timer + duration + units + '?' + suffix, raw)
+                or re.fullmatch(prefix + duration + units + r'的?' + timer + suffix, raw))
     if cd_start:
         sec = _countdown_seconds(cd_start[1], cd_start[2] or '秒')
-        if sec is None:
+        if sec is None or re.search(r'\d\s+\d', text):
             return {'kind': 'clarify', 'actions': []}
         return {'kind': 'control', 'actions': [{'tool': 'start_countdown', 'value': sec}]}
+
+    setting = re.fullmatch(prefix + r'(\d{1,3})[%％]的?(亮度|音量|声音)' + suffix, raw)
+    if setting:
+        pct = int(setting[1])
+        if pct > 100 or re.search(r'\d\s+\d', text):
+            return {'kind': 'clarify', 'actions': []}
+        tool = 'set_brightness' if setting[2] == '亮度' else 'set_volume'
+        value = round(pct * 60 / 100) if tool == 'set_brightness' else pct
+        if tool == 'set_brightness' and not value:
+            return {'kind': 'clarify', 'actions': []}
+        return {'kind': 'control', 'actions': [{'tool': tool, 'value': value}]}
 
     # 1.3 Ambiguous countdown without duration
     if re.fullmatch(r'(?:请)?(?:帮我|给我)?(?:开始|启动|开启|打开|进入)?(?:倒计时|计时|沙漏)(?:模式)?(?:吧|一下)?', compact):
@@ -484,7 +512,22 @@ def exact_plan(text):
     if has_game_intent and re.search(r'(?:吗|呢|好吗|行吗|可以吗|是什么|什么样的|什么游戏|是谁|好玩吗|怎么玩|怎样玩|如何玩|规则|介绍|讲讲|说说|有什么|多少关|哪个好玩|\?|？)', compact):
         return {'kind': 'chat', 'actions': []}
 
+    # Do not let a partial number or a unit become a cartridge via alias fallback.
+    if _non_game_quantity(text):
+        if re.match(r'^(?:请)?(?:帮我|给我)?(?:打开|启动|开启|运行|玩|进入|切换到)[负+\-.\d零一二三四五六七八九十百两]', raw):
+            return {'kind': 'clarify', 'actions': []}
+        return None
+    if _malformed_game_id(text) and re.search(r'游戏|街机|卡带|打开|启动|开启|玩|进入|运行|切换到|[#＃第]', raw):
+        return {'kind': 'clarify', 'actions': []}
+
     # 4. Multiple games / comparison (e.g. "马里奥还是贪吃蛇", "玩马里奥还是贪吃蛇") -> clarify
+    # Preserve spaces and periods in catalog titles such as "Jump King" and "Hole.io".
+    title = re.fullmatch(r'(?:请)?(?:帮我|给我)?(?:我想|我要)?(?:启动|打开|开启|玩|运行|切换到|进入)\s*(.+?)(?:吧|一下)?',
+                         text.strip().rstrip('。!！'))
+    if title and not has_non_exec_guard and re.search(r'[a-zA-Z]', title[1]):
+        res = resolve_arcade_game(title[1])
+        if res:
+            return {'kind': 'control', 'actions': [{'tool': 'start_game', 'value': res[0]}]}
     games = find_arcade_games(compact)
     if len(games) > 1 or (len(games) >= 1 and ('还是' in compact or '或者' in compact)):
         return {'kind': 'clarify', 'actions': []}

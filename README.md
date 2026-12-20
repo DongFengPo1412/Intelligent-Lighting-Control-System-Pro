@@ -56,7 +56,7 @@ flowchart LR
     S3 -->|Completed frame| Preview[WebGL preview]
 ```
 
-The PC accepts direct modes 0–31 except 18 and 25. Countdown mode 25 requires a duration. For example, `倒计时1.5分钟` sets 90 seconds. Invalid durations prompt a clarification. New modes 26–31 are fingertip, sandbox, worldline, canvas, music fluid and ambient. The PC routes 19 and 21 to cartridges 33 and 41. Arcade sessions use mode 32 internally. The catalog lists [101 cartridges](docs/ARCADE_101_MICROLIGHT_INTEGRATION.md). The accepted idle pet palette and user pixel overrides are retained.
+The PC accepts direct modes 0–31 except 18 and 25. Mode 25 requires a duration. Both `倒计时1.5分钟` and `打开1.5分钟倒计时` set a 90-second timer. `打开30%的亮度` sets brightness to 18/60. Durations and percentages are excluded from game IDs. Fractional IDs prompt a clarification. New modes 26–31 are fingertip, sandbox, worldline, canvas, music fluid and ambient. The PC routes 19 and 21 to cartridges 33 and 41. Arcade sessions use mode 32 internally. The catalog lists [101 cartridges](docs/ARCADE_101_MICROLIGHT_INTEGRATION.md). The accepted idle pet palette and user pixel overrides are retained.
 
 ## Run and validation
 

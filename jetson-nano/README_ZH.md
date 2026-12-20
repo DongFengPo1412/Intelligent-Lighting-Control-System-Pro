@@ -107,7 +107,7 @@ python3 main.py test
 组员只需编写 Python 代码即可实现自己的新功能：
 
 ### 1. 接入自己的视觉/手势模型
-打开 [`vision_mapping.py`](file:///C:/workspace/Intelligent-Lighting-Control-System-Pro/jetson-nano/vision_mapping.py)，在 `handle_hand_frame` 或 `handle_gesture` 中接入你的模型推理输出：
+打开 [`vision_mapping.py`](vision_mapping.py)，在 `handle_hand_frame` 或 `handle_gesture` 中接入你的模型推理输出：
 ```python
 # 示例：检测到右手食指在 (x, y)
 mapper.handle_hand_frame(visible=True, x=norm_x, y=norm_y, pinch=is_pinched, mode="fingertip")
@@ -117,7 +117,7 @@ mapper.handle_hand_frame(visible=False, mode="arcade")
 ```
 
 ### 2. 编写自己的全新像素动画
-打开 [`canvas_stream.py`](file:///C:/workspace/Intelligent-Lighting-Control-System-Pro/jetson-nano/canvas_stream.py)，使用 `streamer.send_binary_frame(colors)`：
+打开 [`canvas_stream.py`](canvas_stream.py)，使用 `streamer.send_binary_frame(colors)`：
 ```python
 from canvas_stream import CanvasStreamer
 from uart_transport import JetsonUartTransport

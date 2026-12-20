@@ -143,25 +143,29 @@ def find_arcade_games(text: str) -> set:
     _init_catalog()
     norm = text.lower().strip()
     found = set()
+    # Never splice digits or extract the trailing integer of a fraction as an ID.
+    numeral = r'[\d零一二三四五六七八九十百两]+'
+    norm = re.sub(rf'(?:[负+\-−]\s*)?{numeral}(?:(?:\s*[.,，。．点/]\s*|\s+){numeral})+|[负+\-−]\s*{numeral}', ' ', norm)
+    norm = re.sub(r'\d+\s*(?:[%％]|秒钟?|分钟?|小时)', ' ', norm)
     for name, gid in _NAME_TO_ID.items():
         if len(name) >= 2 and name not in RESERVED_LIGHTING_WORDS and name in norm:
             found.add(gid)
 
     # Recognize #041, #41, #101
-    for m in re.finditer(r'[#＃](\d{1,3})', norm):
+    for m in re.finditer(r'[#＃](\d{1,3})(?!\d)', norm):
         val = int(m.group(1))
         if 1 <= val <= 101 and val in _CATALOG_CACHE:
             found.add(val)
 
     # Recognize 第41款 / 第41个 / 41号 / 第四十一款游戏 / 41款 / 第101款
-    for m in re.finditer(r'(?:第\s*([0-9]{1,3}|[零一二三四五六七八九十百两]+)\s*[款个号关]?|([0-9]{1,3}|[零一二三四五六七八九十百两]+)\s*[号款关])\s*(?:小?游戏|街机|卡带)?', norm):
+    for m in re.finditer(r'(?<!\d)(?:第\s*([0-9]{1,3}(?!\d)|[零一二三四五六七八九十百两]+)\s*[款个号关]?|([0-9]{1,3}|[零一二三四五六七八九十百两]+)\s*[号款关])\s*(?:小?游戏|街机|卡带)?', norm):
         num_str = m.group(1) or m.group(2)
         val = parse_chinese_number_1_to_100(num_str)
         if val and 1 <= val <= 101 and val in _CATALOG_CACHE:
             found.add(val)
 
     # Recognize bare numbers in arcade commands: (启动/打开/开启/玩/运行/切换到/选/进/去玩) + digits or Chinese numbers
-    for m in re.finditer(r'(?:启动|打开|开启|玩|运行|切换到|选|进|去玩)\s*(?:([0-9]{1,3})(?!\d)|([零一二三四五六七八九十百两]+)(?=[号款关个]|卡带|游戏|街机|$|\s|[，,。；;！!]))|([0-9]{1,3}|[零一二三四五六七八九十百两]+)\s*(?:小?游戏|街机|卡带|[号款关个])', norm):
+    for m in re.finditer(r'(?:启动|打开|开启|玩|运行|切换到|选|进|去玩)\s*(?:([0-9]{1,3})(?=[号款关个]|卡带|游戏|街机|$|吧|一下|[，,。；;！!？?])|([零一二三四五六七八九十百两]+)(?=[号款关个]|卡带|游戏|街机|$|\s|[，,。；;！!]))|(?<!\d)([0-9]{1,3}|[零一二三四五六七八九十百两]+)\s*(?:小?游戏|街机|卡带|[号款关个])', norm):
         num_str = m.group(1) or m.group(2) or m.group(3)
         val = parse_chinese_number_1_to_100(num_str)
         if val and 1 <= val <= 101 and val in _CATALOG_CACHE:

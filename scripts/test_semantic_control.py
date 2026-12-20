@@ -51,6 +51,35 @@ class PlanningTests(unittest.TestCase):
             self.assertEqual(exact_plan('我想玩' + game + '号游戏'), {'kind': 'clarify', 'actions': []})
         self.assertEqual(exact_plan('我想玩一百零一号游戏')['actions'], [{'tool': 'start_game', 'value': 101}])
 
+    def test_preserve_exact_cartridge_titles(self):
+        import arcade_catalog as catalog
+        catalog._init_catalog()
+        self.assertEqual(len(catalog._CATALOG_CACHE), 101)
+        for gid, entry in catalog._CATALOG_CACHE.items():
+            command = "我想玩" + entry["name"]
+            self.assertEqual(exact_plan(command), {
+                "kind": "control", "actions": [{"tool": "start_game", "value": gid}]}, command)
+
+    def test_units_take_precedence_over_arcade_numbers(self):
+        from arcade_catalog import find_arcade_games
+        for n in range(1, 102):
+            for text, seconds in [(f'打开{n}分钟倒计时', 60*n), (f'启动{n}秒倒计时', n)]:
+                self.assertEqual(exact_plan(text)['actions'], [{'tool': 'start_countdown', 'value': seconds}])
+                self.assertFalse(find_arcade_games(text))
+            self.assertEqual(exact_plan(f'启动第{n}款游戏')['actions'], [{'tool': 'start_game', 'value': n}])
+        for text, tool, value in [('打开1.5分钟倒计时', 'start_countdown', 90),
+                                  ('开启五分钟的倒计时', 'start_countdown', 300),
+                                  ('打开30%的亮度', 'set_brightness', 18),
+                                  ('开启30%的音量', 'set_volume', 30),
+                                  ('玩2048', 'start_game', 43)]:
+            self.assertEqual(SemanticControl().plan(text)['actions'], [{'tool': tool, 'value': value}])
+        for text in ('我想玩1.5号游戏', '打开第-1款游戏', '我想玩1，2号游戏',
+                     '打开1.5秒倒计时', '打开101%的亮度', '打开1 2号游戏', '打开3分钟',
+                     '打开第负一款游戏', '打开一点五号游戏', '启动1.2.3号游戏'):
+            self.assertEqual(exact_plan(text), {'kind': 'clarify', 'actions': []}, text)
+        self.assertEqual(validate_plan({'kind': 'control', 'actions': [{'tool': 'start_game', 'value': 5}]},
+                                       user_text='请设置5分钟倒计时')['kind'], 'clarify')
+
     def test_test_feedback_is_chat_even_after_prior_control_turns(self):
         history = [{'role':'user','content':'切换成绿色'},
                    {'role':'assistant','content':'已切换为绿灯。'}]
