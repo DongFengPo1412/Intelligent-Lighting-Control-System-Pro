@@ -239,7 +239,9 @@ def validate_plan(plan, user_text=None):
         for a in normalized:
             tool, val = a['tool'], a['value']
             if tool == 'start_game':
-                if _malformed_game_id(user_text):
+                from arcade_catalog import has_numbered_device_object
+                if (has_numbered_device_object(user_text) or cancel_game_request(user_text)
+                        or _malformed_game_id(user_text)):
                     return {'kind': 'clarify', 'actions': []}
                 if _non_game_quantity(user_text) and not re.search(r'游戏|街机|卡带|玩|[#＃]', user_text):
                     return {'kind': 'clarify', 'actions': []}
@@ -362,6 +364,10 @@ def _countdown_seconds(number, unit):
     return int(seconds) if 1 <= seconds <= 86400 and int(seconds) == seconds else None
 
 
+def cancel_game_request(text):
+    return bool(re.search(r'不(?:启动|打开|开启|运行|进入)|取消(?:启动|打开|开启|运行|进入)', text))
+
+
 def _non_game_quantity(text):
     # Keep punctuation until quantities have been disambiguated.
     return bool(re.search(r'倒?计时|沙漏|亮度|音量|声音|[%％]|秒|分钟|小时|[0-9]分', text))
@@ -476,8 +482,13 @@ def exact_plan(text):
     if re.fullmatch(r'(?:请)?(?:帮我|给我)?(?:开始|启动|开启|打开|进入)?(?:倒计时|计时|沙漏)(?:模式)?(?:吧|一下)?', compact):
         return {'kind': 'clarify', 'actions': []}
 
-    from arcade_catalog import (find_arcade_games, parse_chinese_number_1_to_100, resolve_arcade_game,
+    from arcade_catalog import (find_arcade_games, has_numbered_device_object, parse_chinese_number_1_to_100, resolve_arcade_game,
                                 resolve_spoken_arcade_game, RESERVED_LIGHTING_WORDS, _NAME_TO_ID)
+
+    if has_numbered_device_object(text):
+        return {'kind': 'clarify', 'actions': []}
+    if cancel_game_request(compact):
+        return {'kind': 'chat', 'actions': []}
 
     # 2. Arcade negations, conditions, mixed clauses, and disclaimers
     has_game_intent = bool(re.search(r'(?:小?游戏|街机|卡带)', compact) or find_arcade_games(text) or find_arcade_games(compact))

@@ -1,4 +1,5 @@
 #include "command_dispatcher.h"
+#include "text_integer_command.h"
 #include "interaction_commands.h"
 #include "network_audio.h"
 #include "display_manager.h"
@@ -684,8 +685,8 @@ bool CommandDispatcher::ProcessTextCommand(const char* text_str, bool reply_seri
 
     // 1. 倒计时: "countdown 60" / "cd 60"
     int seconds = 0;
-    if (sscanf(text_str, "countdown %d", &seconds) == 1 ||
-        sscanf(text_str, "cd %d", &seconds) == 1) {
+    if (ParseTextIntegers(text_str, "countdown", seconds) ||
+        ParseTextIntegers(text_str, "cd", seconds)) {
         if (seconds <= 0 || seconds > 86400) return false;
         dm.StartCountdown((uint32_t)seconds);
         return true;
@@ -704,7 +705,7 @@ bool CommandDispatcher::ProcessTextCommand(const char* text_str, bool reply_seri
 
     // 2. 模式数字切换: "mode 23"
     int mode_num = -1;
-    if (sscanf(text_str, "mode %d", &mode_num) == 1) {
+    if (ParseTextIntegers(text_str, "mode", mode_num)) {
         if (!IsDirectDisplayMode(mode_num)) return false;
         if (!is_manual_user && dm.IsManualOverrideActive()) return false;
         dm.SetMode(mode_num);
@@ -787,7 +788,7 @@ bool CommandDispatcher::ProcessTextCommand(const char* text_str, bool reply_seri
 
     // 4. 亮度微调: "brightness 25" / "b 25"
     int br = 0;
-    if (sscanf(text_str, "brightness %d", &br) == 1 || sscanf(text_str, "b %d", &br) == 1) {
+    if (ParseTextIntegers(text_str, "brightness", br) || ParseTextIntegers(text_str, "b", br)) {
         if (br < 0 || br > 60) return false;
         dm.SetBrightness((uint8_t)br);
         return true;
@@ -795,7 +796,7 @@ bool CommandDispatcher::ProcessTextCommand(const char* text_str, bool reply_seri
 
     // 4.1 音量微调: "volume 70" / "v 70"
     int vol = 0;
-    if (sscanf(text_str, "volume %d", &vol) == 1 || sscanf(text_str, "v %d", &vol) == 1) {
+    if (ParseTextIntegers(text_str, "volume", vol) || ParseTextIntegers(text_str, "v", vol)) {
         if (vol < 0 || vol > 100) return false;
         return AudioHAL::GetInstance().SetVolume(vol) == ESP_OK;
     }
@@ -808,7 +809,7 @@ bool CommandDispatcher::ProcessTextCommand(const char* text_str, bool reply_seri
 
     // 6. 游戏快速指令
     int dx = 0, dy = 0;
-    if (sscanf(text_str, "snake %d %d", &dx, &dy) == 2) {
+    if (ParseTextIntegers(text_str, "snake", dx, &dy)) {
         dm.SnakeMove(dx, dy);
         return true;
     }

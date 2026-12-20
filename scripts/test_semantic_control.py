@@ -60,6 +60,18 @@ class PlanningTests(unittest.TestCase):
             self.assertEqual(exact_plan(command), {
                 "kind": "control", "actions": [{"tool": "start_game", "value": gid}]}, command)
 
+    def test_device_quantities_are_not_game_ids(self):
+        from arcade_catalog import find_arcade_games
+        for template, end in [('打开第{}个灯珠', 256), ('打开第{}个灯效', 31), ('打开第{}首歌', 101)]:
+            for n in range(1, end + 1):
+                text = template.format(n)
+                self.assertFalse(find_arcade_games(text), text)
+                self.assertEqual(exact_plan(text)['kind'], 'clarify', text)
+        for text in ('打开3个灯', '启动第3个灯光模式', '打开1号灯效', '打开第三首歌', '打开1号游戏，不启动'):
+            self.assertEqual(exact_plan(text)['actions'], [])
+            plan = {'kind': 'control', 'actions': [{'tool': 'start_game', 'value': 1}]}
+            self.assertEqual(validate_plan(plan, user_text=text)['actions'], [])
+
     def test_units_take_precedence_over_arcade_numbers(self):
         from arcade_catalog import find_arcade_games
         for n in range(1, 102):

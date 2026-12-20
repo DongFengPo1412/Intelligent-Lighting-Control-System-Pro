@@ -138,10 +138,21 @@ def parse_chinese_number_1_to_100(s: str) -> Optional[int]:
     return None
 
 
+# Remove the complete object before looking for a numeric game alias.
+_NUMBERED_DEVICE_OBJECT = re.compile(
+    r"[#＃第]?\s*[\d零一二三四五六七八九十百两]+\s*(?:号|个|個|款|颗|顆|盏|盞|首|种|種|段)?\s*"
+    r"(?:[灯燈]|光效|像素|LED|模式|歌曲?|音乐|音樂|曲目|曲子|颜色|顏色)", re.I
+)
+
+
+def has_numbered_device_object(text: str) -> bool:
+    return bool(_NUMBERED_DEVICE_OBJECT.search(text))
+
+
 def find_arcade_games(text: str) -> set:
     """Find all unique cartridge IDs mentioned in text by name, alias or ID."""
     _init_catalog()
-    norm = text.lower().strip()
+    norm = _NUMBERED_DEVICE_OBJECT.sub(" ", text.lower().strip())
     found = set()
     # Never splice digits or extract the trailing integer of a fraction as an ID.
     numeral = r'[\d零一二三四五六七八九十百两]+'
