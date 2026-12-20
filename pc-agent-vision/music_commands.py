@@ -32,6 +32,7 @@ def parse_music_request(text, *, include_mentions=False):
         "停止音乐": "stop",
         "音乐停止": "stop",
         "停止播放": "stop",
+        "停止播放音乐": "stop",
         "播放停止": "stop",
         "停止放歌": "stop",
         "停止唱歌": "stop",
@@ -44,10 +45,13 @@ def parse_music_request(text, *, include_mentions=False):
         "停音乐": "stop",
         "暂停音乐": "pause",
         "暂停播放": "pause",
+        "暂停播放音乐": "pause",
         "音乐暂停": "pause",
         "暂停": "pause",
         "继续播放": "resume",
         "恢复播放": "resume",
+        "继续播放音乐": "resume",
+        "恢复播放音乐": "resume",
         "继续音乐": "resume",
         "恢复音乐": "resume",
         "继续放歌": "resume",
@@ -81,20 +85,36 @@ def parse_music_request(text, *, include_mentions=False):
     question = bool(re.search(r"[？?]|(?:吗|呢)$", text))
     withdrawal = r"(?:取消|算了|撤销)(?:一下)?(?:吧|了|啊|呀|啦)?"
     withdrawn = bool(re.search(withdrawal + "$", compact))
-    negative = re.match(r"^(?:我)?(?:先)?(?:不要|别|不想|不用|禁止|不)(?:再)?(.+)$", compact)
-    verb = negative[1].rstrip("了吧啊呀啦吗呢") if negative else ""
+
+    # Use stripped qualifiers only to protect a mention. Dispatch explicit
+    # commands against the original compact text, never the stripped verb.
+    negative = r"(?:不要|别|不想|不用|禁止|不)"
+
+    def mentions_control(phrase):
+        if phrase in controls:
+            return True
+        verb = re.sub(r"^(?:我)?(?:暂时|现在|先)?(?:能不能|能否|可以|可不可以|怎么|如何|为什么)?", "", phrase)
+        verb = re.sub(rf"^{negative}?(?:再)?", "", verb)
+        verb = re.sub(r"(?:这首歌(?:曲)?|当前(?:歌曲|曲目|音乐))", "音乐", verb)
+        if verb in controls or verb.rstrip("了吧啊呀啦吗呢") in controls:
+            return True
+        verb = re.sub(r"^(?:把音乐)?(?:先)?", "", verb)
+        verb = re.sub(r"一下(?=(?:音乐)?[了吧啊呀啦吗呢]*$)", "", verb)
+        return verb in controls or verb.rstrip("了吧啊呀啦吗呢") in controls
+
+    negated_play = re.match(rf"^(?:我)?(?:暂时|先)?{negative}(?:再)?(?:播放|点播|放一首|听)", compact)
     reference = re.match(r"""^[“‘「『《"'](.+?)[”’」』》"']""", text)
-    if ((negative and (verb in controls or negative[1] in controls
-                       or re.match(r"^(?:播放|点播|放一首|听)", verb)))
-            or (reference and (text.startswith("《") or normalized(reference[1]) in controls))):
+    if negated_play or (reference and (text.startswith("《") or normalized(reference[1]) in controls)):
         return dict(action="mention") if include_mentions else None
     if quoted or question or withdrawn:
         verb = re.sub(rf"(?:吗|呢|{withdrawal})$", "", compact)
-        if include_mentions and (verb in controls or re.match(r"^(?:播放|点播|放一首|我想听)", verb)):
+        if include_mentions and (mentions_control(verb) or re.match(r"^(?:播放|点播|放一首|我想听)", verb)):
             return dict(action="mention")
         return None
     if compact in controls:
         return dict(action=controls[compact])
+    if include_mentions and mentions_control(compact):
+        return dict(action="mention")
     # Negations and indirect questions must not trigger playback.
     if re.search(
         r"[？?]|不要|别放|别播|不放|不播|不想听|能不能不|怎么|如何|为什么|是什么|播放.*(?:吗|怎么样)$",

@@ -395,14 +395,17 @@ class LibraryPlayback:
             if order is not None and order != self.order:
                 self.order = order
                 current = self.current["id"] if self.current else None
-                ids = [key for key in self.queue if key != current]
                 if order == "shuffle":
+                    ids = [key for key in self.queue if key != current]
                     random.shuffle(ids)
+                    if current:
+                        ids.insert(0, current)
                 else:
+                    # Restore catalog order within the active (possibly filtered) playlist.
                     positions = {t["id"]: i for i, t in enumerate(self.library.tracks)}
-                    ids.sort(key=lambda key: positions.get(key, 0))
-                self.queue = ([current] if current else []) + ids
-                self.cursor = 0 if current else -1
+                    ids = sorted(self.queue, key=lambda key: positions.get(key, len(positions)))
+                self.queue = ids
+                self.cursor = ids.index(current) if current in ids else -1
         return self.status()
 
     def play(self, track_id, visual="fluid", scope="", single=False):

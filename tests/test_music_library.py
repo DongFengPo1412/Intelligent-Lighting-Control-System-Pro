@@ -178,6 +178,18 @@ class LibraryContracts(unittest.TestCase):
             self.assertEqual(parse_music_request(text)["action"], action, text)
         self.assertEqual(parse_music_request("播放《晴天》")["query"], "晴天")
 
+    def test_music_mentions_are_silent_without_intercepting_other_controls(self):
+        for text in ("暂时不要停止音乐", "不要暂停播放音乐", "暂停一下？", "能不能继续播放音乐？",
+                     "把音乐先暂停一下", "继续播放音乐，取消", "“暂停播放音乐”",
+                     "能不能先暂停一下音乐？", "别唱了？", "把音乐关了？",
+                     "不要暂停这首歌", "停止播放当前曲目？", "别把音乐关了",
+                     "不要把音乐停了", "暂时不要音乐停一下"):
+            with self.subTest(text=text):
+                self.assertIsNone(parse_music_request(text))
+                self.assertEqual(parse_music_request(text, include_mentions=True), {"action": "mention"})
+        for text in ("暂停游戏", "继续游戏", "播放音乐光环", "你今天怎么样？", "请继续讲故事"):
+            self.assertIsNone(parse_music_request(text, include_mentions=True), text)
+
     def test_real_asr_homophones_resolve_against_the_catalog(self):
         sf.write(self.music / "周杰伦 - 七里香.wav", np.zeros(2400), 16000)
         self.library.scan()
@@ -289,6 +301,25 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(self.queue.queue[self.queue.cursor], self.queue.current["id"])
         with self.assertRaises(ValueError):
             self.queue.set_options(repeat="invalid")
+
+    def test_sequential_order_restores_playlist_position_after_shuffle(self):
+        # Keep playback from advancing on a slow test host.
+        for song in self.music.glob("*.wav"):
+            sf.write(song, np.zeros(16000 * 4), 16000)
+        for scope in ("", "周杰伦"):
+            with self.subTest(scope=scope):
+                ids = [track["id"] for track in self.library.all_matches(scope)]
+                self.queue.play(ids[1], scope=scope)
+                self.queue.set_options(order="shuffle")
+                self.assertEqual(self.queue.queue[self.queue.cursor], ids[1])
+                self.queue.set_options(order="sequential")
+                self.assertEqual(self.queue.queue, ids)
+                self.assertEqual(self.queue.cursor, 1)
+                self.queue.step(1)
+                self.assertEqual(self.queue.current["id"], ids[2 % len(ids)])
+                self.queue.step(-1)
+                self.assertEqual(self.queue.current["id"], ids[1])
+                self.queue.stop()
 
     def test_missing_or_removed_track_never_reports_playing(self):
         self.assertIn("没有找到", self.commands.handle("播放不存在的歌")["reply"])
@@ -433,6 +464,8 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(output.call_count, 1, message)
                 for message in ("继续播放", "继续", "恢复播放", "别暂停音乐", "不要停止音乐",
                                 "不要停止音乐了", "别暂停音乐吧", "“下一首”是什么意思？",
+                                "继续播放音乐", "恢复播放音乐", "暂时不要停止音乐",
+                                "不要暂停播放音乐", "暂停一下？", "把音乐先暂停一下",
                                 "《测试》", "播放不存在的歌", "播放第9首"):
                     result = await self.client.post("/api/chat", json={"message": message})
                     self.assertEqual(result.status, 200)
@@ -440,6 +473,16 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(api.music.running, message)
                     self.assertFalse(api.music.paused)
                     self.assertEqual(output.call_count, 1, message)
+                for message in ("继续播放音乐", "恢复播放音乐"):
+                    result = await self.client.post("/api/chat", json={"message": "暂停播放音乐"})
+                    self.assertIn("已暂停", (await result.json())["reply"])
+                    self.assertTrue(api.music.paused)
+                    self.assertFalse(api.music.running)
+                    result = await self.client.post("/api/chat", json={"message": message})
+                    self.assertEqual(result.status, 200)
+                    self.assertTrue(api.music.running)
+                    self.assertFalse(api.music.paused)
+                    self.assertEqual(api.playback.current["id"], track_id)
             finally:
                 await self.client.post("/api/pro/music", json={"stop": True})
 
