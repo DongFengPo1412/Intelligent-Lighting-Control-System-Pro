@@ -180,7 +180,7 @@ xtensa-esp32s3-elf-g++ -std=c++14 -fsyntax-only tests/srgb_transfer_test.cpp
 | Capture/playback interfere | Pause ownership, sample deltas, drops/errors, and stack margin; PC write completion is insufficient. |
 
 
-Countdown requires its dedicated command with integer duration 1–86400 seconds. Direct modes are 0–24 except 18; selecting 25 without duration is rejected consistently by the PC controller, tool schema and firmware. Independent gesture/spectrum scripts now check Wi-Fi control readiness and restore legal brightness 20, without requiring a USB audio connection. They remain standalone programs without unified camera/mode arbitration.
+Countdown requires its dedicated command with integer duration 1–86400 seconds. The PC accepts modes 0–31 except 18 and 25. Modes 19 and 21 launch cartridges 33 and 41, respectively. Firmware mode 32 is reserved for arcade sessions. Independent gesture/spectrum scripts now check Wi-Fi control readiness and restore legal brightness 20, without requiring a USB audio connection. They remain standalone programs without unified camera/mode arbitration.
 
 An isolated ESP-IDF 5.5.4 build with public example network configuration succeeds; the image is 874800 bytes. Eleven real C++ engine cases and nine Python control/resource-release cases pass. C++ uses a fake clock/LED HAL; Python does not connect serial, UDP, microphones or models. No flashing, recording, audible output or new hardware acceptance occurred. Historical listening/hardware records do not validate this revision.
 
