@@ -67,7 +67,11 @@ class PlanningTests(unittest.TestCase):
                 text = template.format(n)
                 self.assertFalse(find_arcade_games(text), text)
                 self.assertEqual(exact_plan(text)['kind'], 'clarify', text)
-        for text in ('打开3个灯', '启动第3个灯光模式', '打开1号灯效', '打开第三首歌', '打开1号游戏，不启动'):
+        for text in ('打开第2个风扇', '打开第2台设备'):
+            self.assertFalse(find_arcade_games(text))
+            self.assertFalse((exact_plan(text) or {}).get('actions'))
+        for text in ('打开3个灯', '启动第3个灯光模式', '打开1号灯效', '打开第三首歌', '打开1号游戏，不启动',
+                     '打开第33个红色灯珠', '打开第3盏蓝灯', '开启第5种炫彩灯效', '打开3个红灯'):
             self.assertEqual(exact_plan(text)['actions'], [])
             plan = {'kind': 'control', 'actions': [{'tool': 'start_game', 'value': 1}]}
             self.assertEqual(validate_plan(plan, user_text=text)['actions'], [])

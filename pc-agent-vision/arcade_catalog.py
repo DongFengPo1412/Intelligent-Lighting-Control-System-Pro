@@ -138,10 +138,13 @@ def parse_chinese_number_1_to_100(s: str) -> Optional[int]:
     return None
 
 
-# Remove the complete object before looking for a numeric game alias.
+# A classifier can be separated from its noun by a color or other modifier.
+# Keep explicit game references (第3款游戏) and bare menu choices (第3个).
 _NUMBERED_DEVICE_OBJECT = re.compile(
-    r"[#＃第]?\s*[\d零一二三四五六七八九十百两]+\s*(?:号|个|個|款|颗|顆|盏|盞|首|种|種|段)?\s*"
-    r"(?:[灯燈]|光效|像素|LED|模式|歌曲?|音乐|音樂|曲目|曲子|颜色|顏色)", re.I
+    r"[#＃第]?\s*[\d零一二三四五六七八九十百两]+\s*(?:[号个個款颗顆盏盞首种種段]\s*)?"
+    r"(?:[灯燈]|光效|像素|LED|模式|歌|音乐|音樂|曲目|曲子|颜色|顏色)|"
+    r"(?:第\s*[\d零一二三四五六七八九十百两]+|[\d零一二三四五六七八九十百两]+\s*[号个個款颗顆盏盞首种種段])"
+    r"\s*[^，,。；;！？!?\d]{0,12}?(?:[灯燈]|光效|像素|LED|模式|歌曲|音乐|音樂|曲目|曲子|颜色|顏色)", re.I
 )
 
 
@@ -162,24 +165,17 @@ def find_arcade_games(text: str) -> set:
         if len(name) >= 2 and name not in RESERVED_LIGHTING_WORDS and name in norm:
             found.add(gid)
 
-    # Recognize #041, #41, #101
-    for m in re.finditer(r'[#＃](\d{1,3})(?!\d)', norm):
-        val = int(m.group(1))
-        if 1 <= val <= 101 and val in _CATALOG_CACHE:
-            found.add(val)
-
-    # Recognize 第41款 / 第41个 / 41号 / 第四十一款游戏 / 41款 / 第101款
-    for m in re.finditer(r'(?<!\d)(?:第\s*([0-9]{1,3}(?!\d)|[零一二三四五六七八九十百两]+)\s*[款个号关]?|([0-9]{1,3}|[零一二三四五六七八九十百两]+)\s*[号款关])\s*(?:小?游戏|街机|卡带)?', norm):
-        num_str = m.group(1) or m.group(2)
-        val = parse_chinese_number_1_to_100(num_str)
-        if val and 1 <= val <= 101 and val in _CATALOG_CACHE:
-            found.add(val)
-
-    # Recognize bare numbers in arcade commands: (启动/打开/开启/玩/运行/切换到/选/进/去玩) + digits or Chinese numbers
-    for m in re.finditer(r'(?:启动|打开|开启|玩|运行|切换到|选|进|去玩)\s*(?:([0-9]{1,3})(?=[号款关个]|卡带|游戏|街机|$|吧|一下|[，,。；;！!？?])|([零一二三四五六七八九十百两]+)(?=[号款关个]|卡带|游戏|街机|$|\s|[，,。；;！!]))|(?<!\d)([0-9]{1,3}|[零一二三四五六七八九十百两]+)\s*(?:小?游戏|街机|卡带|[号款关个])', norm):
-        num_str = m.group(1) or m.group(2) or m.group(3)
-        val = parse_chinese_number_1_to_100(num_str)
-        if val and 1 <= val <= 101 and val in _CATALOG_CACHE:
+    # Match an entire choice, never the leading number of an unrelated noun.
+    # A named game suffix is sufficient. Otherwise require a clause boundary.
+    for m in re.finditer(
+        rf"(?:[#＃第]\s*|启动|打开|开启|玩|运行|切换到|选|进|去玩)\s*({numeral})\s*[号款关个]?"
+        rf"|(?<![\d零一二三四五六七八九十百两])({numeral})\s*(?:[号款关个]|(?=小?游戏|街机|卡带))", norm
+    ):
+        tail = norm[m.end():].lstrip()
+        if tail and not re.match(r"小?游戏|街机|卡带|(?:吧|一下)?(?:[，,。；;！!？?]|$)", tail):
+            continue
+        val = parse_chinese_number_1_to_100(m.group(1) or m.group(2))
+        if val and val in _CATALOG_CACHE:
             found.add(val)
 
     return found
