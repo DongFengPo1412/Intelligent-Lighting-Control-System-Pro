@@ -443,13 +443,18 @@ class ProApi:
             visual = request.query.get("visual", "fluid")
             if visual not in ("fluid", "spectrum"):
                 raise ValueError("Music visual must be fluid or spectrum")
-            await asyncio.to_thread(self.playback.detach)
-            await asyncio.to_thread(self.music.play, raw, visual == "fluid")
+            await asyncio.to_thread(self.playback.play_upload, raw, visual == "fluid")
             return web.json_response(
                 {"started": True, "simulated": self.controller.port == "SIMULATION"}
             )
         except (ValueError, RuntimeError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        except ConnectionError as exc:
+            return web.json_response({"error": str(exc)}, status=503)
+        except web.HTTPException as exc:
+            return web.json_response({"error": exc.reason}, status=exc.status)
+        except Exception:
+            return web.json_response({"error": "Unable to start music playback"}, status=500)
 
     async def mcp(self, request):
         from urllib.parse import urlsplit

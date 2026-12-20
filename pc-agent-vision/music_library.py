@@ -535,12 +535,21 @@ class LibraryPlayback:
                 self._restore_display()
         return self.status()
 
+    def _clear_queue(self):
+        with self.state:
+            self.generation += 1
+            self.current, self.queue, self.cursor = None, [], -1
+            self.error, self.candidates = None, []
+
+    def play_upload(self, raw, fluid):
+        with self.operations:
+            # Drop the library queue only after decoding and board acceptance.
+            self.player.play(raw, fluid)
+            self._clear_queue()
+
     def detach(self, *, restore=False):
         with self.operations:
-            with self.state:
-                self.generation += 1
-                self.current, self.queue, self.cursor = None, [], -1
-                self.error, self.candidates = None, []
+            self._clear_queue()
             self.player.stop(forget=True)
             if restore:
                 self._restore_display()

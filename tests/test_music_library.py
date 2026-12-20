@@ -481,6 +481,90 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
             finally:
                 await music(action="stop")
 
+    async def test_upload_failure_keeps_queue_and_paused_audio(self):
+        api = self.web_server.pro_api
+        sf.write(self.songs / "A.wav", np.zeros(16000 * 8), 16000)
+        upload = self.songs / "B.wav"
+        sf.write(upload, np.zeros(16000 * 12), 16000)
+        api.library.configure(str(self.songs))
+        track_id = next(t["id"] for t in api.library.tracks if t["title"] == "A")
+        device = Device()
+        api.music.controller = device
+        try:
+            await asyncio.to_thread(api.playback.play, track_id)
+            self.assertTrue(await asyncio.to_thread(device.started.wait, 3))
+            await asyncio.to_thread(api.playback.pause)
+            api.playback.seek(2)
+            before = api.playback.status()
+            queue = list(api.playback.queue)
+            cached = api.music._full_pcm
+            for data, status in [(b"not audio", 400), (upload.read_bytes(), 503)]:
+                with self.subTest(status=status), patch.object(device, "set_mode", return_value=False):
+                    response = await self.client.post("/api/pro/music-upload?visual=spectrum", data=data)
+                    self.assertEqual(response.status, status)
+                    self.assertTrue((await response.json())["error"])
+                    self.assertEqual(api.playback.status(), before)
+                    self.assertEqual(api.playback.queue, queue)
+                    self.assertIs(api.music._full_pcm, cached)
+                    self.assertTrue(api.music.visual_fluid)
+            device.started.clear()
+            await asyncio.to_thread(api.playback.resume)
+            self.assertTrue(await asyncio.to_thread(device.started.wait, 3))
+            self.assertEqual(device.played, [8 * 32000, 6 * 32000])
+            device.started.clear()
+            response = await self.client.post("/api/pro/music-upload", data=upload.read_bytes())
+            self.assertEqual(response.status, 200)
+            self.assertTrue(await asyncio.to_thread(device.started.wait, 3))
+            self.assertEqual(device.played[-1], 12 * 32000)
+            self.assertIsNone(api.playback.current)
+            self.assertEqual((api.playback.queue, api.playback.cursor), ([], -1))
+        finally:
+            await asyncio.to_thread(api.playback.stop)
+            api.music.controller = api.controller
+
+    async def test_upload_and_catalog_selection_share_the_operation_lock(self):
+        api = self.web_server.pro_api
+        api.library.configure(str(self.songs))
+        track_id = api.library.tracks[0]["id"]
+        upload = self.root / "upload.wav"
+        sf.write(upload, np.zeros(16000 * 2), 16000)
+        entered, release = threading.Event(), threading.Event()
+        original_play = api.music.play
+
+        def hold_upload(source, fluid):
+            if isinstance(source, bytes):
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("Timed out waiting for upload")
+            return original_play(source, fluid)
+
+        selecting = threading.Event()
+
+        def select_track():
+            selecting.set()
+            return api.playback.play(track_id)
+
+        with patch.object(api.music, "play", side_effect=hold_upload):
+            request = asyncio.create_task(
+                self.client.post("/api/pro/music-upload", data=upload.read_bytes())
+            )
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                if api.playback.operations.acquire(blocking=False):
+                    api.playback.operations.release()
+                    self.fail("Upload did not hold the library playback lock")
+                selection = asyncio.create_task(asyncio.to_thread(select_track))
+                self.assertTrue(await asyncio.to_thread(selecting.wait, 3))
+                self.assertFalse(selection.done())
+            finally:
+                release.set()
+                response = await request
+            self.assertEqual(response.status, 200)
+            await selection
+            self.assertEqual(api.music.duration, 0.2)
+            self.assertEqual(api.playback.current["id"], track_id)
+            self.assertEqual(api.playback.queue, [track_id])
+
     async def test_chat_options_keep_the_current_track_running(self):
         api = self.web_server.pro_api
         sf.write(self.songs / "演唱者 - 测试.wav", np.zeros(16000 * 12), 16000)
