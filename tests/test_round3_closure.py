@@ -151,7 +151,7 @@ class F16Semantic101Tests(unittest.TestCase):
             self.assertEqual(res["actions"][0]["value"], 101)
 
         # Out of range 102 and negations/questions/chat must not trigger #101
-        self.assertIsNone(exact_plan("启动102号游戏"))
+        self.assertEqual(exact_plan("启动102号游戏"), {"kind": "clarify", "actions": []})
         for non_trigger in ("别玩微光纪元", "不要打开101号游戏", "微光纪元是什么游戏", "今天天气怎么样"):
             r = exact_plan(non_trigger)
             self.assertTrue(r is None or r.get("actions") == [], f"Unexpected action for {non_trigger}: {r}")

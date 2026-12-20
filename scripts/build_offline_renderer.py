@@ -174,6 +174,8 @@ def build(clang, sysroot, out):
     command = [
         clang,
         "--target=wasm32",
+        # Select the generated ESP timer/random stubs in display_types.h.
+        "-DESP_PLATFORM",
         "-D_LIBCPP_HAS_NO_THREADS=1",
         "-std=c++17",
         "-O1",
