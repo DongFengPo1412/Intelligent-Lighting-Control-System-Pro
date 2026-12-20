@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import random
 import re
+import tempfile
 import threading
 import unicodedata
 
@@ -123,24 +124,24 @@ class MusicLibrary:
             raise ValueError("音乐文件夹不存在或无法访问，请检查磁盘连接。") from exc
         if not folder.is_dir():
             raise ValueError("曲库路径必须是文件夹。")
-        with self.lock:
-            if self.scanning:
-                raise ValueError("曲库正在扫描，请稍后再修改目录。")
-            self.root = str(folder)
-            self.tracks = []
-            self._paths = {}
-            self.settings.parent.mkdir(parents=True, exist_ok=True)
-            self.settings.write_text(
-                json.dumps({"root": self.root}, ensure_ascii=False), encoding="utf-8"
-            )
-        return self.scan()
+        return self.scan(new_root=str(folder))
 
-    def scan(self):
+    def _save_root(self, root):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=self.settings.parent, delete=False) as output:
+            pending = Path(output.name)
+        try:
+            pending.write_text(json.dumps({"root": root}, ensure_ascii=False), encoding="utf-8")
+            pending.replace(self.settings)
+        finally:
+            pending.unlink(missing_ok=True)
+
+    def scan(self, *, new_root=None):
         with self.lock:
             if self.scanning:
                 raise ValueError("曲库正在扫描，请稍后再试。")
             self.scanning = True
-            root = self.root
+            root = self.root if new_root is None else new_root
         try:
             if not root:
                 return self.status()
@@ -148,8 +149,12 @@ class MusicLibrary:
             if not folder.is_dir():
                 raise ValueError("曲库目录不可用，请检查磁盘连接。")
             tracks, paths, tags_cache = [], {}, {}
+            def check_root(error):
+                if not error.filename or Path(error.filename) == folder:
+                    raise error
+
             # Do not follow directory links or junctions into another library.
-            for directory, dirs, names in os.walk(folder, followlinks=False):
+            for directory, dirs, names in os.walk(folder, followlinks=False, onerror=check_root):
                 dirs[:] = [
                     d for d in dirs if safe_directory(Path(directory) / d, folder)
                 ]
@@ -202,6 +207,10 @@ class MusicLibrary:
                 key=lambda t: (normalized(t["artist"]), normalized(t["title"]), t["id"])
             )
             with self.lock:
+                # Publish only a fully scanned, successfully persisted catalog.
+                if new_root is not None:
+                    self._save_root(root)
+                    self.root = root
                 self.tracks, self._paths, self.error = tracks, paths, None
                 self._tags = tags_cache
             if self.tag_cache:
@@ -213,8 +222,10 @@ class MusicLibrary:
                 except OSError:
                     pass  # The in-memory catalog remains usable without caching.
         except (OSError, ValueError) as exc:
+            if new_root is not None:
+                raise ValueError(f"无法切换曲库：{exc}") from exc
             with self.lock:
-                self.tracks, self._paths, self.error = [], {}, str(exc)
+                self.error = str(exc)
         finally:
             with self.lock:
                 self.scanning = False
@@ -430,10 +441,10 @@ class LibraryPlayback:
             self.error, self.candidates = None, []
         worker = self.player.thread
         threading.Thread(
-            target=self._after_song, args=(worker, generation, visual), daemon=True
+            target=self._after_song, args=(worker, generation), daemon=True
         ).start()
 
-    def _after_song(self, worker, generation, visual):
+    def _after_song(self, worker, generation):
         worker.join()
         with self.operations:
             if generation != self.generation or self.player.cancel.is_set():
@@ -451,6 +462,7 @@ class LibraryPlayback:
                 else:
                     self._restore_display()
                     return
+                visual = "fluid" if self.player.visual_fluid else "spectrum"
                 self._start(self.queue[index], self.queue, index, visual)
             except (OSError, ValueError, RuntimeError, ConnectionError) as exc:
                 self.error = str(exc)
@@ -470,8 +482,8 @@ class LibraryPlayback:
 
     def pause(self):
         with self.operations:
-            self.generation += 1
             self.player.pause()
+            self.generation += 1
         return self.status()
 
     def resume(self):
@@ -490,9 +502,8 @@ class LibraryPlayback:
                 self.error = None
             worker = self.player.thread
             if worker:
-                visual = "fluid" if self.player.visual_fluid else "spectrum"
                 threading.Thread(
-                    target=self._after_song, args=(worker, generation, visual), daemon=True
+                    target=self._after_song, args=(worker, generation), daemon=True
                 ).start()
         return self.status()
 
@@ -501,7 +512,6 @@ class LibraryPlayback:
             if not self.current and not getattr(self.player, "_full_pcm", b""):
                 raise ValueError("当前没有正在播放的歌曲。")
             was_running = self.player.running or not getattr(self.player, "paused", False)
-            self.generation += 1
             self.player.seek(position_seconds)
             with self.state:
                 self.generation += 1
@@ -509,9 +519,8 @@ class LibraryPlayback:
                 self.error = None
             worker = self.player.thread
             if was_running and worker:
-                visual = "fluid" if self.player.visual_fluid else "spectrum"
                 threading.Thread(
-                    target=self._after_song, args=(worker, generation, visual), daemon=True
+                    target=self._after_song, args=(worker, generation), daemon=True
                 ).start()
         return self.status()
 
@@ -523,11 +532,15 @@ class LibraryPlayback:
                 self._restore_display()
         return self.status()
 
-    def detach(self):
+    def detach(self, *, restore=False):
         with self.operations:
-            self.stop(False)
             with self.state:
+                self.generation += 1
                 self.current, self.queue, self.cursor = None, [], -1
+                self.error, self.candidates = None, []
+            self.player.stop(forget=True)
+            if restore:
+                self._restore_display()
 
     def _restore_display(self):
         # Preserve a user-selected mode that replaced the music display.

@@ -758,7 +758,7 @@ class VoiceListener:
 
                     # Normalize high-frequency ASR homophones of "结束对话" while awake without negations.
                     sleep_clean = re.sub(r'[，,。.!！?？、…~\s]', '', cmd_to_exec)
-                    if (not any(neg in sleep_clean for neg in ConversationSession.NEGATIONS)
+                    if (not ConversationSession.keep_open(cmd_to_exec)
                             and re.fullmatch(r'(?:结束|接触)(?:对话|的|队|对)|(?:结束了?|就到这里)', sleep_clean)):
                         cmd_to_exec = "结束对话"
 

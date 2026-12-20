@@ -245,7 +245,7 @@ def validate_plan(plan, user_text=None):
             if tool == 'start_game':
                 from arcade_catalog import has_numbered_device_object
                 if (has_numbered_device_object(user_text) or cancel_game_request(user_text)
-                        or _malformed_game_id(user_text)):
+                        or hold_game_request(user_text) or _malformed_game_id(user_text)):
                     return {'kind': 'clarify', 'actions': []}
                 if _non_game_quantity(user_text) and not re.search(r'游戏|街机|卡带|玩|[#＃]', user_text):
                     return {'kind': 'clarify', 'actions': []}
@@ -366,6 +366,12 @@ def _countdown_seconds(number, unit):
         value += Decimal('0.5')
     seconds = value * (3600 if '小时' in unit else 60 if '分' in unit else 1)
     return int(seconds) if 1 <= seconds <= 86400 and int(seconds) == seconds else None
+
+
+def hold_game_request(text):
+    # A trailing request to wait leaves the launch undecided.
+    return bool(re.search(r'(?:等等|等一下|稍等|等一等)(?:吧|啊|呀)?[，,。.!！?？；;]*$',
+                          re.sub(r'\s+', '', text)))
 
 
 def cancel_game_request(text):
@@ -502,6 +508,8 @@ def exact_plan(text):
 
     # 2. Arcade negations, conditions, mixed clauses, and disclaimers
     has_game_intent = bool(re.search(r'(?:小?游戏|街机|卡带)', compact) or find_arcade_games(text) or find_arcade_games(compact))
+    if hold_game_request(text) and (has_game_intent or re.search(r'(?:启动|打开|玩|运行|进入)[#＃第]?\d', compact)):
+        return {'kind': 'clarify', 'actions': []}
     has_neg_or_condition = bool(re.search(r'(?:不要|别|不想|不用|不玩|别玩|停止|退出|关掉|结束|不是|但|但是|不过|先不要|先别|暂不|千万别|绝不|禁止|不要启动|别启动)', compact))
     all_neg, neg_games = extract_negated_games(text)
 
@@ -773,8 +781,7 @@ chat或clarify的字段必须是 effect保持现状,timer_seconds0,brightness-1,
             return False
         if ConversationSession.should_end(text):
             return True
-        compact = re.sub(r'[，,。.!！?？\s]', '', text)
-        if any(neg in compact for neg in ConversationSession.NEGATIONS):
+        if ConversationSession.keep_open(text):
             return False
         if not re.search(r'(?:睡|走|下线|关机|休息|不聊|再聊|下次|明天|回聊|忙|bye|see\s*you|结束|挂了|先去|拜|停|歇|回见|再会|下回|撤)', text, re.I):
             return False

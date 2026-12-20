@@ -20,7 +20,7 @@ from typing import List, Dict, Any, Optional, Tuple
 from kurisu_prompt import KURISU_SYSTEM_PROMPT
 from light_tools import LIGHT_TOOL_DEFINITIONS, execute_tool
 from light_controller import get_light_controller
-from semantic_control import SemanticControl, ARGUMENTS, describe_action, cancel_game_request
+from semantic_control import SemanticControl, ARGUMENTS, describe_action, cancel_game_request, hold_game_request
 from arcade_catalog import has_numbered_device_object
 from memory_store import configured_memory
 
@@ -90,7 +90,7 @@ class KurisuAgent:
                 from arcade_catalog import resolve_arcade_game
                 res = resolve_arcade_game(target_gid)
                 gid = res[0] if res else (int(target_gid) if str(target_gid).isdigit() else None)
-                if has_numbered_device_object(last_msg) or cancel_game_request(last_msg):
+                if has_numbered_device_object(last_msg) or cancel_game_request(last_msg) or hold_game_request(last_msg):
                     return {'status': 'error', 'error': 'conflicting_game_request'}
                 if all_neg or (gid and gid in neg_games):
                     print(f"[安全拦截] 阻止执行与本轮用户明确否定冲突的游戏指令: {name}={arguments}")
@@ -250,7 +250,9 @@ class KurisuAgent:
                         return ''
 
                     if plan['kind'] == 'clarify':
-                        if has_numbered_device_object(user_message):
+                        if hold_game_request(user_message):
+                            prompt = '暂不启动。准备好后请再说一次游戏名称或编号。\n起動を保留します。準備ができたらゲーム名か番号をもう一度教えてね。'
+                        elif has_numbered_device_object(user_message):
                             prompt = '请说出具体的灯效或歌曲名称。\n照明効果や曲の名前を教えてね。'
                         elif re.search(r'游戏|街机|卡带|[号款]|[#＃第]\d|玩', user_message):
                             prompt = '请告诉我游戏名称或 1 到 101 之间的编号。\nゲーム名か、1から101までの番号を教えてね。'

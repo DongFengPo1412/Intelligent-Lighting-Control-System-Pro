@@ -438,15 +438,10 @@ async def run_chat(message: str, cancelled=None):
 
             interrupt_music = pro_api and getattr(getattr(pro_api, 'music', None), 'running', False)
             if interrupt_music:
-                # Inspect the command before the ordinary chat interruption.
-                # Pause must capture the position while the player is running.
+                # Let music commands validate the request before replacing audio.
+                # Only ordinary chat needs to free the channel for speech here.
                 from music_commands import parse_music_request
-                request = parse_music_request(message, include_mentions=True) or {}
-                # Queue options apply in place, without stopping or restarting the track.
-                interrupt_music = request.get("action") not in (
-                    "mention", "status", "pause", "shuffle", "sequential",
-                    "repeat_one", "repeat_all", "repeat_off",
-                )
+                interrupt_music = parse_music_request(message, include_mentions=True) is None
             if interrupt_music:
                 stop_fut = loop.run_in_executor(None, lambda: pro_api.playback.stop(False))
                 try:

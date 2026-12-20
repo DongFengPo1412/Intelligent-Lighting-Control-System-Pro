@@ -32,24 +32,26 @@ class ConversationSession:
         "バイバイ",
     }
 
-    NEGATIONS = ("不要", "别", "不能", "禁止", "先别", "不是", "不准")
+    NEGATIONS = ("不要", "别", "不能", "禁止", "先别", "不是", "不准", "不想", "不打算", "不希望")
 
     def __init__(self, continuous=True):
         self.continuous = continuous
 
     @classmethod
+    def keep_open(cls, text: str) -> bool:
+        # Check the original utterance before punctuation removal, ASR repair
+        # or model fallback. Leaving a game does not end a voice session.
+        compact = re.sub(r"[\s，。、.!,！~～]", "", text or "")
+        return (any(neg in compact for neg in cls.NEGATIONS)
+                or bool(re.search(r"[?？]|[吗呢]$|怎么|如何|意思|什么|游戏|街机|卡带|[“”「」]", compact)))
+
+    @classmethod
     def should_end(cls, text: str) -> bool:
-        if not text:
+        if not text or cls.keep_open(text):
             return False
-        clean = re.sub(r"[\s，。！？、.!?,~～]", "", text)
-        if any(neg in clean for neg in cls.NEGATIONS):
-            return False
-        if clean in cls.END_PHRASES:
-            return True
-        for phrase in cls.END_PHRASES:
-            if clean.startswith(phrase) or clean.endswith(phrase):
-                return True
-        return False
+        clean = re.sub(r"[\s，。！、.!,~～]", "", text)
+        clean = re.sub(r"^(?:好的?|行|谢谢你?|请|那就|那)+", "", clean)
+        return clean in cls.END_PHRASES or clean.rstrip("吧啦啊了") in cls.END_PHRASES
 
     def after_reply(self):
         return self.continuous

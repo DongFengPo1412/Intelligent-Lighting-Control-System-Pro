@@ -30,6 +30,7 @@ class Device:
         self.playback_started_at = None
         self.playback_cancel = threading.Event()
         self.played = []
+        self.started = threading.Event()
         self.peaks, self.energies = [], []
 
     def set_mode(self, mode):
@@ -46,6 +47,7 @@ class Device:
         self.playback_cancel.clear()
         self.playback_started_at = time.monotonic()
         self.played.append(len(pcm))
+        self.started.set()
         self.peaks.append(
             float(np.max(np.abs(np.frombuffer(pcm, dtype="<i2").astype(float)))) / 32768
         )
@@ -209,6 +211,7 @@ class LibraryContracts(unittest.TestCase):
 
     def test_stop_invalidates_pending_auto_next(self):
         self.queue.play(self.library.tracks[0]["id"])
+        self.assertTrue(self.device.started.wait(2))
         self.queue.stop()
         time.sleep(0.25)
         self.assertEqual(len(self.device.played), 1)
@@ -218,10 +221,61 @@ class LibraryContracts(unittest.TestCase):
     def test_switching_does_not_let_old_song_start_an_extra_song(self):
         songs = self.library.all_matches("周杰伦")
         self.queue.play(songs[0]["id"], scope="周杰伦")
+        self.assertTrue(self.device.started.wait(2))
         self.queue.step(1)
         self.wait_idle()
         self.assertEqual(len(self.device.played), 2)
         self.assertEqual(self.queue.current["id"], songs[1]["id"])
+
+    def test_failed_seek_keeps_auto_advance_and_current_visual(self):
+        self.queue.play(self.library.tracks[0]["id"])
+        self.player.visual_fluid = False
+        generation = self.queue.generation
+        for invalid in (-1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                self.queue.seek(invalid)
+            self.assertEqual(self.queue.generation, generation)
+        self.wait_idle()
+        self.assertEqual(len(self.device.played), 4)
+        self.assertFalse(self.player.visual_fluid)
+
+    def test_paused_seek_to_end_resumes_at_clamped_position(self):
+        self.queue.play(self.library.tracks[0]["id"], single=True)
+        self.queue.pause()
+        self.queue.seek(self.player.duration)
+        offset = self.player.position
+        self.assertGreater(offset, 0)
+        self.queue.resume()
+        self.assertAlmostEqual(self.player._start_offset, offset)
+
+    def test_detach_during_audio_preparation_never_dispatches_the_old_song(self):
+        preparing = threading.Event()
+
+        def preprocessing(pcm, **kwargs):
+            preparing.set()
+            self.player.cancel.wait(2)
+            return pcm
+
+        with patch("music_engine.process_speaker_audio", side_effect=preprocessing):
+            self.queue.play(self.library.tracks[0]["id"])
+            self.assertTrue(preparing.wait(2))
+            self.queue.detach()
+        self.assertEqual(self.device.played, [])
+        self.assertFalse(self.player._full_pcm)
+
+    def test_unknown_song_gives_text_feedback_without_interrupting_music(self):
+        first = self.library.tracks[0]["id"]
+        sf.write(self.library.path(first), np.zeros(16000 * 12), 16000)
+        self.queue.play(first)
+        self.assertTrue(self.device.started.wait(2))
+        worker = self.player.thread
+        with patch("music_engine.decode_audio", side_effect=ValueError("bad file")):
+            with self.assertRaises(ValueError):
+                self.queue.step(1)
+        self.assertIs(self.player.thread, worker)
+        result = self.commands.handle("播放不存在的歌曲abcdef")
+        self.assertFalse(result["speak"])
+        self.assertTrue(self.player.running)
 
     def test_repeat_one_and_shuffle_keep_current_and_have_no_duplicate_ids(self):
         self.queue.set_options(repeat="one")
@@ -376,9 +430,67 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(api.music.running, message)
                     self.assertFalse(api.music.paused)
                     self.assertEqual(api.playback.current["id"], track_id)
-                    output.assert_called_once()
+                    self.assertEqual(output.call_count, 1, message)
+                for message in ("继续播放", "继续", "恢复播放", "别暂停音乐", "不要停止音乐",
+                                "不要停止音乐了", "别暂停音乐吧", "“下一首”是什么意思？",
+                                "《测试》", "播放不存在的歌", "播放第9首"):
+                    result = await self.client.post("/api/chat", json={"message": message})
+                    self.assertEqual(result.status, 200)
+                    self.assertTrue((await result.json())["reply"])
+                    self.assertTrue(api.music.running, message)
+                    self.assertFalse(api.music.paused)
+                    self.assertEqual(output.call_count, 1, message)
             finally:
                 await self.client.post("/api/pro/music", json={"stop": True})
+
+    async def test_folder_switch_keeps_old_state_only_on_failure(self):
+        api = self.web_server.pro_api
+        async def configure(folder):
+            return await self.client.post(
+                "/api/pro/library", json={"action": "configure", "root": str(folder)}
+            )
+
+        self.assertEqual((await configure(self.songs)).status, 200)
+        track = api.library.tracks[0]
+        api.playback.play(track["id"])
+        api.playback.pause()
+        api.playback.candidates = [track]
+        settings = api.library.settings.read_bytes()
+        other = self.root / "other"
+        other.mkdir()
+        sf.write(other / "另一个歌手 - 新歌.wav", np.zeros(3200), 16000)
+        self.assertEqual((await configure(self.root / "missing")).status, 400)
+        with patch("music_library.os.walk", side_effect=OSError("scan failed")):
+            self.assertGreaterEqual((await configure(other)).status, 400)
+        with patch.object(Path, "replace", side_effect=OSError("settings unavailable")):
+            self.assertEqual((await configure(other)).status, 400)
+        self.assertEqual(api.library.settings.read_bytes(), settings)
+        self.assertEqual(api.library.tracks, [track])
+        self.assertEqual(api.playback.current, track)
+        self.assertTrue(api.music.paused)
+        self.assertTrue(api.music._full_pcm)
+        self.assertEqual((await configure(other)).status, 200)
+        self.assertEqual(api.library.tracks[0]["title"], "新歌")
+        self.assertIsNone(api.playback.current)
+        self.assertFalse(api.playback.queue or api.playback.candidates)
+        self.assertFalse(api.music._full_pcm or api.music.paused)
+        self.assertEqual((api.music.duration, api.music.position), (0., 0.))
+        for action in ("resume", "next", "previous"):
+            response = await self.client.post("/api/pro/music", json={"action": action})
+            self.assertEqual(response.status, 400)
+            self.assertFalse(api.music.running)
+
+        api.playback.play(api.library.tracks[0]["id"])
+        api.playback.pause()
+        with patch.object(api.music, "_stop", side_effect=RuntimeError("timeout")):
+            response = await configure(self.songs)
+        self.assertEqual(response.status, 400)
+        self.assertIn("曲库已更新", (await response.json())["error"])
+        self.assertEqual(api.library.tracks, [track])
+        self.assertIsNone(api.playback.current)
+        self.assertFalse(api.playback.queue or api.music._full_pcm or api.music.paused)
+        with self.assertRaises(ValueError):
+            api.playback.resume()
 
     async def test_malformed_commands_and_root_are_rejected(self):
         for url, payload in (

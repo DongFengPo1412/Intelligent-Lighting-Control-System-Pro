@@ -229,6 +229,27 @@ class ListenerLifecycleTests(unittest.TestCase):
                     listener._process_utterance(bytes(1600))
                     self.assertEqual(events, [('wake', '助手'), ('question', question)])
 
+    def test_wake_preserves_questions_and_negated_farewells(self):
+        for text in ('我不想结束对话', '不要结束对话', '结束对话？', '结束对话吗？',
+                     '再见怎么说', '退出游戏', '我不想休眠', '请退出游戏吧'):
+            with self.subTest(text=text):
+                listener = self._create_isolated_listener()
+                listener.is_awake = listener.session.continuous = True
+                listener.wake_detector.detect = lambda pcm: '助手'
+                segment = types.SimpleNamespace(text='助手，' + text)
+                listener.whisper_model.transcribe = lambda *a, **k: ([segment], object())
+                listener._acknowledge_wake = lambda keyword=None: None
+                heard = []
+                listener.callback = heard.append
+                listener._process_utterance(bytes(1600))
+                self.assertEqual(heard, [text])
+                self.assertTrue(listener.is_awake)
+                with patch('urllib.request.build_opener') as network:
+                    self.assertFalse(SemanticControl().is_farewell(text))
+                    network.assert_not_called()
+        for text in ('结束对话', '再见！', '谢谢你，再见。', '先不聊了', '请结束对话吧'):
+            self.assertTrue(ConversationSession.should_end(text), text)
+
     def test_waiting_led_matches_mid_listening_and_retries_rejected_update(self):
         listener = self._create_isolated_listener()
         del listener.__dict__['_update_board_led']

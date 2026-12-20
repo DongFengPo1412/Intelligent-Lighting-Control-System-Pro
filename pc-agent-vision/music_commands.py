@@ -81,6 +81,13 @@ def parse_music_request(text, *, include_mentions=False):
     question = bool(re.search(r"[？?]|(?:吗|呢)$", text))
     withdrawal = r"(?:取消|算了|撤销)(?:一下)?(?:吧|了|啊|呀|啦)?"
     withdrawn = bool(re.search(withdrawal + "$", compact))
+    negative = re.match(r"^(?:我)?(?:先)?(?:不要|别|不想|不用|禁止|不)(?:再)?(.+)$", compact)
+    verb = negative[1].rstrip("了吧啊呀啦吗呢") if negative else ""
+    reference = re.match(r"""^[“‘「『《"'](.+?)[”’」』》"']""", text)
+    if ((negative and (verb in controls or negative[1] in controls
+                       or re.match(r"^(?:播放|点播|放一首|听)", verb)))
+            or (reference and (text.startswith("《") or normalized(reference[1]) in controls))):
+        return dict(action="mention") if include_mentions else None
     if quoted or question or withdrawn:
         verb = re.sub(rf"(?:吗|呢|{withdrawal})$", "", compact)
         if include_mentions and (verb in controls or re.match(r"^(?:播放|点播|放一首|我想听)", verb)):
@@ -257,8 +264,10 @@ class MusicCommands:
     def label(track):
         return (track["artist"] + " - " if track["artist"] else "") + track["title"]
 
-    @staticmethod
-    def reply(message, speak=True, error=False, spoken_reply=None):
+    def reply(self, message, speak=True, error=False, spoken_reply=None):
+        # A failed lookup or request for clarification must not speak over a track.
+        if getattr(getattr(self.playback, "player", None), "running", False):
+            speak = False
         return dict(reply=message, speak=speak, error=error, spoken_reply=spoken_reply)
 
     def started(self, result):

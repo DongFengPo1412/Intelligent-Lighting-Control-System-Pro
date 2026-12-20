@@ -142,15 +142,19 @@ class ProApi:
                 operation = data.get("action", "scan")
                 if operation not in ("configure", "scan"):
                     raise ValueError("Unknown library operation")
-                await asyncio.to_thread(self.playback.stop)
-                if operation == "configure":
-                    result = await asyncio.to_thread(
-                        self.library.configure, data["root"]
-                    )
-                elif operation == "scan":
-                    result = await asyncio.to_thread(self.library.scan)
-                else:
-                    raise ValueError("Unknown library operation")
+
+                def refresh_library():
+                    with self.playback.operations:
+                        catalog = (self.library.configure(data["root"])
+                                   if operation == "configure" else self.library.scan())
+                        if not catalog["error"]:
+                            try:
+                                self.playback.detach(restore=True)
+                            except (OSError, RuntimeError) as exc:
+                                raise RuntimeError(f"曲库已更新，但原播放未正常结束：{exc}") from exc
+                        return catalog
+
+                result = await asyncio.to_thread(refresh_library)
             elif action == "memory":
                 if request.method == "DELETE":
                     result = {"removed": self.agent.memory.forget(data["id"])}

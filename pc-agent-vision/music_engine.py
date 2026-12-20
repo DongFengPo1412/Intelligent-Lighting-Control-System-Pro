@@ -251,8 +251,8 @@ class MusicPlayer:
     def _play(self, raw, fluid=True, start_offset=0.0, _decoded_pcm=None):
         if type(fluid) is not bool:
             raise ValueError("Music visual must be fluid or spectrum")
-        self._stop(keep_paused=True)
         pcm = _decoded_pcm if _decoded_pcm is not None else decode_audio(raw)
+        self._stop(keep_paused=True)
         self._full_pcm = pcm
         self.cancel.clear()
         self._explicit_stop = False
@@ -311,7 +311,7 @@ class MusicPlayer:
                 raise ValueError("当前没有可恢复播放的音乐。")
             offset = (
                 self._position
-                if (self.paused and 0.0 <= self._position < max(0.0, self.duration - 0.05))
+                if (self.paused and 0.0 <= self._position < self.duration)
                 else 0.0
             )
             self._play(
@@ -435,6 +435,7 @@ class MusicPlayer:
             ) if rem_pcm else b""
             if (
                 speaker_pcm
+                and not self.cancel.is_set()
                 and not self.controller.play_audio_pcm(speaker_pcm)
                 and not self.cancel.is_set()
             ):
@@ -473,9 +474,18 @@ class MusicPlayer:
             elif resume_listener and resume_listener.is_listening:
                 resume_listener.resume()
 
-    def stop(self):
+    def stop(self, *, forget=False):
         with self.operations:
-            self._stop(keep_paused=False)
+            try:
+                self._stop(keep_paused=False)
+            finally:
+                if forget:
+                    # A transport failure must not leave the old library resumable.
+                    self._full_pcm = b""
+                    self.paused = False
+                    self.duration = self._position = self._start_offset = 0.0
+                    self.error = None
+                    self.features, self.analysis_stats = {}, {}
 
     def _stop(self, keep_paused=False):
         active = self.running

@@ -126,6 +126,11 @@ class SpokenCommandTests(unittest.TestCase):
         query = {"kind": "control", "actions": [{"tool": "get_device_status", "value": 0}]}
         self.assertEqual(validate_plan(query, user_text="设备状态？"), query)
 
+    def test_ambiguous_launch_waits_for_clarification(self):
+        for text in ("启动 1 号游戏，等一下", "打开贪吃蛇，先等一下吧", "启动1号游戏等等"):
+            self.assertEqual(exact_plan(text), {"kind": "clarify", "actions": []}, text)
+        self.assertEqual(exact_plan("启动1号游戏")["actions"][0]["value"], 1)
+
     def test_retracted_game_commands_do_not_reach_the_device(self):
         from semantic_control import validate_plan
         agent = self.make_agent()
