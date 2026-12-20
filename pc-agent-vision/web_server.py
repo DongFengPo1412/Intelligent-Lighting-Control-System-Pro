@@ -436,7 +436,14 @@ async def run_chat(message: str, cancelled=None):
                 _finish_job("unsubmitted_cancelled", "Server is shutting down during lock wait")
                 raise RuntimeError("Server is shutting down: rejecting new chat requests")
 
-            if pro_api and getattr(pro_api, 'music', None) and getattr(pro_api.music, 'running', False):
+            interrupt_music = pro_api and getattr(getattr(pro_api, 'music', None), 'running', False)
+            if interrupt_music:
+                # Inspect the command before the ordinary chat interruption.
+                # Pause must capture the position while the player is running.
+                from music_commands import parse_music_request
+                request = parse_music_request(message, include_mentions=True) or {}
+                interrupt_music = request.get("action") not in ("mention", "status", "pause")
+            if interrupt_music:
                 stop_fut = loop.run_in_executor(None, lambda: pro_api.playback.stop(False))
                 try:
                     await asyncio.shield(stop_fut)

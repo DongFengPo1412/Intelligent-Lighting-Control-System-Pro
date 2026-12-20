@@ -1,3 +1,5 @@
+"""Standalone Python registry tests. The firmware catalog assigns #101 to MicroLight."""
+
 import unittest
 from arcade.game_101_spyhunter import (
     Game101SpyHunter,

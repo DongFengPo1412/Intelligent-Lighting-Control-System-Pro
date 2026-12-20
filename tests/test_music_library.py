@@ -167,6 +167,15 @@ class LibraryContracts(unittest.TestCase):
         self.assertFalse(self.player.running)
         self.assertEqual(parse_music_request("现在放的什么歌？")["action"], "status")
 
+    def test_question_and_quote_punctuation_precedes_music_controls(self):
+        for text in ("下一首？", "暂停?", "“停止音乐”", '"播放停止"', "「继续」", "播放下一首，算了"):
+            self.assertIsNone(parse_music_request(text), text)
+            self.assertIsNone(self.commands.handle(text), text)
+        for text, action in (("下一首！", "next"), ("暂停。", "pause"), ("停止音乐", "stop"),
+                             ("取消循环", "repeat_off"), ("这是什么歌？", "status")):
+            self.assertEqual(parse_music_request(text)["action"], action, text)
+        self.assertEqual(parse_music_request("播放《晴天》")["query"], "晴天")
+
     def test_real_asr_homophones_resolve_against_the_catalog(self):
         sf.write(self.music / "周杰伦 - 七里香.wav", np.zeros(2400), 16000)
         self.library.scan()
@@ -320,6 +329,22 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
         state = await (await self.client.get("/api/pro/status")).json()
         self.assertEqual(state["music"]["current"]["title"], "测试")
         self.assertTrue(state["simulated"])
+
+    async def test_chat_checks_intent_before_interrupting_music(self):
+        api = self.web_server.pro_api
+        with patch.object(api.music, "running", True), patch.object(api.playback, "stop") as stop, \
+                patch.object(api.playback, "pause") as pause, patch.object(api.playback, "step") as step:
+            for message in ("下一首？", "暂停？", "“停止音乐”", "现在放的什么歌？"):
+                result = await self.client.post("/api/chat", json={"message": message})
+                self.assertEqual(result.status, 200)
+                self.assertTrue((await result.json())["reply"])
+                stop.assert_not_called()
+                pause.assert_not_called()
+                step.assert_not_called()
+            result = await self.client.post("/api/chat", json={"message": "暂停音乐"})
+            self.assertIn("已暂停", (await result.json())["reply"])
+            pause.assert_called_once_with()
+            stop.assert_not_called()
 
     async def test_malformed_commands_and_root_are_rejected(self):
         for url, payload in (

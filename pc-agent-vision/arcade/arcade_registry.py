@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 arcade_registry.py —— 街机游戏卡带中央注册中心与版本管理
-维护所有已实现卡带的索引、状态、元数据，并支持实例化与动态加载
+此表维护独立 Python 卡带实现的元数据与实例化逻辑。
+语音和固件使用 arcade_catalog.py 中的编号，正式 101 号为 MicroLight。
 """
 
 from typing import Dict, List, Optional, Type, Any

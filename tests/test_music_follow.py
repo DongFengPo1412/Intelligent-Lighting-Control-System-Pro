@@ -1,6 +1,7 @@
 """Timing and frequency contracts without any audio/serial/network device."""
 
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -21,6 +22,7 @@ class SlowController:
         self.delay = delay
         self.start_delay = start_delay
         self.mir = []
+        self.first_active_frame = threading.Event()
         self.spectrum = []
         self.mode = None
 
@@ -36,6 +38,8 @@ class SlowController:
 
     def music_features(self, energy, flux, onset, tempo, phase, bands=None):
         self.mir.append((time.monotonic(), energy, bands))
+        if energy > 0:
+            self.first_active_frame.set()
         time.sleep(self.delay)
         return True
 
@@ -45,6 +49,12 @@ class SlowController:
 
 
 class MusicFollowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Production decode_audio imports this before starting the player.
+        # Our PCM fixture bypasses the decoder, so mirror that startup here.
+        import scipy.signal
+
     def play(self, controller, fluid=True):
         t = np.arange(int(controller.duration * 16000)) / 16000
         pcm = (np.sin(t * 2 * np.pi * 440) * 6000).astype("<i2").tobytes()
@@ -137,12 +147,13 @@ class MusicFollowTests(unittest.TestCase):
         pcm = (np.sin(np.arange(6400) * 0.2) * 6000).astype("<i2").tobytes()
         with patch("music_engine.decode_audio", return_value=pcm):
             player.play(b"fixture")
-        time.sleep(0.15)
+        self.assertTrue(controller.first_active_frame.wait(2))
         player.visual_fluid = False
         player.thread.join(2)
+        self.assertFalse(player.thread.is_alive())
         self.assertIsNone(player.error)
         self.assertTrue(controller.mir)
-        self.assertTrue(controller.spectrum)
+        self.assertGreater(len(controller.spectrum), 1)  # Active frame plus final reset.
 
 
 if __name__ == "__main__":

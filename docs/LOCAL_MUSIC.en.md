@@ -12,6 +12,8 @@ Embedded title/artist tags take priority over filenames. Source files are not mo
 
 With the complete voice service, wake first and request a song in Chinese, for example `播放周杰伦的七里香`, an artist collection with `播放艾伦沃克的歌`, or `下一首`, `上一首`, `停止音乐`, `随机播放`, `顺序播放`, `单曲循环`, `列表循环`, `取消循环`. Ambiguous matches require clarification or a numbered selection such as `播放第2首`. This uses bounded request patterns and catalog matching, not unrestricted language understanding. Use `暂停音乐` to pause and `继续播放` to resume from the saved position. Text chat uses the same router. Playback itself confirms a song request, avoiding overlapping TTS.
 
+Text chat checks intent before interrupting playback. `下一首？` and `“停止音乐”` leave playback unchanged. `这是什么歌？` requests the current track and returns text only during playback. Voice wake-up retains its separate interruption policy.
+
 During Wi-Fi music, the complete voice service can monitor the wake word. Acoustic KWS and unprompted ASR must both confirm it before cancelling the song and accepting the next command. Lyrics do not directly enter normal command transcription. Reference-audio processing is not a claim of mature acoustic AEC; false/missed wakes still require listening tests across songs, distances and levels. Disable with `KURISU_MUSIC_WAKE=0`; USB playback does not enable this monitor. `--no-audio` disables automatic voice/TTS but retains web music playback.
 
 `KURISU_MUSIC_DIR` optionally overrides the saved folder. The saved folder is in `KURISU_DATA_DIR/music-library.json`; tag cache is in `KURISU_CACHE_DIR/music-library-tags.json`, checked against size and modification time. Personal music paths, songs, generated audio and runtime files do not belong in Git.

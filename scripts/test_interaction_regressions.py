@@ -64,7 +64,8 @@ class VoiceRegressionTests(unittest.TestCase):
 
     def listener(self, texts):
         import re
-        cls = load_nodes('voice_listener.py', {'VoiceListener'}, re=re)['VoiceListener']
+        cls = load_nodes('voice_listener.py', {'VoiceListener'}, re=re,
+                         ConversationSession=ConversationSession)['VoiceListener']
         obj = cls.__new__(cls)
         obj._work_lock = threading.Lock()
         obj._stop_event = threading.Event()
@@ -440,16 +441,21 @@ class AgentRegressionTests(unittest.TestCase):
 class AudioLevelTests(unittest.TestCase):
     def test_speech_level_is_audible_bounded_and_silence_stays_silent(self):
         import scipy.signal
-        cls = load_nodes('voice_engine.py', {'VoiceEngine'}, scipy=__import__('scipy'), _HAS_NOISEREDUCE=False)['VoiceEngine']
+        from speaker_dsp import SPEECH_TARGET_RMS, SPEECH_PEAK_CEILING
+        cls = load_nodes('voice_engine.py', {'VoiceEngine'}, scipy=scipy,
+                         SPEECH_TARGET_RMS=SPEECH_TARGET_RMS,
+                         SPEECH_PEAK_CEILING=SPEECH_PEAK_CEILING)['VoiceEngine']
         obj = cls.__new__(cls)
         obj.current_volume = 90
         t = np.arange(32000) / 32000
         source = np.sin(2 * np.pi * 300 * t) * .30
         source[1000] = .8
-        result = obj._postprocess_audio_32k(source)
-        self.assertGreater(np.sqrt(np.mean(result.astype(float) ** 2)), 2500)
-        self.assertLessEqual(np.max(np.abs(result)), 29000)
-        self.assertFalse(np.any(obj._postprocess_audio_32k(np.zeros(32000))))
+        # The speech filter accepts PCM16 samples and applies the active profile.
+        result = obj._postprocess_audio_32k((source * 32767).astype(np.int16))
+        output = result.astype(float) / 32767
+        self.assertAlmostEqual(np.sqrt(np.mean(output ** 2)), SPEECH_TARGET_RMS, delta=.001)
+        self.assertLessEqual(np.max(np.abs(output)), SPEECH_PEAK_CEILING + 1 / 32767)
+        self.assertFalse(np.any(obj._postprocess_audio_32k(np.zeros(32000, dtype=np.int16))))
 
 
 if __name__ == '__main__':

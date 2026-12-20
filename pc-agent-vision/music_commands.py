@@ -6,7 +6,7 @@ import re
 from music_library import normalized, search_words
 
 
-def parse_music_request(text):
+def parse_music_request(text, *, include_mentions=False):
     text = text.strip().strip("。！!，, ")
     text = re.sub(r"^(?:助手|红莉栖|克里斯|牧濑红莉栖|克里斯蒂娜)[，,\s]*", "", text)
     text = re.sub(r"^(?:请你?|麻烦你?)?(?:帮我|给我|跟我|替我|为我)?", "", text).strip()
@@ -72,9 +72,22 @@ def parse_music_request(text):
         "随机放首歌": "shuffle",
         "顺序播放": "sequential",
     }
+    # Look at the original punctuation before dispatching a normalized verb.
+    # The chat gateway also needs to distinguish a mention from ordinary chat,
+    # since it normally stops music before starting a spoken response.
+    if controls.get(compact) == "status":
+        return dict(action="status")
+    quoted = text.startswith(("“", "‘", '"', "'", "「", "『", "《"))
+    question = bool(re.search(r"[？?]|(?:吗|呢)$", text))
+    withdrawn = bool(re.search(r"(?:取消|算了|撤销)(?:吧|了)?$", text))
+    if quoted or question or withdrawn:
+        verb = re.sub(r"(?:吗|呢|取消|算了|撤销)(?:吧|了)?$", "", compact)
+        if include_mentions and (verb in controls or re.match(r"^(?:播放|点播|放一首|我想听)", verb)):
+            return dict(action="mention")
+        return None
     if compact in controls:
         return dict(action=controls[compact])
-    # Questions, negations and quoted discussions must not trigger playback.
+    # Negations and indirect questions must not trigger playback.
     if re.search(
         r"[？?]|不要|别放|别播|不放|不播|不想听|能不能不|怎么|如何|为什么|是什么|播放.*(?:吗|怎么样)$",
         text,
@@ -124,7 +137,8 @@ class MusicCommands:
                 return self.reply(
                     "当前曲目：" + self.label(current)
                     if current
-                    else "还没有播放歌曲。"
+                    else "还没有播放歌曲。",
+                    speak=not getattr(getattr(self.playback, "player", None), "running", False),
                 )
             if action == "stop":
                 self.playback.stop()

@@ -195,11 +195,16 @@ class KurisuAgent:
         else:
             reply = None
             from music_commands import parse_music_request
-            music_request = parse_music_request(user_message) if getattr(self, 'music_commands', None) else None
+            music_request = (parse_music_request(user_message, include_mentions=True)
+                             if getattr(self, 'music_commands', None) else None)
             is_farewell = ConversationSession.should_end(user_message)
             if not is_farewell and music_request is None and hasattr(self.semantic, 'is_farewell'):
                 is_farewell = self.semantic.is_farewell(user_message)
-            if is_farewell:
+            if music_request and music_request["action"] == "mention":
+                reply = self._finish_reply(
+                    '未执行音乐控制。\n音楽の操作は行っていないわ。', turn_id=turn_id, speak=False,
+                )
+            elif is_farewell:
                 self.last_turn_should_end = True
                 if getattr(self, 'controller', None) is not None:
                     self.controller._last_turn_should_end = True

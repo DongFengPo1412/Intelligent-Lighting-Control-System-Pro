@@ -365,7 +365,12 @@ def _countdown_seconds(number, unit):
 
 
 def cancel_game_request(text):
-    return bool(re.search(r'不(?:启动|打开|开启|运行|进入)|取消(?:启动|打开|开启|运行|进入)', text))
+    # ASR can omit punctuation between a game name and a retraction.
+    compact = re.sub(r'\s+', '', text)
+    return bool(re.search(
+        r'不(?:启动|打开|开启|运行|进入)|取消(?:启动|打开|开启|运行|进入|玩)|(?:取消|算了|撤销)(?:吧|了)?(?:[，,。.!！?？；;]|$)',
+        compact,
+    ))
 
 
 def _non_game_quantity(text):
@@ -487,7 +492,7 @@ def exact_plan(text):
 
     if has_numbered_device_object(text):
         return {'kind': 'clarify', 'actions': []}
-    if cancel_game_request(compact):
+    if cancel_game_request(text):
         return {'kind': 'chat', 'actions': []}
 
     # 2. Arcade negations, conditions, mixed clauses, and disclaimers

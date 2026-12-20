@@ -118,6 +118,25 @@ class SpokenCommandTests(unittest.TestCase):
         agent.semantic.is_farewell = Mock(return_value=False)
         return agent
 
+    def test_retracted_game_commands_do_not_reach_the_device(self):
+        from semantic_control import validate_plan
+        agent = self.make_agent()
+        agent._converse = Mock(return_value='ok')
+        with patch("kurisu_agent.execute_tool", return_value={"status": "ok"}) as execute:
+            for text in ("启动1号游戏，取消", "启动1号游戏，算了", "我想玩第三款游戏，取消",
+                         "启动1号游戏取消吧", "打开贪吃蛇，算了。"):
+                with self.subTest(text=text):
+                    agent.chat(text, speak=False)
+                    for tool, value, argument in (("start_game", 1, "game"), ("set_light_mode", 19, "mode")):
+                        plan = {"kind": "control", "actions": [{"tool": tool, "value": value}]}
+                        self.assertFalse(validate_plan(plan, user_text=text)["actions"])
+                        self.assertEqual(agent._execute_action(tool, {argument: value})["status"], "error")
+                    execute.assert_not_called()
+            agent.chat("取消倒计时", speak=False)
+            execute.assert_called_once_with("stop_countdown", {})
+            agent.chat("启动1号游戏", speak=False)
+            execute.assert_called_with("start_game", {"game": 1})
+
     def test_control_interpretation_and_ack_do_not_trigger_second_generation(self):
         agent = self.make_agent()
         agent.semantic.plan = Mock(return_value={'kind': 'control', 'actions': [{'tool': 'set_light_mode', 'value': 3}]})
