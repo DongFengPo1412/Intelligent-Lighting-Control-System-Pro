@@ -233,13 +233,13 @@ class LightController(ProControlMixin):
             return False
         if len(pcm_data) % 2:
             raise ValueError('PCM16 payload must contain complete samples')
+        if cancelled is not None and cancelled.is_set():return False
         if getattr(self, 'audio_transport', 'usb') == 'wifi':
             if not self.connect_audio():return False
             options = {'cancelled': cancelled} if cancelled is not None else {}
             ok = self._network_audio.play(pcm_data, chunk_samples, **options)
             self.last_audio_error = self._network_audio.last_error if not ok else None
             return ok
-        if cancelled is not None and cancelled.is_set():return False
         self.playback_cancel.clear()
         self.last_audio_error = None
             

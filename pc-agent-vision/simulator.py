@@ -229,7 +229,9 @@ class SimulatedController(LightController):
             frame_source="simulation_cpp_pwm" if self.renderer else "simulation_pwm",
         )
 
-    def play_audio_pcm(self, pcm_data, chunk_samples=512):
+    def play_audio_pcm(self, pcm_data, chunk_samples=512, cancelled=None):
+        if cancelled is not None and cancelled.is_set():
+            return False
         self.playback_started_at = time.monotonic()
         self.stats["audio_rx"] += len(pcm_data) // 2
         self.stats["audio_played"] += len(pcm_data) // 2

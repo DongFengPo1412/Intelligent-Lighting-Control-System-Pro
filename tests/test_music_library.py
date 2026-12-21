@@ -43,7 +43,7 @@ class Device:
     def send_json(self, command):
         return True
 
-    def play_audio_pcm(self, pcm):
+    def play_audio_pcm(self, pcm, cancelled=None):
         self.playback_cancel.clear()
         self.playback_started_at = time.monotonic()
         self.played.append(len(pcm))
@@ -309,6 +309,79 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(self.device.played, [])
         self.assertFalse(self.player._full_pcm)
 
+    def test_wifi_cancel_during_connect_pause_switch_and_reconnect(self):
+        from light_controller import LightController
+        from network_audio import WiFiPcmClient
+
+        for stage, action in (("connect", "stop"), ("connect", "pause"),
+                              ("connect", "switch"), ("inner_connect", "stop"),
+                              ("reconnect", "stop"), ("first_packet", "stop")):
+            with self.subTest(stage=stage, action=action), patch.dict(
+                os.environ, {"KURISU_AUDIO_TRANSPORT": "wifi"}
+            ):
+                ctrl = LightController(port="TEST")
+                ctrl.send_json = ctrl.enable_mic = lambda *_: True
+                ctrl.frame = lambda: {"mode": 30}
+                ctrl.set_mode = lambda _: True
+                ctrl.music_features = lambda *a, **k: True
+                client = ctrl._network_audio = WiFiPcmClient(ctrl)
+                player = MusicPlayer(ctrl)
+                queue = LibraryPlayback(self.library, player)
+                entered = threading.Event()
+                sent = []
+                attempts = 0
+
+                def hold_until_cancelled():
+                    entered.set()
+                    if not player.cancel.wait(3) or not client.cancelled.wait(3):
+                        raise RuntimeError("playback did not receive cancellation")
+
+                def connect():
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts == {"connect": 1, "inner_connect": 2,
+                                    "reconnect": 3}.get(stage):
+                        hold_until_cancelled()
+                    return True
+
+                def send(kind, data):
+                    if stage == "reconnect" and not entered.is_set():
+                        raise OSError("connection dropped")
+                    sent.append(len(data))
+                    if stage == "first_packet" and not entered.is_set():
+                        hold_until_cancelled()
+
+                client.connect, client._send = connect, send
+                cancelled = threading.Event()
+                cancelled.set()
+                self.assertFalse(ctrl.play_audio_pcm(bytes(512), cancelled=cancelled))
+                self.assertEqual(attempts, 0)
+                ctrl.command_result = lambda _: dict(status="ok", audio_rx=sum(sent) // 2,
+                                                     audio_played=sum(sent) // 2)
+                try:
+                    queue.play(self.library.tracks[0]["id"], single=True)
+                    self.assertTrue(entered.wait(3))
+                    if action == "switch":
+                        queue.play(self.library.tracks[1]["id"], single=True)
+                    else:
+                        getattr(queue, action)()
+                        self.assertFalse(player.thread.is_alive())
+                        self.assertIsNone(player.error)
+                        self.assertEqual(sent, [1024] if stage == "first_packet" else [])
+                        if action == "pause":
+                            self.assertTrue(player.paused)
+                            queue.resume()
+                        else:
+                            continue
+                    player.thread.join(3)
+                    self.assertFalse(player.thread.is_alive())
+                    self.assertIsNone(player.error)
+                    # Only the resumed or replacement song reached the transport.
+                    self.assertEqual(sum(sent), 2400 * 2)
+                finally:
+                    queue.stop()
+                    ctrl.close()
+
     def test_unknown_song_gives_text_feedback_without_interrupting_music(self):
         first = self.library.tracks[0]["id"]
         sf.write(self.library.path(first), np.zeros(16000 * 12), 16000)
@@ -474,7 +547,7 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
         started = threading.Event()
         sent = []
 
-        def play_silently(pcm):
+        def play_silently(pcm, cancelled=None):
             api.controller.playback_cancel.clear()
             api.controller.playback_started_at = time.monotonic()
             sent.append(len(pcm))
@@ -607,7 +680,7 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
         track_id = catalog["items"][0]["id"]
         started = threading.Event()
 
-        def play_silently(pcm):
+        def play_silently(pcm, cancelled=None):
             api.controller.playback_cancel.clear()
             api.controller.playback_started_at = time.monotonic()
             started.set()

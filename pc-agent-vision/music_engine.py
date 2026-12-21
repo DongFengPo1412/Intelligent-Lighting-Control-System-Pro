@@ -258,7 +258,7 @@ class MusicPlayer:
         if not self.controller.set_mode(30 if fluid else 15):
             raise ConnectionError("Board rejected music mode")
         self._full_pcm = pcm
-        self.cancel.clear()
+        self.cancel = threading.Event()
         self._explicit_stop = False
         self.paused = False
         self.error = None
@@ -438,7 +438,7 @@ class MusicPlayer:
             if (
                 speaker_pcm
                 and not self.cancel.is_set()
-                and not self.controller.play_audio_pcm(speaker_pcm)
+                and not self.controller.play_audio_pcm(speaker_pcm, cancelled=self.cancel)
                 and not self.cancel.is_set()
             ):
                 self.error = "PCM playback not confirmed or cancelled"

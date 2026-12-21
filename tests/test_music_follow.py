@@ -30,7 +30,7 @@ class SlowController:
         self.mode = mode
         return True
 
-    def play_audio_pcm(self, pcm):
+    def play_audio_pcm(self, pcm, cancelled=None):
         time.sleep(self.start_delay)
         self.playback_started_at = time.monotonic()
         time.sleep(self.duration)

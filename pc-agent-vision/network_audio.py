@@ -236,6 +236,10 @@ class WiFiPcmClient:
             if not self.connect():
                 return False
             self.cancelled.clear()
+            # The caller's event survives this transport reset, including a stop
+            # received while connect() was blocked.
+            if cancelled is not None and cancelled.is_set():
+                return False
             restore = self.controller._mic_enabled
             duplex = (__import__("os").environ.get("KURISU_BARGE_IN") == "1"
                       or bool(getattr(self.controller, "_music_wake_active", False)))
@@ -284,6 +288,8 @@ class WiFiPcmClient:
                             self.close()
                             if not self.connect():
                                 raise
+                            if self.cancelled.is_set() or (cancelled is not None and cancelled.is_set()):
+                                return False
                             self._send(1, chunk)
                     total += len(pcm)
                 if self.cancelled.wait(max(0, start + total / 32000 + 0.35 - time.monotonic())):
