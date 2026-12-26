@@ -57,6 +57,22 @@ class RuntimeContracts(unittest.TestCase):
         self.assertEqual(order[:2], ['tcp_echo', 'audio_abort'])
         self.assertGreaterEqual(order.count('status'), 2)
 
+    def test_audio_abort_requires_retired_samples_across_wrap_and_timeout(self):
+        import types
+        pending = dict(status="ok", audio_rx=479, audio_played=0xFFFFFFFF,
+                       audio_dropped=0, audio_errors=0)
+        ctrl = types.SimpleNamespace(command_result=Mock(return_value=pending))
+        client = WiFiPcmClient(ctrl)
+        client._send = lambda kind, marker: client._barriers[marker].set()
+        # Neither a stable 480-sample backlog nor a quiet/unconfirmed block is idle.
+        self.assertFalse(client.abort(.25))
+        self.assertEqual(client.last_error, "audio_abort_drain_timeout")
+        for completed in (dict(pending, audio_played=479), dict(pending, audio_dropped=480)):
+            ctrl.command_result = Mock(side_effect=[pending] * 8 + [completed] * 20)
+            self.assertTrue(client.abort(1.5))
+            self.assertGreater(ctrl.command_result.call_count, 9)
+        self.assertFalse(client._barriers or client.play_lock.locked())
+
     def test_audio_abort_without_tcp_barrier_ack_cannot_report_ready(self):
         import types
         client = WiFiPcmClient(types.SimpleNamespace(
@@ -104,8 +120,8 @@ class RuntimeContracts(unittest.TestCase):
     def test_pcm_retries_busy_telemetry_without_sending_blind_or_accepting_busy_as_ack(self):
         import types
         busy = dict(status="error", error="telemetry_busy")
-        before = dict(status="ok", audio_rx=0xFFFFFFFD, audio_played=0xFFFFFFFD, audio_dropped=1, audio_errors=2)
-        after = dict(before, audio_rx=61, audio_played=61)
+        before = dict(status="ok", audio_rx=0xFFFFFFFD, audio_played=0xFFFFFFFC, audio_dropped=1, audio_errors=2)
+        after = dict(before, audio_rx=61, audio_played=60)
         status = Mock(side_effect=[busy, busy, before, busy, after])
         ctrl = types.SimpleNamespace(_mic_enabled=False, enable_mic=lambda _: True, command_result=status)
         client = WiFiPcmClient(ctrl)

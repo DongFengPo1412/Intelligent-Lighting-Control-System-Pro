@@ -213,6 +213,7 @@ class _PlaybackAttempt(threading.Event):
         self.sent_bytes = None
         self.request_id = uuid.uuid4().hex
         self.progress = threading.Event()
+        self.end_fallback = None  # Installed only if the queue monitor cannot start.
 
     def record_sent(self, size):
         self.sent_bytes = (self.sent_bytes or 0) + size
@@ -287,7 +288,14 @@ class MusicPlayer:
         def play_when_ready():
             ready.wait()
             if self.cancel is cancel:
-                self._run(pcm, resume_listener, start_sample)
+                try:
+                    self._run(pcm, resume_listener, start_sample)
+                finally:
+                    with self.display_lock:
+                        fallback = cancel.end_fallback
+                        cancel.end_fallback = None
+                    if fallback is not None and not cancel.is_set() and not self.paused:
+                        fallback(cancel)
 
         # Keep the previous PCM, position, visual and cancelled worker together
         # until a replacement thread actually exists.

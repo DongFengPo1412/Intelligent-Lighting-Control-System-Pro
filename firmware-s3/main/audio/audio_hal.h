@@ -43,7 +43,8 @@ public:
     esp_err_t PlayPcm(const int16_t* pcm_data, size_t samples, size_t* bytes_written = nullptr);
 
     // 播放单声道 16-bit PCM (根据音量系数映射至 32-bit，对齐中阶 NoAudioCodecSimplex)
-    esp_err_t PlayMonoPcm(const int16_t* mono_samples, size_t count);
+    esp_err_t PlayMonoPcm(const int16_t* mono_samples, size_t count,
+                          const std::atomic<bool>* stopping = nullptr);
     esp_err_t FlushPcmStream();
     void ResetPcmStream();
     bool HasPendingPcmStream() const;

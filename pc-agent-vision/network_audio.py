@@ -225,8 +225,8 @@ class WiFiPcmClient:
             if result.get('status') != 'ok':
                 self.last_error = 'audio_abort_not_acknowledged'
                 return False
-            # One block may already be in I2S. Require accounting to settle
-            # before the next utterance's exact sample-count baseline is taken.
+            # A stable snapshot alone cannot distinguish a blocked consumer
+            # from an empty queue. Every received input sample must be settled.
             previous = None
             stable_since = time.monotonic()
             while time.monotonic() < deadline:
@@ -245,7 +245,10 @@ class WiFiPcmClient:
                 if counts is None:
                     self.last_error = 'audio_abort_counters_missing'
                     return False
-                if counts != previous:
+                settled = (counts["audio_played"] + counts["audio_dropped"]) & 0xFFFFFFFF
+                if counts["audio_rx"] != settled:
+                    previous = None
+                elif counts != previous:
                     stable_since = time.monotonic()
                     previous = counts
                 elif time.monotonic()-stable_since >= .12:

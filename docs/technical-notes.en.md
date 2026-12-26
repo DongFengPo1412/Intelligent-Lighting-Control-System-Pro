@@ -134,7 +134,7 @@ PC pacing uses cumulative bytes and a monotonic clock with 120 ms target lead:
 t_{\mathrm{send}}=t_0+\frac{B_{\mathrm{sent}}}{2\times16000}-0.120
 ```
 
-A 32 KiB ring buffer is consumed by an 8192-byte-stack playback task. Before/after queries compare `audio_rx/audio_played/audio_dropped/audio_errors`; sample deltas must match with no drops/errors. `audio_played` counts complete I2S writes, not acoustic quality. There is no simultaneous-input/output AEC guarantee or lossless preservation of original audio.
+A 32 KiB ring buffer is consumed by an 8192-byte-stack playback task. Before/after queries compare `audio_rx/audio_played/audio_dropped/audio_errors`; sample deltas must match with no drops/errors. `audio_played` counts input samples in completed blocks. An incomplete block counts in full toward `audio_dropped` even after a partial I²S write. The final interpolation frame is flushed separately and a write failure increments `audio_errors`. These counters do not measure acoustic quality. There is no simultaneous-input/output AEC guarantee or lossless preservation of original audio.
 
 <a id="transport"></a>
 

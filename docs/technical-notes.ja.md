@@ -134,7 +134,7 @@ PCは累積バイトと単調時計から120 msの先行送信を目安にしま
 t_{\mathrm{send}}=t_0+\frac{B_{\mathrm{sent}}}{2\times16000}-0.120
 ```
 
-32 KiBリングを8192バイトスタックの再生タスクが消費します。前後の`audio_rx/audio_played/audio_dropped/audio_errors`を比較し、同じサンプル増分、破棄・エラーなしを要求します。`audio_played`は完全I2S書込数で聴感ではありません。入力と出力の同時AECや原音の可逆再生ではありません。
+32 KiBリングを8192バイトスタックの再生タスクが消費します。前後の`audio_rx/audio_played/audio_dropped/audio_errors`を比較し、同じサンプル増分、破棄・エラーなしを要求します。`audio_played` は処理が完了した入力ブロックのサンプル数です。I²Sに一部を書き込み済みでも、未完了のブロックは全体を `audio_dropped` に計上します。最後の補間フレームは別途書き出し、失敗時に `audio_errors` を加算します。これらの値は音質を示しません。入力と出力の同時AECや原音の可逆再生ではありません。
 
 <a id="transport"></a>
 

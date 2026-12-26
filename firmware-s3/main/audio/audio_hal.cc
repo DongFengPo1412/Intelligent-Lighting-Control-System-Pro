@@ -430,10 +430,21 @@ esp_err_t AudioHAL::FlushPcmStream() {
     return ret;
 }
 
-esp_err_t AudioHAL::PlayMonoPcm(const int16_t* mono_samples, size_t count) {
+esp_err_t AudioHAL::PlayMonoPcm(const int16_t* mono_samples, size_t count,
+                                const std::atomic<bool>* stopping) {
     NotifyExternalPlayback();
     if (!initialized_ || !tx_chan_ || !mono_samples || count == 0) return ESP_ERR_INVALID_STATE;
+    // A block waiting behind a beep must never adopt a later stream's generation.
+    const uint32_t stream_gen = pcm_stream_generation_.load(std::memory_order_acquire);
+    auto cancelled = [&] {
+        return (stopping && stopping->load()) || !stream_gen ||
+               pcm_stream_generation_.load(std::memory_order_acquire) != stream_gen;
+    };
     if (!playback_mutex_ || xSemaphoreTake(playback_mutex_, pdMS_TO_TICKS(500)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    if (cancelled()) {
+        xSemaphoreGive(playback_mutex_);
+        return ESP_ERR_INVALID_STATE;
+    }
     if (spk_power_timer_) esp_timer_stop(spk_power_timer_);
     esp_err_t ret = EnableSpeaker(true);
     if (ret != ESP_OK) {
@@ -445,10 +456,6 @@ esp_err_t AudioHAL::PlayMonoPcm(const int16_t* mono_samples, size_t count) {
     // Preserve 16k -> 24k resampler state across consecutive chunks of the same stream;
     // reset cleanly only when stream_generation advances (abort, flush, beep preemption, or error).
     const uint32_t v_factor = volume_factor_.load();
-    uint32_t stream_gen = pcm_stream_generation_.load(std::memory_order_acquire);
-    if (stream_gen == 0) {
-        stream_gen = pcm_stream_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    }
 
     bool ok = pcm_pipeline_.ProcessChunk(
         mono_samples,
@@ -459,7 +466,7 @@ esp_err_t AudioHAL::PlayMonoPcm(const int16_t* mono_samples, size_t count) {
         [&](const int32_t* frames, size_t frames_out) {
             size_t written_frames = 0;
             while (written_frames < frames_out) {
-                if (pcm_stream_generation_.load(std::memory_order_acquire) != stream_gen) {
+                if (cancelled()) {
                     ret = ESP_ERR_INVALID_STATE;
                     return false;
                 }

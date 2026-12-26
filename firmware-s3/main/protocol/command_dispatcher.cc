@@ -81,20 +81,56 @@ bool CommandDispatcher::SetMicStreaming(bool enabled)
     return true;
 }
 
-bool CommandDispatcher::EnqueuePcm(const void* data,size_t bytes) {
-    if(!audio_play_task_handle_||!audio_ring_buf_||!data||!bytes||bytes>2048||bytes%2)return false;
-    AudioHAL::GetInstance().NotifyExternalPlayback();
-    audio_received_.fetch_add(bytes/2);
-    if(xRingbufferSend(audio_ring_buf_,data,bytes,pdMS_TO_TICKS(100))!=pdTRUE){audio_dropped_.fetch_add(bytes/2);return false;}
-    return true;
+namespace {
+// Register before touching the ring. A stop either sees this operation until
+// its last counter update or closes the gate before it can take a block.
+class PcmOperation {
+public:
+    explicit PcmOperation(std::atomic<uint32_t>& active) : active_(active) { ++active_; }
+    ~PcmOperation() { --active_; }
+    PcmOperation(const PcmOperation&) = delete;
+    PcmOperation& operator=(const PcmOperation&) = delete;
+private:
+    std::atomic<uint32_t>& active_;
+};
 }
-void CommandDispatcher::AbortAudio(){
-    AudioHAL::GetInstance().ResetPcmStream();
-    if(!audio_ring_buf_)return;
-    size_t bytes=0;void* block=nullptr;
-    while((block=xRingbufferReceive(audio_ring_buf_,&bytes,0))!=nullptr){
-        audio_dropped_.fetch_add(bytes/2);vRingbufferReturnItem(audio_ring_buf_,block);
+
+bool CommandDispatcher::EnqueuePcm(const void* data, size_t bytes) {
+    if (!data || !bytes || bytes > 2048 || bytes % 2) return false;
+    PcmOperation sending(audio_in_flight_);
+    if (audio_stopping_.load()) return false;
+    audio_received_.fetch_add(bytes / 2);
+    if (audio_play_task_handle_ && audio_ring_buf_) {
+        AudioHAL::GetInstance().NotifyExternalPlayback();
+        if (xRingbufferSend(audio_ring_buf_, data, bytes, pdMS_TO_TICKS(100)) == pdTRUE)
+            return true;
     }
+    audio_dropped_.fetch_add(bytes / 2);
+    return false;
+}
+
+bool CommandDispatcher::AbortAudio() {
+    if (audio_abort_owner_.test_and_set()) return false;
+    audio_stopping_.store(true);
+    AudioHAL::GetInstance().ResetPcmStream();
+    const TickType_t start = xTaskGetTickCount();
+    while (audio_in_flight_.load()) {
+        if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(550)) {
+            // Keep the gate closed. Only a successful retry may accept new PCM.
+            audio_abort_owner_.clear();
+            return false;
+        }
+        vTaskDelay(1);
+    }
+    size_t bytes = 0;
+    void* block = nullptr;
+    while (audio_ring_buf_ && (block = xRingbufferReceive(audio_ring_buf_, &bytes, 0))) {
+        audio_dropped_.fetch_add(bytes / 2);
+        vRingbufferReturnItem(audio_ring_buf_, block);
+    }
+    audio_stopping_.store(false);
+    audio_abort_owner_.clear();
+    return true;
 }
 
 esp_err_t CommandDispatcher::StartSerialTask(UBaseType_t priority, BaseType_t core_id)
@@ -219,6 +255,13 @@ void CommandDispatcher::AudioPlayTaskLoop()
             continue;
         }
 
+        if (audio_stopping_.load()) {
+            idle_ms = 0;
+            vTaskDelay(1);
+            continue;
+        }
+        PcmOperation consuming(audio_in_flight_);
+        if (audio_stopping_.load()) continue;
         size_t item_size = 0;
         // 每次从环形缓冲区提取最多 960 字节 (480 个 16-bit 采样 = 30ms 音频)
         uint8_t* item = (uint8_t*)xRingbufferReceiveUpTo(
@@ -231,10 +274,13 @@ void CommandDispatcher::AudioPlayTaskLoop()
         if (item && item_size > 0) {
             idle_ms = 0;
             size_t sample_count = item_size / sizeof(int16_t);
-            if (AudioHAL::GetInstance().PlayMonoPcm((const int16_t*)item, sample_count) == ESP_OK) {
+            if (!audio_stopping_.load() &&
+                AudioHAL::GetInstance().PlayMonoPcm((const int16_t*)item, sample_count, &audio_stopping_) == ESP_OK) {
                 audio_played_.fetch_add(sample_count);
             } else {
-                audio_errors_.fetch_add(1);
+                // Count input blocks that did not complete, including cancelled ones.
+                audio_dropped_.fetch_add(sample_count);
+                if (!audio_stopping_.load()) audio_errors_.fetch_add(1);
             }
             vRingbufferReturnItem(audio_ring_buf_, (void*)item);
         } else {
@@ -353,12 +399,7 @@ void CommandDispatcher::SerialTaskLoop()
                         audio_received_len += take;
                         i += (take - 1); // for-loop 自增 i++
                         if (audio_received_len >= audio_expected_len) {
-                            if (audio_ring_buf_ && audio_play_task_handle_) {
-                                audio_received_.fetch_add(audio_received_len / 2);
-                                if (xRingbufferSend(audio_ring_buf_, audio_payload, audio_received_len, pdMS_TO_TICKS(100)) != pdTRUE) {
-                                    audio_dropped_.fetch_add(audio_received_len / 2);
-                                }
-                            } else audio_dropped_.fetch_add(audio_received_len / 2);
+                            EnqueuePcm(audio_payload, audio_received_len);
                             rx_state = STATE_TEXT;
                         }
                         break;
@@ -463,7 +504,10 @@ bool CommandDispatcher::ProcessJsonCommand(const char* json_str, bool reply_seri
     // Avoid USB-console backpressure on continuous Wi-Fi control streams.
     ESP_LOGD(TAG, "Command: %s", cmd);
     DisplayManager& dm = DisplayManager::GetInstance();
-    if(!strcmp(cmd,"audio_abort")){AbortAudio();cJSON_Delete(root);return true;}
+    if (!strcmp(cmd, "audio_abort")) {
+        cJSON_Delete(root);
+        return AbortAudio();
+    }
     DisplayManager::CanvasSource canvas_source = is_manual_user ? DisplayManager::CanvasSource::MANUAL_USER : DisplayManager::CanvasSource::JETSON;
     int extended = HandleInteractionCommand(cmd, root, dm, canvas_source);
     if(extended>=0){cJSON_Delete(root);return extended==1;}

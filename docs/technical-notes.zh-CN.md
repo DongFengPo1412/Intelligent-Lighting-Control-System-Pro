@@ -134,7 +134,7 @@ PC按累计字节与单调时钟节流，目标预送120 ms：
 t_{\mathrm{send}}=t_0+\frac{B_{\mathrm{sent}}}{2\times16000}-0.120
 ```
 
-32 KiB环形缓冲由8192字节栈播放任务消费；PC前后查询`audio_rx/audio_played/audio_dropped/audio_errors`，要求采样增量一致且无丢弃／错误。`audio_played`是完整写入I2S的采样计数，不代表扬声器的声学质量。没有输入／输出同时工作的AEC保证，也不是原始素材的无损播放。
+32 KiB环形缓冲由8192字节栈播放任务消费；PC前后查询`audio_rx/audio_played/audio_dropped/audio_errors`，要求采样增量一致且无丢弃／错误。`audio_played` 按处理完成的输入块累计样本。未完成的块整块计入 `audio_dropped`，即使部分数据已写入 I²S。插值尾帧另行刷新，写入失败计入 `audio_errors`。这些计数不能衡量扬声器的声学质量。没有输入／输出同时工作的AEC保证，也不是原始素材的无损播放。
 
 <a id="transport"></a>
 

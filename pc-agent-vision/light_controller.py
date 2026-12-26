@@ -395,7 +395,26 @@ class LightController(ProControlMixin):
                 time.sleep(0.35)
 
                 # Sending bytes is not playback confirmation. Check board counters.
-                status = self.command_result({'cmd': 'status'})
+                deadline = time.monotonic() + 2.2
+                while True:
+                    if self.playback_cancel.is_set() or (cancelled is not None and cancelled.is_set()):
+                        self.last_audio_error = 'playback_cancelled'
+                        return False
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.last_audio_error = 'audio_status_timeout'
+                        return False
+                    status = self.command_result({'cmd': 'status'})
+                    if self.playback_cancel.is_set() or (cancelled is not None and cancelled.is_set()):
+                        self.last_audio_error = 'playback_cancelled'
+                        return False
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.last_audio_error = 'audio_status_timeout'
+                        return False
+                    if status.get('error') != 'telemetry_busy':
+                        break
+                    self.playback_cancel.wait(min(0.05, remaining))
                 after_audio = audio_counters(status)
                 if after_audio is None:
                     self.last_audio_error = 'audio_counters_invalid' if status.get('status') == 'ok' else 'audio_status_timeout'

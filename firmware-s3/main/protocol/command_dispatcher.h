@@ -28,7 +28,7 @@ public:
     uint32_t AudioDropped() const { return audio_dropped_.load(); }
     uint32_t AudioErrors() const { return audio_errors_.load(); }
     bool EnqueuePcm(const void* data,size_t bytes);
-    void AbortAudio();
+    bool AbortAudio();
     uint32_t AudioStackFree() const { return audio_play_task_handle_ ? uxTaskGetStackHighWaterMark(audio_play_task_handle_) : 0; }
 
 private:
@@ -54,6 +54,10 @@ private:
     TaskHandle_t mic_task_handle_;
     TaskHandle_t audio_play_task_handle_;
     RingbufHandle_t audio_ring_buf_;
+    // A stop fences both senders and the entire dequeue-to-accounting interval.
+    std::atomic<bool> audio_stopping_{false};
+    std::atomic<uint32_t> audio_in_flight_{0};
+    std::atomic_flag audio_abort_owner_ = ATOMIC_FLAG_INIT;
 
     volatile bool is_running_;
     volatile bool mic_streaming_;

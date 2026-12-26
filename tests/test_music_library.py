@@ -427,6 +427,31 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertEqual(ctrl.last_audio_error, "audio_counters_invalid")
 
+    def test_usb_final_read_retries_only_busy_without_replaying(self):
+        ctrl, _, _, _ = self._wifi_playback()
+        ctrl.audio_transport, ctrl._network_audio, ctrl.is_connected = "usb", None, True
+        before = dict(status="ok", audio_rx=0, audio_played=0, audio_dropped=0, audio_errors=0)
+        after = dict(before, audio_rx=64, audio_played=64)
+        busy = dict(status="error", error="telemetry_busy")
+        for final, expected in ((after, True), (dict(after, audio_played=63), False),
+                                (dict(status="error", error="disconnected"), False)):
+            sent = []
+            ctrl.ser = types.SimpleNamespace(write=lambda packet: sent.append(packet) or len(packet),
+                                             is_open=True, close=lambda: None, flush=lambda: None)
+            replies = iter((before, busy, busy, final))
+            ctrl.command_result = lambda _: next(replies)
+            self.assertEqual(ctrl.play_audio_pcm(bytes(128)), expected)
+            self.assertEqual(len(sent), 1)
+        def cancel(_):
+            if len(sent) > 1:
+                ctrl.playback_cancel.set()
+                return busy
+            return before
+        ctrl.command_result = cancel
+        self.assertFalse(ctrl.play_audio_pcm(bytes(128)))
+        self.assertEqual(ctrl.last_audio_error, "playback_cancelled")
+        self.assertEqual(len(sent), 2)
+
     def test_gain_change_applies_on_resume_and_playing_seek(self):
         self.player.gain = .20
         with patch("music_engine.decode_audio", return_value=bytes(64000)), \
@@ -776,6 +801,45 @@ class LibraryContracts(unittest.TestCase):
                     self.assertIn("no auxiliary worker", self.queue.status()["error"])
                     self.queue.stop()
 
+    def test_auto_failure_restores_only_owned_visual(self):
+        from simulator import SimulatedController
+        first, second = self.library.all_matches("周杰伦")
+        for manual in (False, True):
+            device = SimulatedController()
+            self.addCleanup(device.close)
+            player = MusicPlayer(device)
+            playback = LibraryPlayback(self.library, player)
+            self.addCleanup(playback.stop)
+            with patch("music_engine.decode_audio", side_effect=[bytes(6400), ValueError("bad next")]):
+                with playback.operations:
+                    playback.play(first["id"], scope="周杰伦")
+                    self.assertEqual(playback.queue[1], second["id"])
+                    if manual:
+                        self.assertTrue(device.set_mode(1))
+                player.thread.join(3)
+                until = time.monotonic() + 3
+                while not playback.error and time.monotonic() < until:
+                    time.sleep(.01)
+                with playback.operations:
+                    self.assertIn("bad next", playback.error)
+                    self.assertFalse(player.running or player.paused)
+                    self.assertEqual(device.mode, 1 if manual else 17)
+
+    def test_monitor_failure_restores_display_only_at_natural_end(self):
+        original = threading.Thread.start
+        def start(thread):
+            if thread._target.__name__ == "_after_song":
+                raise RuntimeError("monitor unavailable")
+            return original(thread)
+        with patch.object(threading.Thread, "start", start), patch("music_engine.decode_audio", return_value=bytes(9600)):
+            self.queue.play(self.library.tracks[0]["id"])
+            self.assertTrue(self.device.started.wait(2))
+            self.assertEqual(self.device.mode, 30)
+            self.assertIn("monitor unavailable", self.queue.error)
+            self.player.thread.join(3)
+            self.assertFalse(self.player.running or self.player.paused)
+            self.assertEqual(self.device.mode, 17)
+
     def test_failed_seek_keeps_auto_advance_and_current_visual(self):
         self.queue.play(self.library.tracks[0]["id"])
         self.player.visual_fluid = False
@@ -1012,6 +1076,25 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(self.queue.queue[self.queue.cursor], self.queue.current["id"])
         with self.assertRaises(ValueError):
             self.queue.set_options(repeat="invalid")
+
+    def test_search_rank_is_queue_order_across_pages_and_shuffle(self):
+        for name in ("AAA - blue sky", "BBB - blue river", "CCC - blue"):
+            sf.write(self.music / (name + ".wav"), np.zeros(2400), 16000)
+        self.library.scan()
+        rows = [self.library.search("blue", i, 1)["items"][0] for i in range(3)]
+        self.assertEqual([r["title"] for r in rows], ["blue", "blue sky", "blue river"])
+        expected = [r["id"] for r in rows]
+        with patch("music_engine.decode_audio", return_value=bytes(32000)):
+            for order in ("sequential", "shuffle"):
+                self.queue.set_options(order=order)
+                self.queue.play(expected[0], scope="blue")
+                self.queue.set_options(order="sequential")
+                self.assertEqual((self.queue.queue, self.queue.cursor), (expected, 0))
+                self.queue.step(1)
+                self.assertEqual(self.queue.current["id"], expected[1])
+                self.queue.set_options(order="shuffle")
+                self.queue.set_options(order="sequential")
+                self.assertEqual((self.queue.queue, self.queue.cursor), (expected, 1))
 
     def test_sequential_order_restores_playlist_position_after_shuffle(self):
         # Keep playback from advancing on a slow test host.

@@ -251,6 +251,16 @@ class MusicLibrary:
             or not 1 <= limit <= 100
         ):
             raise ValueError("分页参数无效。")
+        matches = self.ranked_matches(query)
+        return dict(
+            total=len(matches),
+            items=matches[offset : offset + limit],
+            offset=offset,
+            limit=limit,
+        )
+
+    def ranked_matches(self, query=""):
+        """The web results and sequential queue use one order before pagination."""
         words = search_words(query)
         matches = self.all_matches(query)
         whole = "".join(words)
@@ -262,12 +272,7 @@ class MusicLibrary:
                     len(normalized(t["title"])),
                 )
             )
-        return dict(
-            total=len(matches),
-            items=matches[offset : offset + limit],
-            offset=offset,
-            limit=limit,
-        )
+        return matches
 
     def all_matches(self, query=""):
         words = search_words(query)
@@ -362,6 +367,7 @@ class LibraryPlayback:
         self.operations = threading.RLock()
         self.state = threading.RLock()
         self.queue = []
+        self.sequential = []
         self.cursor = -1
         self.current = None
         self.repeat = "off"
@@ -410,9 +416,7 @@ class LibraryPlayback:
                     if current:
                         ids.insert(0, current)
                 else:
-                    # Restore catalog order within the active (possibly filtered) playlist.
-                    positions = {t["id"]: i for i, t in enumerate(self.library.tracks)}
-                    ids = sorted(self.queue, key=lambda key: positions.get(key, len(positions)))
+                    ids = list(self.sequential)
                 self.queue = ids
                 self.cursor = ids.index(current) if current in ids else -1
         return self.status()
@@ -430,15 +434,17 @@ class LibraryPlayback:
             ids = (
                 [track_id]
                 if single
-                else [t["id"] for t in self.library.all_matches(scope)]
+                else [t["id"] for t in self.library.ranked_matches(scope)]
             )
             if track_id not in ids:
                 ids = [track_id]
+            sequential = list(ids)
             if self.order == "shuffle":
                 ids.remove(track_id)
                 random.shuffle(ids)
                 ids.insert(0, track_id)
             self._start(track_id, ids, ids.index(track_id), visual)
+            self.sequential = sequential
             return self.status()
 
     def _start(self, track_id, ids, cursor, visual, *, automatic=False):
@@ -467,6 +473,15 @@ class LibraryPlayback:
                 # or let a stale watcher advance this generation.
                 with self.state:
                     self.error = f"Playback monitor unavailable: {exc}"
+                # Do not join or wait on the queue lock from the playback thread.
+                # Pair this registration with its final display-lock check.
+                with self.player.display_lock:
+                    attempt = self.player.cancel
+                    if self.player.running:
+                        attempt.end_fallback = self._restore_display
+                        return
+                if not attempt.is_set() and not self.player.paused:
+                    self._restore_display(attempt)
 
     def _after_song(self, worker, generation):
         worker.join()
@@ -475,6 +490,8 @@ class LibraryPlayback:
                 return
             if self.player.error:
                 self.error = self.player.error
+                if not self.player.paused and not self.player.stop_pending:
+                    self._restore_display()
                 return
             try:
                 # Temporary uploads have no catalog position, even after resume/seek.
@@ -495,6 +512,8 @@ class LibraryPlayback:
             except (OSError, ValueError, RuntimeError, ConnectionError) as exc:
                 with self.state:
                     self.error = f"自动切歌失败：{exc}"
+                if not self.player.paused and not self.player.stop_pending:
+                    self._restore_display()
 
     def step(self, direction):
         with self.operations:
@@ -556,6 +575,7 @@ class LibraryPlayback:
         with self.state:
             self.generation += 1
             self.current, self.queue, self.cursor = None, [], -1
+            self.sequential = []
             self.error, self.candidates = None, []
 
     def play_upload(self, raw, fluid):
@@ -572,9 +592,9 @@ class LibraryPlayback:
             if restore:
                 self._restore_display()
 
-    def _restore_display(self):
+    def _restore_display(self, attempt=None):
         owner = getattr(self.player, "display_owner", None)
-        if owner is None:
+        if owner is None or (attempt is not None and owner is not attempt):
             return
         # Never block a manual mode command behind a frame read or a retry.
         # Recheck ownership under the write lock before committing the change.
