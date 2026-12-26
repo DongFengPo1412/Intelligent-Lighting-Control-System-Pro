@@ -122,7 +122,7 @@ def parse_music_request(text, *, include_mentions=False):
     ):
         return None
     pick = re.fullmatch(
-        r"(?:播放|选|就)?第([一二三四五六七八九十]|\d{1,2})[首手个](?:吧)?", text
+        r"(?:播放|选|就)?\s*第\s*([一二三四五六七八九十]|\d{1,2})\s*[首手个](?:\s*吧)?", text
     )
     if pick:
         raw = pick[1]

@@ -432,7 +432,7 @@ class LibraryPlayback:
             self._start(track_id, ids, ids.index(track_id), visual)
         return self.status()
 
-    def _start(self, track_id, ids, cursor, visual):
+    def _start(self, track_id, ids, cursor, visual, *, automatic=False):
         path = self.library.path(track_id)
         # Decode errors do not announce success or replace the current song.
         self.player.play_file(path, fluid=visual == "fluid")
@@ -440,7 +440,10 @@ class LibraryPlayback:
             self.generation += 1
             self.queue, self.cursor = list(ids), cursor
             self.current = self.library.get(track_id)
-            self.error, self.candidates = None, []
+            self.error = None
+            # A song can end while the listener is choosing among matches.
+            if not automatic:
+                self.candidates = []
         self._watch_end()
 
     def _watch_end(self):
@@ -473,7 +476,7 @@ class LibraryPlayback:
                     self._restore_display()
                     return
                 visual = "fluid" if self.player.visual_fluid else "spectrum"
-                self._start(self.queue[index], self.queue, index, visual)
+                self._start(self.queue[index], self.queue, index, visual, automatic=True)
             except (OSError, ValueError, RuntimeError, ConnectionError) as exc:
                 self.error = str(exc)
 

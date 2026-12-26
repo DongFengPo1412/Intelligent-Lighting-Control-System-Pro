@@ -157,6 +157,34 @@ class LibraryContracts(unittest.TestCase):
         self.assertFalse(result["speak"])
         self.assertEqual(self.queue.current["id"], selected)
 
+    def test_choice_accepts_spacing_but_not_quotes_questions_or_cancellations(self):
+        for text in ("播放第 2 首", "播放 第 二 首 吧", "选第　２　首", "第2首"):
+            self.assertEqual(parse_music_request(text), {"action": "choose", "number": 2}, text)
+        for text in ("不要播放第 2 首", "播放第 2 首？", "“播放第 2 首”", "播放第 2 首，取消"):
+            self.assertIsNone(parse_music_request(text), text)
+        self.assertEqual(parse_music_request("播放《第 2 首》")["action"], "play")
+
+    def test_pending_choice_survives_automatic_advance_and_repeat(self):
+        songs = self.library.all_matches("周杰伦")
+        finished = types.SimpleNamespace(join=lambda: None)
+        with patch.object(self.player, "play_file"):
+            for repeat, start, end in (("off", 0, 1), ("one", 1, 1), ("all", 1, 0)):
+                with self.subTest(repeat=repeat):
+                    self.queue.set_options(repeat=repeat)
+                    self.queue.play(songs[start]["id"], scope="周杰伦")
+                    self.commands.handle("播放同名")
+                    choices = list(self.queue.candidates)
+                    self.assertEqual(len(choices), 2)
+                    self.queue._after_song(finished, self.queue.generation)
+                    self.assertEqual(self.queue.current["id"], songs[end]["id"])
+                    self.assertEqual(self.queue.candidates, choices)
+                    self.commands.handle("播放第 2 首")
+                    self.assertEqual(self.queue.current["id"], choices[1]["id"])
+                    self.assertFalse(self.queue.candidates)
+            self.commands.handle("播放同名")
+            self.queue.step(1)
+            self.assertFalse(self.queue.candidates)
+
     def test_negations_questions_and_light_modes_do_not_play(self):
         for text in (
             "不要播放晴天",
