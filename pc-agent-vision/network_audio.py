@@ -12,6 +12,41 @@ import time
 
 MAGIC = b"KAP1"
 HELLO = b"pcm16le/16000/mono/v2"
+AUDIO_COUNTERS = ("audio_rx", "audio_played", "audio_dropped", "audio_errors")
+
+
+def audio_counters(status):
+    """Only a complete uint32 snapshot can establish or confirm playback."""
+    if status.get("status") != "ok":
+        return None
+    counts = {key: status.get(key) for key in AUDIO_COUNTERS}
+    if any(type(n) is not int or not 0 <= n <= 0xFFFFFFFF for n in counts.values()):
+        return None
+    return counts
+
+
+def audio_baseline(controller, cancelled, timeout=2.2):
+    """Wait for the shared status lane before sending the first PCM packet."""
+    deadline = time.monotonic() + timeout
+    retried = False
+    while not cancelled() and time.monotonic() < deadline:
+        status = controller.command_result({"cmd": "status"})
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or cancelled():
+            return None
+        if status.get("status") == "ok":
+            return audio_counters(status)
+        busy = status.get("error") == "telemetry_busy"
+        if not busy:
+            if retried:
+                return None
+            retried = True  # Preserve one retry for a transient ACK failure.
+        time.sleep(min(0.05 if busy else 0.1, remaining))
+    return None
+
+
+def audio_delta(before, after):
+    return {key: (after[key] - before[key]) & 0xFFFFFFFF for key in AUDIO_COUNTERS}
 
 
 def packet(kind, payload):
@@ -196,11 +231,18 @@ class WiFiPcmClient:
             stable_since = time.monotonic()
             while time.monotonic() < deadline:
                 result = self.controller.command_result({'cmd':'status'})
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if result.get('error') == 'telemetry_busy':
+                    previous = None  # Contention is not evidence of stable counters.
+                    time.sleep(min(.03, remaining))
+                    continue
                 if result.get('status') != 'ok':
                     self.last_error = 'audio_abort_status_unavailable'
                     return False
-                counts = tuple(result.get(k) for k in ('audio_rx','audio_played','audio_dropped','audio_errors'))
-                if any(value is None for value in counts):
+                counts = audio_counters(result)
+                if counts is None:
                     self.last_error = 'audio_abort_counters_missing'
                     return False
                 if counts != previous:
@@ -210,7 +252,7 @@ class WiFiPcmClient:
                     self.last_error = None
                     print('[WiFi音频] 旧PCM传输屏障、停止回执与播放计数稳定已确认')
                     return True
-                time.sleep(.03)
+                time.sleep(min(.03, remaining))
             self.last_error = 'audio_abort_drain_timeout'
             return False
         except (OSError, ValueError) as exc:
@@ -248,10 +290,13 @@ class WiFiPcmClient:
             try:
                 if not duplex and not self.controller.enable_mic(False):
                     return False
-                before = self.controller.command_result({"cmd": "status"})
-                if before.get("status") != "ok":
-                    time.sleep(0.1)
-                    before = self.controller.command_result({"cmd": "status"})
+                before = audio_baseline(
+                    self.controller,
+                    lambda: self.cancelled.is_set() or (cancelled is not None and cancelled.is_set()),
+                )
+                if before is None:
+                    self.last_error = "audio_baseline_unavailable"
+                    return False
                 # Music tracks transmitted bytes. Pending speech uses the
                 # first successful write to finish its admission check.
                 record_sent = getattr(cancelled, "record_sent", None)
@@ -307,28 +352,31 @@ class WiFiPcmClient:
                     return False
                 expected_samples = total // 2
                 confirm_deadline = time.monotonic() + 4.5
-                delta = {"audio_rx": 0, "audio_played": 0, "audio_dropped": 0, "audio_errors": 0}
-                after = {}
+                delta = {}
                 valid = False
-                while True:
-                    after = self.controller.command_result({"cmd": "status"})
-                    if before.get("status") == "ok" and after.get("status") == "ok":
-                        delta = {
-                            k: (after.get(k, 0) - before.get(k, 0)) & 0xFFFFFFFF
-                            for k in ("audio_rx", "audio_played", "audio_dropped", "audio_errors")
-                        }
+                while time.monotonic() < confirm_deadline:
+                    if self.cancelled.is_set() or (cancelled is not None and cancelled.is_set()):
+                        return False
+                    status = self.controller.command_result({"cmd": "status"})
+                    if time.monotonic() >= confirm_deadline:
+                        break
+                    if self.cancelled.is_set() or (cancelled is not None and cancelled.is_set()):
+                        return False
+                    if status.get("status") == "ok":
+                        after = audio_counters(status)
+                        if after is None:
+                            self.last_error = "audio_counters_invalid"
+                            return False
+                        delta = audio_delta(before, after)
                         valid = (
                             delta["audio_rx"] == expected_samples == delta["audio_played"]
                             and not (delta["audio_dropped"] or delta["audio_errors"])
                         )
                         if valid or delta["audio_dropped"] or delta["audio_errors"] or delta["audio_rx"] > expected_samples:
                             break
-                    if time.monotonic() >= confirm_deadline or self.cancelled.is_set() or (cancelled is not None and cancelled.is_set()):
-                        break
-                    if self.cancelled.wait(0.18):
+                    if self.cancelled.wait(min(0.18, max(0, confirm_deadline - time.monotonic()))):
                         return False
-                if not valid:
-                    self.last_error = dict(expected=expected_samples, **delta)
+                self.last_error = None if valid else dict(expected=expected_samples, **delta)
                 return valid
             except (OSError, ValueError) as exc:
                 self.last_error = str(exc)

@@ -31,3 +31,36 @@ test('compact native frames preserve all 768 RGB bytes and require exact encodin
   bridge.sendUdpAsync=(_,to,retries,id)=>globalThis.__amadeusUdpCallbacks[id](JSON.stringify({request_id:id,status:'ok',pixels_b64:'A'.repeat(1023)+'!'}));
   await assert.rejects(nativeExchange(bridge)({cmd:'frame'},'bad_frame',{timeout:450,retries:0}),/不完整/);
 });
+
+test('music gain follows the configured value without rounding to a nearby preset', () => {
+  const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+  const web = path.join(__dirname, '../pc-agent-vision/web_app');
+  const source = fs.readFileSync(path.join(web, 'app.js'), 'utf8');
+  const html = fs.readFileSync(path.join(web, 'index.html'), 'utf8');
+  const select = html.match(/<select id="musicBoost">([\s\S]*?)<\/select>/)[1];
+  const options = Array.from(select.matchAll(/<option value="([^"]+)"([^>]*)>/g),
+    ([, value, attrs]) => ({value, selected: attrs.includes('selected'), dataset: {}}));
+  const presets = options.length;
+  const boost = {
+    options, value: options.find(o => o.selected).value,
+    querySelector: () => options.find(o => o.dataset.custom),
+    appendChild: option => {
+      options.push(option);
+      option.remove = () => options.splice(options.indexOf(option), 1);
+    },
+  };
+  const elements = {musicBoost: boost};
+  const $ = id => elements[id] ??= {classList: {toggle() {}}, setAttribute() {}};
+  const context = {
+    $, $$: () => [], state: {board: true}, time: () => '', lastMusicError: '',
+    document: {querySelector: $, createElement: () => ({dataset: {}})},
+  };
+  const render = vm.runInNewContext('(' + source.slice(
+    source.indexOf('function updateMusic('), source.indexOf('async function loadLibrary(')) + ')', context);
+  assert.equal(+boost.value, 0.20);
+  for (const gain of [0.5, 0.20, 0.205, 0.34, 5, 0.25]) {
+    render({gain});
+    assert.equal(+boost.value, gain);
+    assert.equal(options.length, presets + Number([0.205, 0.34, 5].includes(gain)));
+  }
+});

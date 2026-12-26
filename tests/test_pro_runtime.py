@@ -91,7 +91,8 @@ class RuntimeContracts(unittest.TestCase):
         cancelled = threading.Event()
         sent = []
         client = WiFiPcmClient(types.SimpleNamespace(_mic_enabled=False,
-            enable_mic=lambda value: True, command_result=lambda payload: dict(status='ok')))
+            enable_mic=lambda value: True, command_result=lambda payload: dict(
+                status='ok', audio_rx=0, audio_played=0, audio_dropped=0, audio_errors=0)))
         client.connect = lambda: True
         def send(kind, data):
             sent.append(data)
@@ -99,6 +100,85 @@ class RuntimeContracts(unittest.TestCase):
         client._send = send
         self.assertFalse(client.play(bytes(2048), chunk_samples=32, cancelled=cancelled))
         self.assertEqual(len(sent), 1)
+
+    def test_pcm_retries_busy_telemetry_without_sending_blind_or_accepting_busy_as_ack(self):
+        import types
+        busy = dict(status="error", error="telemetry_busy")
+        before = dict(status="ok", audio_rx=0xFFFFFFFD, audio_played=0xFFFFFFFD, audio_dropped=1, audio_errors=2)
+        after = dict(before, audio_rx=61, audio_played=61)
+        status = Mock(side_effect=[busy, busy, before, busy, after])
+        ctrl = types.SimpleNamespace(_mic_enabled=False, enable_mic=lambda _: True, command_result=status)
+        client = WiFiPcmClient(ctrl)
+        client.connect = lambda: True
+        sent = []
+        client._send = lambda kind, data: sent.append((status.call_count, len(data)))
+        self.assertTrue(client.play(bytes(128)))
+        self.assertEqual(sent, [(3, 128)])
+        self.assertEqual(status.call_count, 5)
+        client._send = lambda kind, marker: client._barriers[marker].set()
+        ctrl.command_result = Mock(side_effect=[{"status": "ok"}, busy, busy] + [after] * 12)
+        self.assertTrue(client.abort(.8))
+        self.assertGreaterEqual(ctrl.command_result.call_count, 5)
+
+    def test_busy_audio_status_times_out_or_cancels_without_first_packet(self):
+        import threading
+        import types
+        busy = dict(status="error", error="telemetry_busy")
+        ctrl = types.SimpleNamespace(_mic_enabled=True, enable_mic=Mock(return_value=True))
+        client = WiFiPcmClient(ctrl)
+        client.connect = lambda: True
+        client._send = Mock()
+        turn = threading.Event()
+        ctrl.command_result = Mock(side_effect=lambda _: turn.set() or busy)
+        self.assertFalse(client.play(bytes(128), cancelled=turn))
+        self.assertEqual(ctrl.command_result.call_count, 1)
+        ctrl.command_result = Mock(return_value=busy)
+        with patch("network_audio.time") as clock:
+            clock.monotonic.side_effect = (i * .1 for i in range(100))
+            self.assertFalse(client.play(bytes(128)))
+        self.assertGreater(ctrl.command_result.call_count, 1)
+        self.assertEqual(client.last_error, "audio_baseline_unavailable")
+        client._send.assert_not_called()
+        self.assertFalse(client.play_lock.locked())
+        self.assertEqual([c.args[0] for c in ctrl.enable_mic.call_args_list], [False, True] * 2)
+        client._send = lambda kind, marker: client._barriers[marker].set()
+        ctrl.command_result = lambda q: {"status": "ok"} if q["cmd"] == "audio_abort" else busy
+        self.assertFalse(client.abort(.09))
+        self.assertEqual(client.last_error, "audio_abort_drain_timeout")
+        self.assertFalse(client._barriers or client.play_lock.locked())
+
+    def test_pcm_rejects_incomplete_or_non_uint32_counters_at_either_end(self):
+        import types
+        from network_audio import audio_counters
+
+        before = dict(status="ok", audio_rx=0, audio_played=0, audio_dropped=0, audio_errors=0)
+        after = dict(before, audio_rx=64, audio_played=64)
+        for key in ("audio_rx", "audio_played", "audio_dropped", "audio_errors"):
+            for value in (None, True, -1, 2**32, 0.0, "0"):
+                with self.subTest(key=key, value=value):
+                    self.assertIsNone(audio_counters(dict(before, **{key: value})))
+        ctrl = types.SimpleNamespace(_mic_enabled=False, enable_mic=lambda _: True)
+        client = WiFiPcmClient(ctrl)
+        client.connect = lambda: True
+        for initial, final, writes in (({"status": "ok"}, after, 0),
+                                       (before, dict(status="ok", audio_rx=64, audio_played=64), 1),
+                                       (before, dict(after, audio_dropped=1), 1)):
+            with self.subTest(initial=initial, final=final):
+                ctrl.command_result = Mock(side_effect=[initial, final])
+                client._send = Mock()
+                self.assertFalse(client.play(bytes(128)))
+                self.assertEqual(client._send.call_count, writes)
+
+    def test_mir_all_bands_have_fft_bins_and_silence_stays_dark(self):
+        import numpy as np
+        m = MusicFeatures()
+        self.assertEqual(m.analyze(np.zeros(m.size), 0)["bands"], [0] * 16)
+        self.assertTrue(np.all(np.diff(m.band_edges) > 0))
+        for i, (lo, hi) in enumerate(zip(m.band_edges, m.band_edges[1:])):
+            k = (lo + hi - 1) // 2
+            wave = np.sin(2 * np.pi * k * np.arange(m.size) / m.size)
+            self.assertGreater(m.analyze(wave, i * .1)["bands"][i], 0)
+        self.assertEqual(m.analyze(np.zeros(m.size), 2)["bands"], [0] * 16)
 
     def test_incremental_pcm_uses_one_counter_check_and_one_mic_pause(self):
         import types

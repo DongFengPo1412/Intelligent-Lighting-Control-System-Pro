@@ -316,8 +316,13 @@ class LightController(ProControlMixin):
                     return False
                 muted = True
                 time.sleep(0.04)
-                before_audio = self.command_result({'cmd': 'status'})
-                if before_audio.get('status')!='ok':
+                from network_audio import audio_baseline, audio_counters, audio_delta
+                before_audio = audio_baseline(
+                    self,
+                    lambda: self.playback_cancel.is_set() or (cancelled is not None and cancelled.is_set()),
+                )
+                if before_audio is None:
+                    self.last_audio_error = 'audio_baseline_unavailable'
                     return False
 
                 # 设定 120ms 的前置安全蓄水深度，无论多长音频均严控水位不溢出、不欠载
@@ -363,14 +368,14 @@ class LightController(ProControlMixin):
                 time.sleep(0.35)
 
                 # Sending bytes is not playback confirmation. Check board counters.
-                after_audio = self.command_result({'cmd': 'status'})
-                if after_audio.get('status')!='ok':
-                    self.last_audio_error = 'audio_status_timeout'
+                status = self.command_result({'cmd': 'status'})
+                after_audio = audio_counters(status)
+                if after_audio is None:
+                    self.last_audio_error = 'audio_counters_invalid' if status.get('status') == 'ok' else 'audio_status_timeout'
                     return False
                 expected = total_len // 2
-                delta = {key: (after_audio.get(key, 0) - before_audio.get(key, 0)) & 0xffffffff
-                         for key in ('audio_rx', 'audio_played', 'audio_dropped', 'audio_errors')}
-                ok = ('audio_played' in before_audio and delta['audio_rx'] == expected
+                delta = audio_delta(before_audio, after_audio)
+                ok = (delta['audio_rx'] == expected
                       and delta['audio_played'] == expected and not delta['audio_dropped'] and not delta['audio_errors'])
                 if not ok:
                     self.last_audio_error = {'expected_samples': expected, **delta}

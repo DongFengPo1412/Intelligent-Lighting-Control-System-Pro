@@ -2,6 +2,8 @@
 
 Chinese homophones are matched against the catalog. Larger pronunciation differences require a strong, clearly separated artist/title match; otherwise the user chooses a candidate. Frequent artists provide spelling hints only after waking. This does not establish unrestricted accent/foreign-title recognition. Speaker playback defaults to a 155 Hz high-pass filter, `0.20` linear gain (about −14 dB) and a digital peak ceiling of `0.82`. MIR uses the original PCM and speech has its own gain. Set `KURISU_MUSIC_GAIN` in `(0,5]` and restart to override the default.
 
+The web selector shows the configured gain, including custom values. Changes apply when playback starts, resumes or restarts after a seek. Already processed PCM retains its original gain.
+
 [简体中文](LOCAL_MUSIC.md) · [日本語](LOCAL_MUSIC.ja.md) · [Pro guide](PRO_FEATURES.en.md)
 
 The PC reads the original files, decodes the selected song to 16 kHz mono PCM, and sends it to the board speaker over Wi-Fi by default. USB audio is available for diagnostics. FFT bands, RMS and onsets from the same PCM drive the halo or 16-column spectrum. No SD-card hardware is required; keep the PC running and connected to the board's network.
@@ -19,6 +21,8 @@ A successful library switch clears the old queue, candidates and decoded audio. 
 A track change replaces the cached audio only after the playback thread starts. If the analysis thread cannot start, the selected track stays paused at its start or seek position. If the end-of-track monitor cannot start, playback continues and the queue reports an error. Automatic advance is unavailable for that play.
 
 Chat acknowledges play and resume requests when submitted. An immediate failure appears in the reply. If a later status update reports an error for the same `music_attempt`, the web client adds it to that message. If an automatic track change fails before the next request starts, the client shows a separate notice and preserves the previous track’s result. A successful first write alone does not confirm board playback.
+
+The player requires a complete counter snapshot before sending the first packet. If web polling occupies the status channel, the initial read and Wi-Fi stop check retry within their respective time limits. Playback confirmation requires four unsigned 32-bit counters before and after playback. Accounting for wraparound, both received and played sample counts must increase by the number sent, with no new drops or errors.
 
 Pausing, stopping, changing tracks, seeking or interrupting music with a wake word first cancels the current stream. For Wi-Fi PCM, the host waits for a TCP marker echo, an `audio_abort` acknowledgement and stable playback counters. USB audio uses the control acknowledgement. If the board does not confirm the stop, `stop_pending` remains set. The next request must confirm the stop before sending new audio.
 

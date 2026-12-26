@@ -17,6 +17,15 @@ class MusicFeatures:
     def __init__(self, sample_rate=16000, size=1024):
         self.sample_rate = sample_rate
         self.size = size
+        self.frequencies = np.fft.rfftfreq(size, 1 / sample_rate)
+        # Snap log edges to disjoint FFT bins. At 16 kHz / 1024 the
+        # nominal 20–29 Hz interval contains no bin. Reserve one per band.
+        edges = np.searchsorted(self.frequencies, np.geomspace(20, sample_rate / 2, 17))
+        if edges[-1] - edges[0] < 16:
+            raise ValueError("Not enough FFT bins for 16 bands")
+        for i in range(1, 16):
+            edges[i] = min(max(edges[i], edges[i - 1] + 1), edges[-1] - (16 - i))
+        self.band_edges = edges
         self.previous = np.zeros(size // 2 + 1)
         self.flux_history = deque(maxlen=43)
         self.onsets = deque(maxlen=12)
@@ -44,20 +53,9 @@ class MusicFeatures:
         intervals = np.diff(self.onsets)
         valid = intervals[(intervals >= 0.25) & (intervals <= 2)]
         tempo = float(np.clip(60 / np.median(valid), 30, 240)) if len(valid) else 120.0
-        frequencies = np.fft.rfftfreq(self.size, 1 / self.sample_rate)
-        edges = np.geomspace(20, self.sample_rate / 2, 17)
-        bands = np.array(
-            [
-                (
-                    spectrum[
-                        (frequencies >= edges[i]) & (frequencies < edges[i + 1])
-                    ].mean()
-                    if np.any((frequencies >= edges[i]) & (frequencies < edges[i + 1]))
-                    else 0
-                )
-                for i in range(16)
-            ]
-        )
+        bands = np.array([
+            spectrum[lo:hi].mean() for lo, hi in zip(self.band_edges, self.band_edges[1:])
+        ])
         peak = max(1e-8, float(bands.max()))
         levels = np.rint(np.log1p(9 * bands / peak) / np.log(10) * 15).astype(int)
         return dict(
@@ -66,7 +64,7 @@ class MusicFeatures:
             onset=bool(onset),
             tempo=tempo,
             beat_phase=float(((now - self.last_onset) * tempo / 60) % 1),
-            centroid=float(np.sum(frequencies * spectrum) / max(1e-8, spectrum.sum())),
+            centroid=float(np.sum(self.frequencies * spectrum) / max(1e-8, spectrum.sum())),
             bands=levels.tolist(),
         )
 

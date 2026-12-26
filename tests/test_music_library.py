@@ -411,6 +411,40 @@ class LibraryContracts(unittest.TestCase):
             self.assertFalse(client._barriers or client.play_lock.locked())
             raw.assert_not_called()
 
+    def test_usb_rejects_missing_audio_counters_before_and_after_write(self):
+        ctrl, _, _, _ = self._wifi_playback()
+        ctrl.audio_transport, ctrl._network_audio, ctrl.is_connected = "usb", None, True
+        sent = []
+        ctrl.ser = types.SimpleNamespace(write=lambda packet: sent.append(packet) or len(packet),
+                                         is_open=True, close=lambda: None, flush=lambda: None)
+        partial = dict(status="ok", audio_rx=0, audio_played=0)
+        full = dict(partial, audio_dropped=0, audio_errors=0)
+        ctrl.command_result = lambda _: partial
+        self.assertFalse(ctrl.play_audio_pcm(bytes(128)))
+        self.assertEqual(sent, [])
+        ctrl.command_result = lambda _: dict(partial, audio_rx=64, audio_played=64) if sent else full
+        self.assertFalse(ctrl.play_audio_pcm(bytes(128)))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(ctrl.last_audio_error, "audio_counters_invalid")
+
+    def test_gain_change_applies_on_resume_and_playing_seek(self):
+        self.player.gain = .20
+        with patch("music_engine.decode_audio", return_value=bytes(64000)), \
+                patch("music_engine.process_speaker_audio", side_effect=lambda pcm, **kw: pcm) as process:
+            self.queue.play(self.library.tracks[0]["id"], single=True)
+            self.assertTrue(self.device.started.wait(3))
+            self.player.gain = .62
+            self.assertEqual([c.kwargs["gain"] for c in process.call_args_list], [.20])
+            self.queue.pause()
+            self.device.started.clear()
+            self.queue.resume()
+            self.assertTrue(self.device.started.wait(3))
+            self.player.gain = .333
+            self.device.started.clear()
+            self.queue.seek(.5)
+            self.assertTrue(self.device.started.wait(3))
+            self.assertEqual([c.kwargs["gain"] for c in process.call_args_list], [.20, .62, .333])
+
     def test_music_headroom_does_not_attenuate_the_analysis_source(self):
         self.player.gain = 0.25
         track = self.library.tracks[0]
@@ -706,7 +740,8 @@ class LibraryContracts(unittest.TestCase):
         ctrl.send_json = ctrl.enable_mic = ctrl.set_mode = lambda *_: True
         ctrl.frame = lambda: {"mode": 30}
         ctrl.music_features = lambda *a, **k: True
-        ctrl.command_result = lambda _: {"status": "ok"}
+        ctrl.command_result = lambda _: dict(status="ok", audio_rx=0, audio_played=0,
+                                             audio_dropped=0, audio_errors=0)
         client = ctrl._network_audio = WiFiPcmClient(ctrl)
         player = MusicPlayer(ctrl)
         queue = LibraryPlayback(self.library, player)
@@ -777,7 +812,8 @@ class LibraryContracts(unittest.TestCase):
         ctrl, client, player, queue = self._wifi_playback()
         sent = []
         client._send = lambda kind, chunk: sent.append(len(chunk))
-        ctrl.command_result = lambda _: dict(status="ok", audio_errors=int(bool(sent)))
+        ctrl.command_result = lambda _: dict(status="ok", audio_rx=sum(sent) // 2, audio_played=sum(sent) // 2,
+                                             audio_dropped=0, audio_errors=int(bool(sent)))
         first = self.library.tracks[0]["id"]
         queue.play(first)
         player.thread.join(3)

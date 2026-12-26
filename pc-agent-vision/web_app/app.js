@@ -743,9 +743,24 @@
       ["musicRepeat", m.repeat],
     ])
       if (value && document.activeElement !== $(id)) $(id).value = value;
-    if (m.gain && $("musicBoost") && document.activeElement !== $("musicBoost")) {
-      const match = Array.from($("musicBoost").options).find((o) => Math.abs(Number(o.value) - Number(m.gain)) < 0.01);
-      if (match) $("musicBoost").value = match.value;
+    const boost = $("musicBoost");
+    const gain = Number(m.gain);
+    if (boost && gain > 0 && gain <= 5 && document.activeElement !== boost) {
+      const preset = Array.from(boost.options).find((o) => !o.dataset.custom && Number(o.value) === gain);
+      let custom = boost.querySelector("option[data-custom]");
+      if (preset) {
+        custom?.remove();
+        boost.value = preset.value;
+      } else {
+        if (!custom) {
+          custom = document.createElement("option");
+          custom.dataset.custom = "true";
+          boost.appendChild(custom);
+        }
+        custom.value = String(gain);
+        custom.textContent = "自定义 " + gain;
+        boost.value = custom.value;
+      }
     }
     $("previousMusic").disabled = $("nextMusic").disabled =
       !state.board || !m.queue_count;
@@ -974,7 +989,7 @@
     $("musicBoost").onchange = () => {
       const val = Number($("musicBoost").value);
       api("/api/pro/music", { action: "gain", gain: val })
-        .then(() => notice("已切换响度档位: " + val + "x"))
+        .then(() => notice("已设置增益 " + val + "×，下次播放、续播或跳转播放时生效"))
         .catch((e) => notice(e.message));
     };
   }
