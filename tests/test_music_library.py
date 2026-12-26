@@ -579,7 +579,8 @@ class LibraryContracts(unittest.TestCase):
             finish(*args)
             completed.set()
 
-        with patch.object(self.device, "set_mode", side_effect=[True, False]), \
+        paths = [self.library.path(first["id"]), FileNotFoundError("next")]
+        with patch.object(self.library, "path", side_effect=paths), \
                 patch.object(self.queue, "_after_song", side_effect=observe):
             result = self.queue.play(first["id"])
             self.assertTrue(result["music_attempt"])
@@ -601,6 +602,36 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(len(self.device.played), 2)
         self.assertEqual(self.queue.cursor, 1)
         self.assertIsNone(self.queue.error)
+
+    def test_auto_advance_keeps_a_countdown_unknown_to_the_player(self):
+        from light_controller import _display_command
+
+        first, second = self.library.all_matches("周杰伦")
+        restore = self.queue._restore_display
+        finished = threading.Event()
+
+        def on_end(*args):
+            restore(*args)
+            finished.set()
+
+        for source, visual, mode in (("direct", "fluid", 30), ("lost_ack", "spectrum", 15)):
+            with self.subTest(source=source), patch.object(
+                self.device, "set_mode", wraps=self.device.set_mode
+            ) as select, patch.object(self.queue, "_restore_display", side_effect=on_end):
+                finished.clear()
+                with self.queue.operations:
+                    self.queue.play(first["id"], scope="周杰伦", visual=visual)
+                    # The board accepted a direct client command or the PC lost its ACK.
+                    self.device.mode = 25
+                    if source == "lost_ack":
+                        _display_command(self.device, {"cmd": "countdown"}, lambda: False)
+                    self.assertIs(self.player.display_owner, self.player.cancel)
+                self.assertTrue(finished.wait(3))
+                self.assertEqual(self.queue.current["id"], second["id"])
+                self.assertIsNone(self.queue.error)
+                select.assert_called_once_with(mode)
+                self.assertEqual(self.device.mode, 25)
+                self.assertIsNone(self.player.display_owner)
 
     def test_upload_ends_outside_library_repeat_after_resume_or_seek(self):
         path = self.root / "upload.wav"

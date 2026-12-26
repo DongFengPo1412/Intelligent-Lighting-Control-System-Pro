@@ -312,10 +312,13 @@ class MusicPlayer:
             # No display change until a worker exists. A rejected command
             # releases the waiting worker without publishing or sending PCM.
             with self.display_lock:
-                use_display = not automatic or self.display_owner is self.cancel
-                if use_display and not self.controller.set_mode(30 if fluid else 15):
+                # A queue transition needs no mode write. Another client or a
+                # lost ACK can leave our local ownership token out of date.
+                # Carry it only for the board-checked restore at queue end.
+                if not automatic and not self.controller.set_mode(30 if fluid else 15):
                     raise ConnectionError("Board rejected music mode")
-                self.display_owner = cancel if use_display else None
+                owns_display = not automatic or self.display_owner is self.cancel
+                self.display_owner = cancel if owns_display else None
                 self.thread = worker
                 self._full_pcm = pcm
                 self.cancel = cancel

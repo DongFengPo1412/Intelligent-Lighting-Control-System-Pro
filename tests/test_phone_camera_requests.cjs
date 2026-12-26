@@ -66,7 +66,7 @@ function createEnvironment(options = {}) {
     scrollTo: () => {},
     isSecureContext: options.isSecureContext !== undefined ? options.isSecureContext : (proto === 'https:' || hostname === 'localhost' || hostname === '127.0.0.1'),
     location: {
-      hash: '',
+      hash: options.hash || '',
       search: '',
       protocol: proto,
       host: host,
@@ -80,7 +80,7 @@ function createEnvironment(options = {}) {
     setTimeout: options.setTimeout || ((fn, ms) => 1),
     clearTimeout: () => {},
     setInterval: options.setInterval || ((fn, ms) => 1),
-    clearInterval: () => {},
+    clearInterval: options.clearInterval || (() => {}),
     fetch: async (url, opts = {}) => {
       const body = opts.body ? JSON.parse(opts.body) : {};
       capturedRequests.push({ url, method: opts.method || 'GET', body });
@@ -630,7 +630,115 @@ async function runTests() {
     console.log("  -> PASS: Async camera denial cleanly rolled back targeted session.");
   }
 
-  console.log("ALL 12 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
+  // Feed the same nested status envelope as ArcadeSession.read_status().
+  const liveGame = (gid, state, mode = 32) => ({
+    status: 'ok', source: 'esp32_hardware', simulated: false,
+    game_status: { game_id: gid, state, score: 123, source: 'esp32_hardware' },
+    hardware_reply: { mode, arcade: { active: true, game_id: gid, state } },
+  });
+  function gameEnvironment(reply, options = {}) {
+    const intervals = {};
+    const env = createEnvironment({
+      hash: '#interaction',
+      setInterval: (fn, ms) => { intervals[ms] = fn; return ms; },
+      clearInterval: ms => { delete intervals[ms]; },
+      fetchHook: async url => {
+        if (url === '/api/arcade') return { ok: true, status: 200, json: async () => reply };
+      },
+      ...options,
+    });
+    env.intervals = intervals;
+    env.arcadeActions = () => env.capturedRequests.filter(r => r.url === '/api/arcade').map(r => r.body.action);
+    env.visionCalls = () => env.capturedRequests.filter(r => r.url === '/api/pro/vision').map(r => r.body);
+    return env;
+  }
+  console.log("Test 13: Attaching to running and paused cartridges preserves the HUD and heartbeat...");
+  for (const [gid, state, mode, control, cameraSource] of [
+    [41, 1, 32, 'gesture_game', 'pc'], [41, 2, 32, 'gaze_game', 'phone'],
+    [33, 1, 32, 'gaze_game', 'pc'], [33, 2, 32, 'gesture_game', 'phone'],
+    [33, 1, 19, 'gesture_game', 'phone'], [41, 1, 21, 'gaze_game', 'pc'],
+  ]) {
+    const env = gameEnvironment(liveGame(gid, state, mode), { cameraSource });
+    env.elements.visionMode.value = control;
+    await env.eventListeners['visionStart:click']();
+    assert.deepStrictEqual(env.visionCalls().map(b => b.mode), [control], env.elements.toast?.textContent);
+    assert.match(env.elements.arcadeGameTitle.textContent, gid === 33 ? /贪吃蛇/ : /俄罗斯方块/);
+    assert.match(env.elements.marioScoreStat.textContent, /00123/);
+    assert.match(env.elements.arcadePauseBtn.textContent, state === 2 ? /继续/ : /暂停/);
+    for (let i = 0; i < 4; i++) await env.intervals[300]();
+    assert.deepStrictEqual(env.arcadeActions(), ['status', ...Array(4).fill('heartbeat')]);
+  }
+
+  console.log("Test 14: No implicit launch on missing, inactive, simulated, unsupported or unavailable games...");
+  const inactive = liveGame(41, 1);
+  inactive.hardware_reply.arcade.active = false;
+  for (const reply of [
+    { status: 'error', error: 'device_offline' }, { status: 'ok' },
+    { ...liveGame(41, 1), source: 'simulator', simulated: true },
+    liveGame(1, 1), liveGame(21, 1), liveGame(33, 0), liveGame(41, 3),
+    liveGame(33, 4), liveGame(41, 1, 19), liveGame(41, 1, 17), inactive,
+  ]) {
+    const env = gameEnvironment(reply);
+    env.elements.visionMode.value = 'gesture_game';
+    await env.eventListeners['visionStart:click']();
+    assert.deepStrictEqual(env.arcadeActions(), ['status']);
+    assert.deepStrictEqual(env.visionCalls(), []);
+    assert.match(env.elements.toast.textContent, /街机菜单.*#033.*#041/);
+    assert.strictEqual(env.intervals[300], undefined);
+  }
+  const directCommands = [];
+  const direct = gameEnvironment(null, { protocol: 'file:', AmadeusNative: {
+    sendUdpAsync: raw => { directCommands.push(JSON.parse(JSON.parse(raw).command).cmd); },
+  } });
+  direct.elements.visionMode.value = 'gaze_game';
+  await direct.eventListeners['visionStart:click']();
+  assert.match(direct.elements.toast.textContent, /连接电脑服务/);
+  assert.deepStrictEqual(direct.visionCalls(), []);
+  assert.ok(!directCommands.includes('arcade')); // App initialization may poll device status.
+
+  console.log("Test 15: Denying camera permission rolls back only the vision session...");
+  const denied = gameEnvironment(liveGame(41, 2), { userMediaThrows: 'denied' });
+  denied.elements.visionMode.value = 'gesture_game';
+  await denied.eventListeners['visionStart:click']();
+  assert.deepStrictEqual(denied.visionCalls().map(b => b.enabled), [true, false]);
+  assert.deepStrictEqual(denied.arcadeActions(), ['status']);
+  assert.match(denied.elements.arcadePauseBtn.textContent, /继续/);
+
+  console.log("Test 16: A refused mode change keeps browser frames bound to the original session...");
+  const switching = gameEnvironment(liveGame(33, 0));
+  await switching.eventListeners['visionStart:click']();
+  switching.elements.visionMode.value = 'gesture_game';
+  await switching.eventListeners['visionMode:change']();
+  assert.strictEqual(switching.elements.visionMode.value, 'pet');
+  assert.deepStrictEqual(switching.arcadeActions(), ['status']);
+  assert.deepStrictEqual(switching.visionCalls().map(b => b.mode), ['pet']);
+  switching.elements.phoneCameraHidden.toBlob = resolve => resolve('{}');
+  switching.elements.visionMode.value = 'gaze_game'; // New selection, still awaiting approval
+  await switching.intervals[150]();
+  assert.ok(switching.capturedRequests.some(r => r.url.includes('/api/pro/camera/frame?mode=pet&')));
+
+  console.log("Test 17: An overlapping heartbeat invalidates a status read, then the next read attaches safely...");
+  const running = gameEnvironment(liveGame(41, 1), {
+    cameraSource: 'pc',
+    setTimeout: (fn, ms) => { if (ms === 50) fn(); return 1; },
+  });
+  running.elements.visionMode.value = 'gesture_game';
+  await running.eventListeners['visionStart:click']();
+  const respond = running.fetchHook;
+  running.fetchHook = async (url, opts, body) => {
+    if (url === '/api/arcade' && body.action === 'status') {
+      running.fetchHook = respond;
+      await running.intervals[300]();
+    }
+    return respond(url, opts, body);
+  };
+  running.elements.visionMode.value = 'gaze_game';
+  await running.eventListeners['visionMode:change']();
+  await running.intervals[300]();
+  assert.deepStrictEqual(running.arcadeActions(), ['status', 'status', 'heartbeat', 'status', 'heartbeat']);
+  assert.deepStrictEqual(running.visionCalls().map(b => b.mode), ['gesture_game', 'gaze_game']);
+
+  console.log("ALL 17 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
 }
 
 runTests().catch(err => {

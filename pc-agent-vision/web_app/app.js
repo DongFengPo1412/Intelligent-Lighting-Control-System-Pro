@@ -1519,6 +1519,33 @@
     updateFsGamepadLayout(status.control_type, status.game_id || state.arcadeGid);
   }
 
+  function showArcadeGame(gid, res) {
+    const gameTitle = ARCADE_TITLE_MAP[gid] || `街机游戏 #${gid}`;
+    state.arcadeActive = true;
+    state.arcadeGid = gid;
+    state.game = "arcade";
+    $("arcadeGameTitle").textContent = gameTitle;
+    $("gameState").textContent = gameTitle;
+    $("marioContainer").style.display = "flex";
+    $$("[data-arcade-id]").forEach(btn => btn.classList.toggle("active", Number(btn.dataset.arcadeId) === gid));
+
+    const badge = $("marioSyncBadge");
+    if (badge) {
+      if (res.source === "esp32_hardware") {
+        badge.textContent = "🟢 灯板已连接";
+        badge.style.backgroundColor = "rgba(34, 197, 94, 0.2)";
+        badge.style.color = "#22c55e";
+      } else {
+        badge.textContent = "🟡 离线演示";
+        badge.style.backgroundColor = "rgba(234, 179, 8, 0.2)";
+        badge.style.color = "#eab308";
+      }
+    }
+    updateArcadeHud(res.game_status);
+    startArcadeHeartbeat();
+    return gameTitle;
+  }
+
   async function launchArcadeGame(gameId) {
     const idMap = {
       mario: 1, flappy: 9, stack: 10, pong: 20, breakout: 21,
@@ -1534,34 +1561,12 @@
     }
 
     arcadeSettingsDirty = false;
-    const gameTitle = ARCADE_TITLE_MAP[gid] || `街机游戏 #${gid}`;
     navigate("interaction");
 
     try {
       const res = await api("/api/arcade", { action: "select", game_id: gid });
       if (res && res.status === "ok") {
-        state.arcadeActive = true;
-        state.arcadeGid = gid;
-        state.game = "arcade";
-        $("arcadeGameTitle").textContent = gameTitle;
-        $("gameState").textContent = gameTitle;
-        $("marioContainer").style.display = "flex";
-        $$("[data-arcade-id]").forEach(btn => btn.classList.toggle("active", Number(btn.dataset.arcadeId) === gid));
-
-        const badge = $("marioSyncBadge");
-        if (badge) {
-          if (res.source === "esp32_hardware") {
-            badge.textContent = "🟢 灯板已连接";
-            badge.style.backgroundColor = "rgba(34, 197, 94, 0.2)";
-            badge.style.color = "#22c55e";
-          } else {
-            badge.textContent = "🟡 离线演示";
-            badge.style.backgroundColor = "rgba(234, 179, 8, 0.2)";
-            badge.style.color = "#eab308";
-          }
-        }
-        updateArcadeHud(res.game_status);
-        startArcadeHeartbeat();
+        const gameTitle = showArcadeGame(gid, res);
         notice(`已载入 ${gameTitle}`);
       } else {
         throw new Error(res?.message || res?.error || "载入游戏失败");
@@ -1968,6 +1973,7 @@
   let phoneUploading = false;
   let currentVisionSessionId = null;
   let activeVisionSource = null;
+  let activeVisionMode = null;
   let phoneVisionEpoch = 0;
   let activeNativeEpoch = 0;
   let activeVisionToken = "";
@@ -2051,15 +2057,32 @@
 
   async function ensureGameReadyForVisionMode(mode) {
     if (mode !== "gesture_game" && mode !== "gaze_game") return;
-    try {
-      const st = await api("/api/arcade", { action: "status" });
-      const gid = st?.game_id ?? st?.status?.game_id;
-      const running = Boolean(st?.running ?? st?.status?.running);
-      if (!running || (gid !== 33 && gid !== 41)) {
-        await api("/api/arcade", { action: "select", game_id: 33 });
-        await api("/api/arcade", { action: "start" });
+    if (nativeMode) throw Error("体感游戏需要连接电脑服务，手机直连灯板时不可用。");
+    const hint = "请先在街机菜单选择并启动 #033 贪吃蛇或 #041 俄罗斯方块，再启用体感游戏。";
+    let reply;
+    // Frame reads share the same slot and a heartbeat can invalidate a read.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        reply = await api("/api/arcade", { action: "status" });
+        break;
+      } catch (err) {
+        if (attempt === 2 || !["telemetry_busy", "stale_reply"].includes(err.message)) {
+          throw Error("无法确认当前对局，请稍后重试。" + hint);
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
       }
-    } catch (_) { }
+    }
+    // Read the existing cartridge without selecting, restarting or resuming it.
+    const game = reply?.game_status;
+    const gid = game?.game_id;
+    const board = reply?.hardware_reply;
+    const legacyMode = gid === 33 ? 19 : 21;
+    if (reply?.status !== "ok" || reply.simulated || reply.source !== "esp32_hardware" ||
+        ![33, 41].includes(gid) || ![1, 2].includes(game.state) || board?.arcade?.active === false ||
+        (board?.mode !== undefined && ![32, legacyMode].includes(board.mode))) {
+      throw Error(hint);
+    }
+    showArcadeGame(gid, reply);
   }
 
   function releaseLocalPhoneCapture() {
@@ -2154,7 +2177,7 @@
     }
   }
 
-  async function startPhoneCamera() {
+  async function startPhoneCamera(mode) {
     if (currentVisionSessionId) {
       await stopPhoneCamera();
     }
@@ -2163,7 +2186,6 @@
     const img = $("phoneCameraImg");
     const overlay = $("phoneCameraOverlay");
     const info = $("phoneDetectionInfo");
-    const mode = $("visionMode") ? $("visionMode").value : "fingertip";
     const tok = getAccessToken();
     state.token = tok;
 
@@ -2180,6 +2202,7 @@
     const sessionEpoch = ++phoneVisionEpoch;
     currentVisionSessionId = sessionId;
     activeVisionSource = "remote";
+    activeVisionMode = mode;
     activeVisionToken = vRes.vision_token || "";
 
     let hasLocalPreview = false;
@@ -2402,12 +2425,12 @@
         );
         if (!blob || sessionEpoch !== phoneVisionEpoch || sessionId !== currentVisionSessionId) return;
 
-        const currentMode = $("visionMode") ? $("visionMode").value : "fingertip";
-        const url = `/api/pro/camera/frame?mode=${encodeURIComponent(currentMode)}&session_id=${encodeURIComponent(sessionId)}`;
+        // Keep uploads bound to the approved session if a mode switch fails.
+        const url = `/api/pro/camera/frame?mode=${encodeURIComponent(mode)}&session_id=${encodeURIComponent(sessionId)}`;
 
         const headers = {
           "Content-Type": "image/jpeg",
-          "X-Vision-Mode": currentMode,
+          "X-Vision-Mode": mode,
           "X-Vision-Session": sessionId,
           "X-Camera-Mirrored": "true",
         };
@@ -2471,7 +2494,7 @@ bind("visionStart", async () => {
   if (src === "phone") {
     try {
       stopPcCameraPreview();
-      await startPhoneCamera();
+      await startPhoneCamera(selectedMode);
       notice("手机前置摄像头已开启，正在向灯板同步");
       $("visionBadge").textContent = "运行中";
       $("visionSummary").textContent = `手机前置互动：${selectedMode} · 实时传输中`;
@@ -2497,6 +2520,7 @@ bind("visionStart", async () => {
       notice("摄像头启动提示: " + res.error);
     } else {
       activeVisionSource = "camera";
+      activeVisionMode = selectedMode;
       currentVisionSessionId = null;
       activeVisionToken = (res && res.vision_token) || "";
       notice("已开启电脑摄像头互动");
@@ -2516,7 +2540,7 @@ if ($("visionMode")) {
       await ensureGameReadyForVisionMode(newMode);
       const isPhoneActive = Boolean(currentVisionSessionId || (phoneStream && phoneStream.isNative) || activeVisionSource === "remote");
       if (isPhoneActive) {
-        await startPhoneCamera();
+        await startPhoneCamera(newMode);
         notice(`已切换手机前置互动方式：${newMode}`);
       } else if (activeVisionSource === "camera" || state.vision?.source === "camera") {
         const res = await api("/api/pro/vision", {
@@ -2525,14 +2549,17 @@ if ($("visionMode")) {
           mode: newMode,
           camera: Number($("camera").value),
         });
-        if (res && !res.error) {
-          if (res.vision_token) activeVisionToken = res.vision_token;
-          $("visionSummary").textContent = `电脑摄像头互动：${newMode} · 运行中`;
-          startPcCameraPreview(activeVisionToken);
-          notice(`已切换电脑摄像头互动方式：${newMode}`);
-        }
+        if (!res || res.error) throw Error(res?.error || "无法切换电脑摄像头互动方式");
+        activeVisionMode = newMode;
+        if (res.vision_token) activeVisionToken = res.vision_token;
+        $("visionSummary").textContent = `电脑摄像头互动：${newMode} · 运行中`;
+        startPcCameraPreview(activeVisionToken);
+        notice(`已切换电脑摄像头互动方式：${newMode}`);
       }
     } catch (err) {
+      if (activeVisionSource && activeVisionMode && $("visionMode").value === newMode) {
+        $("visionMode").value = activeVisionMode;
+      }
       notice("切换互动方式提示: " + (err.message || err));
     }
   });
@@ -2857,12 +2884,13 @@ async function poll() {
       if (p.vision?.running) {
         if (!phoneStream && !currentVisionSessionId) {
           activeVisionSource = p.vision.source || "camera";
+          activeVisionMode = p.vision.mode;
         }
       } else if (!phoneStream && !currentVisionSessionId) {
         activeVisionSource = null;
       }
       if (phoneStream) {
-        $("visionSummary").textContent = `手机前置互动：${$("visionMode").value} · 实时传输中`;
+        $("visionSummary").textContent = `手机前置互动：${activeVisionMode} · 实时传输中`;
       } else {
         $("visionSummary").textContent =
           p.vision?.error ||

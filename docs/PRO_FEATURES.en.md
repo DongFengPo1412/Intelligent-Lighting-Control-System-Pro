@@ -84,7 +84,7 @@ The build uses production Effect/Game/Spectrum/Interaction/Fingertip sources wit
 
 - Direct modes: **0–31 excluding 18 and 25**. Mode 25 requires a countdown duration. Modes 26–31 are fingertip, sandbox, worldline, canvas, music halo and ambient.
 - The teammate fingertip source is registered in CMake, modes, commands and locked display dispatch. See [integration](../INTEGRATION.md); prefer the shared Web camera path to competing standalone programs.
-- Vision is off until enabled. Choose 19/21 before gesture/gaze gaming. Gaze gaming requires nine-point calibration; look at each orange point and press Space. Stop capture before changing its index.
+- Vision is off until enabled. Start Snake (#033) or Tetris (#041) in the arcade menu before enabling gesture or gaze control. Legacy modes 19 and 21 map to these games respectively. For nine-point gaze calibration, look at each orange point and press Space. Stop capture before changing its index.
 - Selecting an incompatible mode/countdown pauses automatic switching; re-enable the visual mode to resume. Local LBPH greetings are not secure identity authentication.
 - Face enrollment requires a running camera, a currently detected face and a sample no older than **1 second**. Missing/empty crops and stopped/failed capture invalidate the cache; enrollment uses a detached image under the sample lock. This is an offline-tested freshness guard, not a recognition-accuracy claim.
 - The web app plays library tracks or temporary file uploads. Uploads are limited to 20 MiB and tracks to 30 minutes. The music endpoint rejects remote audio URLs. Status reports playback and feature delivery errors. Stopping music interrupts both streams.
