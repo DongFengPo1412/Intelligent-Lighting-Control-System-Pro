@@ -210,8 +210,16 @@ class LightController(ProControlMixin):
         from wifi_gateway import get_wifi_gateway
         return get_wifi_gateway().request(json.dumps(payload, separators=(',', ':')))
 
+    def _music_stop_pending(self):
+        if getattr(getattr(self, '_music_player', None), 'stop_pending', False):
+            self.last_audio_error = '设备未确认音乐停止'
+            return True
+        return False
+
     def play_audio_stream(self, chunks, chunk_samples=512, cancelled=None):
         """Keep one WiFi playback session across incremental speech segments."""
+        if self._music_stop_pending():
+            return False
         if self.audio_transport != 'wifi':
             return self.play_audio_pcm(b''.join(chunks), chunk_samples, cancelled=cancelled)
         if not self.connect_audio():
@@ -229,7 +237,7 @@ class LightController(ProControlMixin):
         - 始终维持 120ms 的 DMA 硬件安全蓄水深度 (Pre-roll Jitter Buffer)
         - 杜绝传统相对 sleep 累计时钟漂移，从数学与通信链路上彻底杜绝溢出丢包与欠载断流
         """
-        if not pcm_data:
+        if not pcm_data or self._music_stop_pending():
             return False
         if len(pcm_data) % 2:
             raise ValueError('PCM16 payload must contain complete samples')
@@ -382,6 +390,8 @@ class LightController(ProControlMixin):
 
     def play_beep(self) -> bool:
         """Play Mid's wake popup over paired PCM, retaining the diagnostic fallback."""
+        if self._music_stop_pending():
+            return False
         if hasattr(self, '_chime_pcm') and self._chime_pcm:
             return self.play_audio_pcm(self._chime_pcm)
         return self.send_json({"cmd": "beep"})

@@ -534,12 +534,13 @@ esp_err_t AudioHAL::ReadMic(int16_t* dest_buf, size_t max_samples, size_t* sampl
     size_t samples_to_read = std::min(max_samples, raw_buffer_size);
     size_t bytes_read = 0;
 
+    // ESP-IDF converts milliseconds to ticks inside i2s_channel_read.
     esp_err_t ret = i2s_channel_read(
         rx_chan_,
         rx_raw_buf_,
         samples_to_read * sizeof(int32_t),
         &bytes_read,
-        pdMS_TO_TICKS(timeout_ms)
+        timeout_ms
     );
 
     if (ret != ESP_OK) {

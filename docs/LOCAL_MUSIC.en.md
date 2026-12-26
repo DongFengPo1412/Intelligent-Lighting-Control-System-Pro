@@ -18,9 +18,9 @@ A successful library switch clears the old queue, candidates and decoded audio. 
 
 A track change replaces the cached audio only after the playback thread starts. If the analysis thread cannot start, the selected track stays paused at its start or seek position. If the end-of-track monitor cannot start, playback continues and the queue reports an error. Automatic advance is unavailable for that play.
 
-Chat acknowledges play and resume requests when submitted. An immediate failure appears in the reply. If a later status update reports an error for the same `music_attempt`, the web client adds it to that message. A successful first write alone does not confirm board playback.
+Chat acknowledges play and resume requests when submitted. An immediate failure appears in the reply. If a later status update reports an error for the same `music_attempt`, the web client adds it to that message. If an automatic track change fails before the next request starts, the client shows a separate notice and preserves the previous track’s result. A successful first write alone does not confirm board playback.
 
-Pause, stop, track changes and seeks first cancel the current stream. For Wi-Fi PCM, the host waits for a TCP marker echo, an `audio_abort` acknowledgement and stable playback counters. USB audio uses the control acknowledgement. If the board does not confirm the stop, `stop_pending` remains set. The next request must confirm the stop before sending new audio.
+Pausing, stopping, changing tracks, seeking or interrupting music with a wake word first cancels the current stream. For Wi-Fi PCM, the host waits for a TCP marker echo, an `audio_abort` acknowledgement and stable playback counters. USB audio uses the control acknowledgement. If the board does not confirm the stop, `stop_pending` remains set. The next request must confirm the stop before sending new audio.
 
 If the connection or the first PCM packet fails, pressing Resume again retries from the original pause point. If transmission stops partway through, the player adds the shorter of elapsed playback time and the duration of the audio sent to the starting position. If all data was sent but the board did not confirm playback, the player shows the end position and reports an error without automatically advancing or repeating the track.
 

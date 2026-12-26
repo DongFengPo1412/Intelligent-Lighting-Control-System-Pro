@@ -218,6 +218,81 @@ class LibraryContracts(unittest.TestCase):
         self.queue.stop()
         self.assertFalse(self.player.stop_pending)
 
+    def test_music_wake_retries_failed_stop_before_next_play(self):
+        from voice_listener import VoiceListener
+
+        ctrl, client, player, queue = self._wifi_playback()
+        listener = VoiceListener.__new__(VoiceListener)
+        listener.controller = ctrl
+        listener._stop_event = threading.Event()
+        listener._work_lock = threading.Lock()
+        listener.is_listening = listener.is_paused = True
+        listener._music_monitor = listener._music_suspended = True
+        listener.is_awake = listener.duplex = listener._barge_woke = False
+        listener._barge_pending = None
+        listener._barge_audio = bytearray()
+        listener._active_turn_id = 0
+        listener.resume = lambda: None
+        listener._update_board_led = lambda *_: None
+        listener.wake_detector = object()
+        listener._probe_wake = lambda *a, **k: "助手"
+        listener.whisper_model = types.SimpleNamespace(
+            transcribe=lambda *a, **k: ([types.SimpleNamespace(text="助手")], None)
+        )
+        started = threading.Event()
+        calls = []
+        def play(pcm, *args, cancelled):
+            calls.append("audio")
+            started.set()
+            return not cancelled.wait(3)
+        def abort():
+            calls.append("abort")
+            return calls.count("abort") >= 3
+
+        first, second = self.library.tracks[:2]
+        with patch.object(client, "play", side_effect=play), patch.object(client, "abort", side_effect=abort):
+            queue.play(first["id"])
+            self.assertTrue(started.wait(3))
+            ctrl._voice_listener = listener
+            listener._check_barge(bytes(3200))
+            player.thread.join(2)
+            self.assertFalse(player.thread.is_alive())
+            self.assertTrue(queue.status()["stop_pending"])
+            self.assertFalse(listener.is_awake or listener._barge_pending)
+            self.assertFalse(ctrl.play_audio_stream(iter([bytes(32)])))
+            self.assertFalse(ctrl.play_audio_pcm(bytes(32)))
+            self.assertFalse(ctrl.play_beep())
+            with self.assertRaises(ConnectionError):
+                queue.play(second["id"])
+            self.assertEqual(calls, ["audio", "abort", "abort"])
+            self.assertEqual(queue.current["id"], first["id"])
+            ctrl._voice_listener = None
+            started.clear()
+            queue.play(second["id"])
+            self.assertTrue(started.wait(3))
+            self.assertEqual(calls, ["audio", "abort", "abort", "abort", "audio"])
+            self.assertFalse(player.stop_pending)
+            queue.stop()
+
+    def test_wake_ignores_superseded_attempt_and_never_blocks_a_manual_stop(self):
+        first, second = self.library.tracks[:2]
+        with patch("music_engine.decode_audio", return_value=bytes(8 * 32000)):
+            self.queue.play(first["id"])
+            previous = self.player.cancel
+            self.queue.play(second["id"])
+            self.assertFalse(self.player.interrupt_for_wake(previous))
+            with self.player.operations:
+                result = []
+                worker = threading.Thread(target=lambda: result.append(
+                    self.player.interrupt_for_wake(self.player.cancel)))
+                worker.start()
+                worker.join(1)
+                self.assertEqual(result, [False])
+            self.assertFalse(self.player.cancel.is_set())
+            self.assertTrue(self.player.interrupt_for_wake(self.player.cancel))
+            self.assertFalse(self.player.stop_pending)
+            self.assertTrue(self.player.cancel.is_set())
+
     def test_wifi_stop_requires_fence_ack_and_drain(self):
         ctrl, client, player, queue = self._wifi_playback()
         started = threading.Event()
@@ -350,6 +425,29 @@ class LibraryContracts(unittest.TestCase):
         result = self.commands.handle("播放逐渐人的七笔箱。")
         self.assertIn("七里香", result["reply"])
         self.assertFalse(result["speak"])
+
+    def test_auto_advance_rejection_is_not_a_failure_of_the_previous_request(self):
+        first = self.library.tracks[0]
+        completed = threading.Event()
+        finish = self.queue._after_song
+        def observe(*args):
+            finish(*args)
+            completed.set()
+
+        with patch.object(self.device, "set_mode", side_effect=[True, False]), \
+                patch.object(self.queue, "_after_song", side_effect=observe):
+            result = self.queue.play(first["id"])
+            self.assertTrue(result["music_attempt"])
+            self.assertTrue(completed.wait(3))
+            state = self.queue.status()
+            self.assertIsNone(self.player.error)
+            self.assertEqual(self.queue.current["id"], first["id"])
+            self.assertIn("自动切歌失败", state["error"])
+            self.assertIsNone(state["music_attempt"])
+        next_request = self.queue.play(first["id"], single=True)
+        self.assertIsNone(next_request["error"])
+        self.assertTrue(next_request["music_attempt"])
+        self.assertNotEqual(next_request["music_attempt"], result["music_attempt"])
 
     def test_natural_end_advances_once_and_restores_pet(self):
         songs = self.library.all_matches("周杰伦")

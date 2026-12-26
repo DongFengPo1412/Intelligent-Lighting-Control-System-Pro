@@ -21,6 +21,11 @@ from pro_paths import data_dir, cache_dir
 
 
 class AudioAlignmentAndDistortionTests(unittest.TestCase):
+    def test_i2s_microphone_read_passes_milliseconds_to_esp_idf(self):
+        source = (ROOT / "firmware-s3/main/audio/audio_hal.cc").read_text(encoding="utf-8")
+        read_mic = source.split("AudioHAL::ReadMic(", 1)[1]
+        self.assertRegex(read_mic, r"i2s_channel_read\([^;]+&bytes_read,\s*timeout_ms\s*\)")
+
     def test_music_engine_linear_scaling_no_tanh_distortion(self):
         """Verify process_speaker_audio uses pure linear scaling without tanh saturation."""
         # Synthesize a 16kHz test tone with extreme peaks

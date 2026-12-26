@@ -840,6 +840,8 @@ class VoiceListener:
             self._work_lock.release()
 
     def _check_barge_locked(self, pcm):
+        music = getattr(self.controller, '_music_player', None)
+        attempt = getattr(music, 'cancel', None)
         started = time.monotonic()
         keyword = self._probe_wake(pcm, phase='interrupt')
         if keyword and self.whisper_model is not None:
@@ -857,10 +859,20 @@ class VoiceListener:
             except Exception:return
             if (not confirmed or keyword not in text or not self.is_paused
                     or not self.is_listening or self._stop_event.is_set()):return
-            music = getattr(self.controller, '_music_player', None)
+            if music is not getattr(self.controller, '_music_player', None):
+                return
             was_music = bool(getattr(self, '_music_monitor', False)
                              or getattr(self, '_music_suspended', False)
                              or (music and getattr(music, 'running', False)))
+            # finish_music() waits on _work_lock, so it cannot acknowledge
+            # this wake until the interrupted stream has been drained.
+            if was_music and music:
+                try:
+                    if not music.interrupt_for_wake(attempt):
+                        return
+                except (ConnectionError, RuntimeError) as exc:
+                    self._barge_failed(str(exc))
+                    return
             match = re.search(r'牧濑红莉栖|克里斯蒂娜|红莉栖|克里斯|助手', text)
             matched_keyword = match.group() if match else keyword
             self._barge_keyword = matched_keyword
@@ -872,23 +884,17 @@ class VoiceListener:
             self._turn_in_flight = False
             cancel = getattr(self, 'turn_cancelled', None)
             if cancel is not None:cancel.set()
-            audio=getattr(self.controller,'_network_audio',None)
-            if audio:audio.cancelled.set()
-            self.controller.playback_cancel.set()
-            if music and music.running:music.cancel.set()
-            if audio and hasattr(audio, 'abort'):
-                if not audio.abort():
-                    self.last_wake_error = f'旧播放停止未确认: {audio.last_error}'
-                    print(f'[打断失败] {self.last_wake_error}')
-                    self._barge_woke = False
-                    self._barge_keyword = None
-                    self._barge_pending = None
-                    self.is_awake = False
-                    self.resume()
-                    self._update_board_led('listening')
-                    return
-            else:
-                self.controller.send_json({'cmd':'audio_abort'})
+            if not (was_music and music):
+                audio = getattr(self.controller, '_network_audio', None)
+                if audio:
+                    audio.cancelled.set()
+                self.controller.playback_cancel.set()
+                if audio and hasattr(audio, 'abort'):
+                    if not audio.abort():
+                        self._barge_failed(audio.last_error)
+                        return
+                else:
+                    self.controller.send_json({'cmd': 'audio_abort'})
             if hasattr(self, '_barge_audio'):self._barge_audio.clear()
             print(f'[语音状态] interrupted: 声学与识别均确认 {matched_keyword}；取消旧轮次')
             if not self.is_listening or self._stop_event.is_set():return
@@ -898,6 +904,15 @@ class VoiceListener:
                 if self._barge_pending:
                     try:self._utterance_queue.put_nowait(self._barge_pending)
                     except queue.Full:pass
+
+    def _barge_failed(self, reason):
+        self.last_wake_error = f'旧播放停止未确认: {reason}'
+        print(f'[打断失败] {self.last_wake_error}')
+        self._barge_woke = False
+        self._barge_keyword = self._barge_pending = None
+        self.is_awake = False
+        self.resume()
+        self._update_board_led('listening')
 
     def _finish_turn(self, text):
         if getattr(self, '_barge_woke', False) and self.duplex:

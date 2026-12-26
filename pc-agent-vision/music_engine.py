@@ -541,8 +541,22 @@ class MusicPlayer:
                         self.error = None
                     self.features, self.analysis_stats = {}, {}
 
-    def _stop(self, keep_paused=False):
-        active = self.running
+    def interrupt_for_wake(self, attempt):
+        # The listener owns its recognition lock. A manual stop can already be
+        # joining a worker that needs that lock in finish_music(). Never wait
+        # for operations or join the worker from this callback.
+        if not self.operations.acquire(blocking=False):
+            return False
+        try:
+            if attempt is not self.cancel or attempt.is_set() or not self.running:
+                return False
+            retry = self._cancel_playback(keep_paused=True, active=True)
+            self._confirm_stop(retry)
+            return True
+        finally:
+            self.operations.release()
+
+    def _cancel_playback(self, keep_paused, active):
         retry = self.stop_pending
         if active and getattr(self.controller, "port", None) != "SIMULATION":
             self.stop_pending = True
@@ -556,12 +570,19 @@ class MusicPlayer:
         cancel = getattr(self.controller, "playback_cancel", None)
         if active and cancel:
             cancel.set()
+        return retry
+
+    def _stop(self, keep_paused=False):
+        retry = self._cancel_playback(keep_paused, self.running)
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=4)
         if self.thread and self.thread.is_alive():
             self.error = "Previous music playback has not stopped"
             raise RuntimeError(self.error)
         self.running = False
+        self._confirm_stop(retry)
+
+    def _confirm_stop(self, retry):
         if not self.stop_pending:
             return
         # The worker may have opened Wi-Fi while we were joining it. A failed

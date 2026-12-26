@@ -76,7 +76,6 @@ class ProApi:
         result.update(
             running=self.music.running,
             sending=bool(self.music.running and getattr(self.music.cancel, "sent_bytes", 0)),
-            error=self.music.error or result["error"],
             features=self.music.features,
             analysis=self.music.analysis_stats,
             library=self.library.status(),

@@ -371,14 +371,20 @@ class LibraryPlayback:
 
     def status(self):
         with self.state:
+            player_error = getattr(self.player, "error", None)
+            attempt = getattr(getattr(self.player, "cancel", None), "request_id", None)
+            # A rejected transition has no new player attempt. Do not tag the
+            # queue notice with the ID of the preceding, successful track.
+            if self.error and not player_error:
+                attempt = None
             return dict(
                 current=self.current,
                 queue_count=len(self.queue),
                 queue_index=self.cursor,
                 repeat=self.repeat,
                 order=self.order,
-                error=getattr(self.player, "error", None) or self.error,
-                music_attempt=getattr(getattr(self.player, "cancel", None), "request_id", None),
+                error=player_error or self.error,
+                music_attempt=attempt,
                 stop_pending=getattr(self.player, "stop_pending", False),
                 position=round(self.player.position, 2),
                 duration=round(self.player.duration, 2),
@@ -486,7 +492,8 @@ class LibraryPlayback:
                 visual = "fluid" if self.player.visual_fluid else "spectrum"
                 self._start(self.queue[index], self.queue, index, visual, automatic=True)
             except (OSError, ValueError, RuntimeError, ConnectionError) as exc:
-                self.error = str(exc)
+                with self.state:
+                    self.error = f"自动切歌失败：{exc}"
 
     def step(self, direction):
         with self.operations:
