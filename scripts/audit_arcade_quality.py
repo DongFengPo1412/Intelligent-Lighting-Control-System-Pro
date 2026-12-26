@@ -21,20 +21,27 @@ def main():
     # Exploratory replay uses each backend's existing RNG. A mismatch is a review
     # finding, not a successful cross-language certificate or proof of a rule bug.
     comparison_path=Path(a.native_comparison).resolve()
-    comparison={int(r['id']):r for r in csv.DictReader(comparison_path.open())}
-
-    out.mkdir(parents=True,exist_ok=True);images=out/'frames';images.mkdir(exist_ok=True);raw=out/'rgb';raw.mkdir(exist_ok=True)
+    with comparison_path.open(encoding="utf-8-sig", newline="") as stream:
+        rows=list(csv.DictReader(stream))
+    comparison={int(r['id']):r for r in rows}
     roots=[json.loads((ROOT/'tests/fixtures'/name).read_text()) for name in ('phase_b3_input_paths.json','phase_b2_input_paths.json','phase_c_input_paths.json')]
     # Phase C observations belong to the frozen cohort, not to later additions.
     manifest=json.loads((ROOT/'games_100_manifest.json').read_text(encoding='utf-8'))
     cohort=[int(row['id']) for row in manifest]
-    assert cohort==list(range(1,101)) and set(comparison)==set(cohort)
+    if cohort!=list(range(1,101)) or len(rows)!=len(cohort) or set(comparison)!=set(cohort):
+        raise ValueError("Expected one native comparison per original Phase C game")
     live=json.loads((ROOT/'pc-agent-vision/arcade/registered_games.json').read_text(encoding='utf-8'))
     by_id={entry['id']:entry for entry in live}
-    assert len(by_id)==len(live) and set(cohort)<=by_id.keys()
+    if len(by_id)!=len(live) or not set(cohort)<=by_id.keys():
+        raise ValueError("Registry duplicates or missing Phase C games")
     registry=[by_id[gid] for gid in cohort]
-    rounds=len(roots[0]['cases'])
-    assert f'B3 production input-only wins/losses, three difficulties and cross-language state checkpoints passed: {rounds} rounds' in log
+    # The native runner emits the same success label for B3 and the extra Phase C replay.
+    for batch in (roots[0], roots[2]):
+        rounds=len(batch['cases'])
+        label=f'B3 production input-only wins/losses, three difficulties and cross-language state checkpoints passed: {rounds} rounds'
+        if label not in log.splitlines():
+            raise ValueError(f"Missing {rounds} native replay rounds. Include --phase-c-cases tests/fixtures/phase_c_input_paths.json")
+    out.mkdir(parents=True,exist_ok=True);images=out/'frames';images.mkdir(exist_ok=True);raw=out/'rgb';raw.mkdir(exist_ok=True)
     prior={int(r['target_id']):r for r in csv.DictReader((ROOT/'game_acceptance.csv').open(encoding='utf-8-sig'))}
     native={(int(r['id']),r['phase']):r for r in csv.DictReader((cpp/'frames.csv').open())};frames=[];records=[]
     def plan(id):
