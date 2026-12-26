@@ -250,6 +250,11 @@ class WiFiPcmClient:
                 if before.get("status") != "ok":
                     time.sleep(0.1)
                     before = self.controller.command_result({"cmd": "status"})
+                # Music uses a per-attempt token. Ordinary speech still passes
+                # a plain cancellation event and needs no progress accounting.
+                record_sent = getattr(cancelled, "record_sent", None)
+                if record_sent is not None:
+                    record_sent(0)
                 start = time.monotonic()
                 self.playback_active = True
                 self.controller.playback_started_at = start
@@ -291,6 +296,8 @@ class WiFiPcmClient:
                             if self.cancelled.is_set() or (cancelled is not None and cancelled.is_set()):
                                 return False
                             self._send(1, chunk)
+                        if record_sent is not None:
+                            record_sent(len(chunk))
                     total += len(pcm)
                 if self.cancelled.wait(max(0, start + total / 32000 + 0.35 - time.monotonic())):
                     return False

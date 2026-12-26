@@ -403,6 +403,100 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(self.device.played, [])
         self.assertFalse(self.player._full_pcm)
 
+    def _wifi_playback(self):
+        from light_controller import LightController
+        from network_audio import WiFiPcmClient
+
+        with patch.dict(os.environ, {"KURISU_AUDIO_TRANSPORT": "wifi"}):
+            ctrl = LightController(port="TEST")
+        ctrl.send_json = ctrl.enable_mic = ctrl.set_mode = lambda *_: True
+        ctrl.frame = lambda: {"mode": 30}
+        ctrl.music_features = lambda *a, **k: True
+        ctrl.command_result = lambda _: {"status": "ok"}
+        client = ctrl._network_audio = WiFiPcmClient(ctrl)
+        player = MusicPlayer(ctrl)
+        queue = LibraryPlayback(self.library, player)
+        self.addCleanup(ctrl.close)
+        self.addCleanup(queue.stop)
+        client.connect = lambda: True
+        return ctrl, client, player, queue
+
+    def test_wifi_resume_preserves_seek_point_and_bounds_interrupted_progress(self):
+        ctrl, client, player, queue = self._wifi_playback()
+        first = self.library.tracks[0]["id"]
+        started = threading.Event()
+
+        def hold(pcm, *args, cancelled):
+            started.set()
+            return not cancelled.wait(3)
+
+        with patch("music_engine.decode_audio", return_value=bytes(8 * 32000)), \
+                patch.object(client, "play", side_effect=hold):
+            queue.play(first, single=True)
+            self.assertTrue(started.wait(3))
+            queue.pause()
+            queue.seek(2)
+
+        def retry():
+            queue.resume()
+            player.thread.join(3)
+            self.assertFalse(player.thread.is_alive())
+            self.assertFalse(player.running)
+            self.assertEqual(queue.current["id"], first)
+
+        # Neither the outer connection nor a failed first packet has sent audio.
+        for stage in ("connect", "first packet"):
+            with self.subTest(stage=stage), patch.object(client, "_send", side_effect=OSError("drop")) as send:
+                client.connect = lambda: stage != "connect"
+                retry()
+                self.assertEqual(send.call_count, 0 if stage == "connect" else 2)
+                self.assertIsNotNone(player.error)
+                self.assertTrue(player.paused)
+                self.assertEqual(player.position, 2)
+
+        sent = []
+
+        def interrupt(kind, chunk):
+            if sent:
+                raise OSError("drop")
+            sent.append(len(chunk))
+            # A slow reconnect must not advance beyond the first written packet.
+            ctrl.playback_started_at = time.monotonic() - 10
+
+        client.connect = lambda: True
+        client._send = interrupt
+        retry()
+        self.assertEqual(sent, [1024])
+        self.assertTrue(player.paused)
+        self.assertIsNotNone(player.error)
+        self.assertAlmostEqual(player.position, 2 + 1024 / 32000)
+        queue.seek(2)
+        with patch.object(client, "play", return_value=True) as recovered:
+            retry()
+            self.assertEqual(len(recovered.call_args.args[0]), 6 * 32000)
+        self.assertIsNone(player.error)
+        self.assertFalse(player.paused)
+        self.assertEqual(player.position, 8)
+
+    def test_sent_but_unconfirmed_track_does_not_auto_advance(self):
+        ctrl, client, player, queue = self._wifi_playback()
+        sent = []
+        client._send = lambda kind, chunk: sent.append(len(chunk))
+        ctrl.command_result = lambda _: dict(status="ok", audio_errors=int(bool(sent)))
+        first = self.library.tracks[0]["id"]
+        queue.play(first)
+        player.thread.join(3)
+        self.assertFalse(player.thread.is_alive())
+        self.assertEqual(sum(sent), 2400 * 2)
+        self.assertFalse(player.running or player.paused)
+        self.assertEqual(player.position, player.duration)
+        self.assertIn("not confirmed", player.error)
+        deadline = time.monotonic() + 2
+        while not queue.error and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(queue.error, player.error)
+        self.assertEqual(queue.current["id"], first)
+
     def test_wifi_cancel_during_connect_pause_switch_and_reconnect(self):
         from light_controller import LightController
         from network_audio import WiFiPcmClient

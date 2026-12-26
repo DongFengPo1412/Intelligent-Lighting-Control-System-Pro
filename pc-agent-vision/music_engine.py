@@ -206,10 +206,21 @@ def decode_av(raw):
     return b"".join(chunks)
 
 
+class _PlaybackAttempt(threading.Event):
+    """The existing cancellation token also bounds progress for this attempt only."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent_bytes = None
+
+    def record_sent(self, size):
+        self.sent_bytes = (self.sent_bytes or 0) + size
+
+
 class MusicPlayer:
     def __init__(self, controller):
         self.controller = controller
-        self.cancel = threading.Event()
+        self.cancel = _PlaybackAttempt()
         self.thread = None
         self.error = None
         self.features = {}
@@ -242,11 +253,14 @@ class MusicPlayer:
     @property
     def position(self):
         clock = getattr(self.controller, "playback_started_at", None)
-        return (
-            min(self.duration, max(0.0, self._start_offset + (time.monotonic() - clock)))
-            if self.running and clock
-            else self._position
-        )
+        if not self.running or not clock:
+            return self._position
+        elapsed = max(0.0, time.monotonic() - clock)
+        # The transport clock can keep ticking while a packet is being retried.
+        sent = self.cancel.sent_bytes
+        if sent is not None:
+            elapsed = min(elapsed, sent / 32000)
+        return min(self.duration, self._start_offset + elapsed)
 
     def _play(self, raw, fluid=True, start_offset=0.0, _decoded_pcm=None):
         if type(fluid) is not bool:
@@ -263,7 +277,7 @@ class MusicPlayer:
         listener = getattr(self.controller, "_voice_listener", None)
         resume_listener = None
         ready = threading.Event()
-        cancel = threading.Event()
+        cancel = _PlaybackAttempt()
 
         def play_when_ready():
             ready.wait()
@@ -442,6 +456,8 @@ class MusicPlayer:
                 self.error = str(exc)
 
         worker = None
+        confirmed = False
+        remaining_bytes = len(pcm) - start_sample * 2
         try:
             analysis = threading.Thread(target=analyze, daemon=True)
             analysis.start()
@@ -452,18 +468,16 @@ class MusicPlayer:
             speaker_pcm = process_speaker_audio(
                 rem_pcm, gain=self.gain, highpass_hz=self.highpass_hz, max_ceiling=self.digital_ceiling
             ) if rem_pcm else b""
-            if (
-                speaker_pcm
-                and not self.cancel.is_set()
-                and not self.controller.play_audio_pcm(speaker_pcm, cancelled=self.cancel)
-                and not self.cancel.is_set()
-            ):
-                self.error = "PCM playback not confirmed or cancelled"
+            if speaker_pcm and not self.cancel.is_set():
+                confirmed = self.controller.play_audio_pcm(speaker_pcm, cancelled=self.cancel)
+                if not confirmed and not self.cancel.is_set():
+                    self.error = "PCM playback not confirmed"
             if getattr(self.controller, "port", None) == "SIMULATION":
                 self.cancel.wait(len(rem_pcm) / 32000)
         except Exception as exc:
-            self.error = str(exc)
+            self.error = str(exc) or "PCM playback failed"
         finally:
+            final_position = self.position
             analysis_stop.set()
             if worker is not None:
                 worker.join(timeout=3)
@@ -474,7 +488,6 @@ class MusicPlayer:
                 tempo=self.features.get("tempo", 120),
                 beat_phase=0,
                 bands=[0] * 16,
-                audio_time=len(pcm) / 32000,
             )
             try:
                 if not transmit(quiet) and not self.cancel.is_set():
@@ -482,12 +495,20 @@ class MusicPlayer:
             except Exception as exc:
                 if not self.cancel.is_set():
                     self.error = str(exc)
-            if worker is None:
+            sent = self.cancel.sent_bytes or 0
+            if self.cancel.is_set():
+                self._position = final_position
+                self.paused = not self._explicit_stop and 0.0 < final_position < self.duration
+            elif not confirmed and sent < remaining_bytes:
+                # A failed connection leaves the original seek point intact.
+                self._position = final_position if sent else self._start_offset
                 self.paused = True
             else:
-                self._position = self.position if self.cancel.is_set() else self.duration
-            if self.cancel.is_set() and not self._explicit_stop and 0.0 < self._position < self.duration:
-                self.paused = True
+                # After a full send, a missing board ACK remains an error. The
+                # queue must not advance or automatically replay those samples.
+                self._position = self.duration
+                self.paused = False
+            quiet["audio_time"] = self._position
             self.features = quiet
             self.running = False
             self.controller._music_wake_active = False

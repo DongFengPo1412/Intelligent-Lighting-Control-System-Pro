@@ -278,6 +278,9 @@ class LightController(ProControlMixin):
 
                 # 设定 120ms 的前置安全蓄水深度，无论多长音频均严控水位不溢出、不欠载
                 target_lead_sec = 0.120
+                record_sent = getattr(cancelled, "record_sent", None)
+                if record_sent is not None:
+                    record_sent(0)
                 start_clock = time.perf_counter()
                 self.playback_started_at = time.monotonic()
 
@@ -289,7 +292,11 @@ class LightController(ProControlMixin):
                     part = pcm_data[offset : offset + chunk_bytes]
                     part_len = len(part)
                     header = bytearray([0xAA, 0x55, (part_len >> 8) & 0xFF, part_len & 0xFF])
-                    self.ser.write(header + part)
+                    written = self.ser.write(header + part)
+                    if record_sent is not None:
+                        if written != len(header) + part_len:
+                            return False
+                        record_sent(part_len)
                     offset += part_len
 
                     # 16000 采样/秒 * 2 字节/采样 = 32000 字节/秒
