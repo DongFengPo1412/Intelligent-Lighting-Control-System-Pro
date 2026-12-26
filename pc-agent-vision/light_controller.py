@@ -611,7 +611,7 @@ class LightController(ProControlMixin):
         return ok
 
     def start_arcade(self, target: Any) -> Dict[str, Any]:
-        """Launch any of the 100 canonical arcade cartridges via unified ArcadeSession."""
+        """Launch a registered arcade cartridge via unified ArcadeSession."""
         from arcade_catalog import resolve_arcade_game
         resolved = resolve_arcade_game(target)
         if not resolved:

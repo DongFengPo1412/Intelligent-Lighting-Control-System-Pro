@@ -49,7 +49,8 @@ def main():
         assert post({'action':'exit'})['status']=='ok'
         time.sleep(.08) # Stay below the production HTTP rate budget.
         print(f'Target {gid:03}: select/start/pause/resume/reset/multi-key/frame/exit passed (SIMULATOR)')
-    for gid in (-255,257,1.5,True,'1',101):
+    first_above = max(entry['id'] for entry in registry) + 1
+    for gid in (-255,257,1.5,True,'1',first_above):
         try: post({'action':'select','game_id':gid})
         except urllib.error.HTTPError as error: assert error.code==400
         else: raise AssertionError(f'Invalid ID accepted: {gid!r}')

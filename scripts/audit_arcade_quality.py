@@ -17,15 +17,24 @@ def read(path):
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output-dir',required=True);p.add_argument('--cpp-captures',required=True);p.add_argument('--native-log',required=True);p.add_argument('--native-comparison',required=True);a=p.parse_args();out=Path(a.output_dir).resolve();cpp=Path(a.cpp_captures).resolve()
     if out==ROOT or ROOT in out.parents:raise ValueError('Use a task artifact directory outside repository')
-    log=read(Path(a.native_log));assert 'C++ production constructors/NVS failures/replay/protocol/watchdog tests passed' in log and '51 rounds' in log and 'Phase C production directed' in log
+    log=read(Path(a.native_log));assert 'C++ production constructors/NVS failures/replay/protocol/watchdog tests passed' in log and 'Phase C production directed' in log
     # Exploratory replay uses each backend's existing RNG. A mismatch is a review
     # finding, not a successful cross-language certificate or proof of a rule bug.
     comparison_path=Path(a.native_comparison).resolve()
     comparison={int(r['id']):r for r in csv.DictReader(comparison_path.open())}
-    assert len(comparison)==100
+
     out.mkdir(parents=True,exist_ok=True);images=out/'frames';images.mkdir(exist_ok=True);raw=out/'rgb';raw.mkdir(exist_ok=True)
     roots=[json.loads((ROOT/'tests/fixtures'/name).read_text()) for name in ('phase_b3_input_paths.json','phase_b2_input_paths.json','phase_c_input_paths.json')]
-    manifest=json.loads((ROOT/'games_100_manifest.json').read_text(encoding='utf-8'));registry=json.loads((ROOT/'pc-agent-vision/arcade/registered_games.json').read_text());assert len(manifest)==len(registry)==100
+    # Phase C observations belong to the frozen cohort, not to later additions.
+    manifest=json.loads((ROOT/'games_100_manifest.json').read_text(encoding='utf-8'))
+    cohort=[int(row['id']) for row in manifest]
+    assert cohort==list(range(1,101)) and set(comparison)==set(cohort)
+    live=json.loads((ROOT/'pc-agent-vision/arcade/registered_games.json').read_text(encoding='utf-8'))
+    by_id={entry['id']:entry for entry in live}
+    assert len(by_id)==len(live) and set(cohort)<=by_id.keys()
+    registry=[by_id[gid] for gid in cohort]
+    rounds=len(roots[0]['cases'])
+    assert f'B3 production input-only wins/losses, three difficulties and cross-language state checkpoints passed: {rounds} rounds' in log
     prior={int(r['target_id']):r for r in csv.DictReader((ROOT/'game_acceptance.csv').open(encoding='utf-8-sig'))}
     native={(int(r['id']),r['phase']):r for r in csv.DictReader((cpp/'frames.csv').open())};frames=[];records=[]
     def plan(id):

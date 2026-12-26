@@ -5,7 +5,9 @@ const fs=require("node:fs"),path=require("node:path"),cp=require("node:child_pro
 const {parseArgs}=require("node:util");
 const {values}=parseArgs({options:{url:{type:"string"},"work-dir":{type:"string"},chrome:{type:"string"}}});
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const ids=require("../pc-agent-vision/arcade/registered_games.json").map(g=>g.id);
 async function main() {
+  if(!ids.length||new Set(ids).size!==ids.length||!ids.every(Number.isInteger))throw Error("Invalid arcade registry");
   if(!values.url||!values["work-dir"])throw Error("Supply --url and --work-dir (outside repository)");
   const base=values.url.replace(/\/$/,""),work=path.resolve(values["work-dir"]),repo=path.resolve(__dirname,"..");
   if(work===repo||work.startsWith(repo+path.sep))throw Error("Use an external task cache");
@@ -52,9 +54,10 @@ async function main() {
     await call("Emulation.setDeviceMetricsOverride",{width:430,height:932,deviceScaleFactor:1,mobile:true});
     await call("Emulation.setTouchEmulationEnabled",{enabled:true,maxTouchPoints:5});
     await call("Page.navigate",{url:base+"/"});
-    await until('typeof ArcadeTransport!=="undefined"&&document.querySelectorAll("[data-available]").length===100');
+    await until('typeof ArcadeTransport!=="undefined"&&document.querySelectorAll("[data-available]").length==='+ids.length);
     const descriptions=await evaluate(`Array.from(document.querySelectorAll("#arcadeGameGrid [data-arcade-id]")).map(b=>({id:Number(b.dataset.arcadeId),text:b.querySelector(".arcade-game-description")?.textContent}))`);
-    if(descriptions.length!==100||descriptions.some(d=>!d.text||d.text.length<30))throw Error("Incomplete catalogue introductions");
+    const displayed=new Set(descriptions.map(d=>d.id));
+    if(descriptions.length!==ids.length||ids.some(id=>!displayed.has(id))||descriptions.some(d=>!d.text||d.text.length<30))throw Error("Incomplete catalogue introductions");
     await evaluate(`window.__calls=[];window.__replies=[];window.__fetch=window.fetch;window.fetch=(url,options)=>{
       try{if(url==="/api/arcade")window.__calls.push(JSON.parse(options.body));}catch(_){}
       return window.__fetch(url,options).then(reply=>{if(url==="/api/arcade")reply.clone().json().then(v=>window.__replies.push(v));return reply;});
@@ -84,7 +87,7 @@ async function main() {
       planned:document.querySelectorAll("[data-available=false]").length,
       label:document.getElementById("pongAiToggleBtn").textContent,
       visible:!document.getElementById("page-interaction").hidden,calls:window.__calls})`);
-    if(!result.visible||result.registered+result.planned!==100)throw Error("Incorrect catalogue/page state");
+    if(!result.visible||result.registered!==ids.length||result.planned!==0)throw Error("Incorrect catalogue/page state");
     const png=await call("Page.captureScreenshot",{format:"png"});
     fs.writeFileSync(path.join(work,"pong.png"),Buffer.from(png.data,"base64"));
     await evaluate('document.getElementById("btnArcade017").click()');
@@ -104,7 +107,7 @@ async function main() {
     await until('document.getElementById("marioStateTag").textContent.includes("PLAYING")');
     if(!await evaluate('document.getElementById("arcadeDifficulty").disabled'))throw Error("Difficulty was editable during a round");
     const batchLayouts=[];
-    for(const gid of [...Array.from({length:100},(_,i)=>i+1),98]) {
+    for(const gid of [...ids,98]) {
       await evaluate(`document.getElementById("btnArcade${String(gid).padStart(3,"0")}").click()`);
       await until(`window.__replies.at(-1)?.game_status?.game_id===${gid}&&document.getElementById("arcadeGameTitle").textContent.includes("[#${String(gid).padStart(3,"0")}]")&&document.querySelector(".mario-help").textContent===window.ARCADE_GAME_GUIDES[${gid}].help&&document.getElementById("marioStateTag").textContent.includes("TITLE")`);
       const layout=await evaluate(`({gid:${gid},help:document.querySelector(".mario-help").textContent,
@@ -169,14 +172,14 @@ async function main() {
     await evaluate('document.querySelector(\'[data-page="lights"]\').click()');
     await evaluate('document.querySelector(\'[data-mode="2"]\').click()');
     await until('document.getElementById("modeName").textContent==="深蓝"');
-    await until('document.getElementById("frameTag").textContent==="模拟预览"');
+    await until('document.getElementById("frameTag").textContent==="演示画面"');
     const previewBefore=await evaluate('document.getElementById("matrixCanvas").toDataURL()');
     await evaluate(`window.__healthyFetch=window.fetch;window.fetch=(url,options)=>url==="/api/pro/frame"?Promise.resolve(new Response('{"error":"injected_frame_timeout"}',{status:503})):window.__healthyFetch(url,options)`);
-    await until('document.getElementById("frameTag").textContent==="预览延迟"');
+    await until('document.getElementById("frameTag").textContent==="同步中"');
     const fault=await evaluate(`({disabled:document.querySelector('[data-mode="2"]').disabled,connection:document.getElementById("connectionText").textContent,pixels:document.getElementById("matrixCanvas").toDataURL()})`);
     if(fault.disabled||fault.pixels!==previewBefore)throw Error('Preview failure disabled controls or cleared pixels');
     await evaluate('window.fetch=window.__healthyFetch');
-    await until('document.getElementById("frameTag").textContent==="模拟预览"');
+    await until('document.getElementById("frameTag").textContent==="演示画面"');
     fs.writeFileSync(path.join(work,'preview-fault.json'),JSON.stringify({controlsEnabled:!fault.disabled,connection:fault.connection,pixelsRetained:fault.pixels===previewBefore},null,2));
     await call('Page.navigate',{url:base+'/mario_controller.html'});
     await until('location.pathname.endsWith("/index.html")&&location.hash==="#interaction"&&document.getElementById("arcadeGameTitle").textContent.includes("[#001]")&&document.querySelector(".mario-help").textContent===window.ARCADE_GAME_GUIDES[1].help');

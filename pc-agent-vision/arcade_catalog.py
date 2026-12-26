@@ -1,4 +1,4 @@
-"""Canonical catalog and fuzzy resolution for LED Mini Arcade 100 cartridges."""
+"""Canonical catalog and fuzzy resolution for LED Mini Arcade cartridges."""
 
 import json
 import os
