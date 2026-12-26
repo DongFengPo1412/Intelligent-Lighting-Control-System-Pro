@@ -2,6 +2,7 @@
 
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pro_paths import data_dir
 from visual_features import VisualFeatures
@@ -161,14 +162,13 @@ class MultimodalHub:
         self.calibration_invalidated_reason = None if ok else reason
         return ok, reason
 
-    def _detach_remote_mp(self):
-        with self._state_lock:
-            handle = self._remote_mp_handle
-            self._remote_mp_handle = None
-            self._remote_hands = None
-            self._remote_face = None
-        if handle is not None:
-            handle.request_close()
+    def _take_remote_mp(self):
+        """Detach this session's models under _state_lock, then close outside it."""
+        handle = self._remote_mp_handle
+        self._remote_mp_handle = None
+        self._remote_hands = None
+        self._remote_face = None
+        return handle
 
     def _record_device_command(self, ok):
         ack_ok = bool(ok)
@@ -330,12 +330,14 @@ class MultimodalHub:
             if self.thread and self.thread.is_alive():
                 if self.stop_event.is_set():
                     raise RuntimeError("Camera has not released yet")
+                if camera is None:
+                    raise RuntimeError("Stop the local camera before starting remote session")
                 if camera != self.camera:
                     raise ValueError("Stop the camera before changing its index")
 
     def start(self, mode="pet", camera=0, *, ticket=None):
         if camera in ("remote", -1, "phone"):
-            return self.start_remote(mode=mode)
+            return self.start_remote(mode=mode, ticket=ticket)
         if mode not in self.MODES or type(camera) is not int or not 0 <= camera <= 9:
             raise ValueError("Invalid vision mode/camera")
         if ticket is None:
@@ -357,34 +359,51 @@ class MultimodalHub:
                 self.started = True
                 self.camera = camera
                 self._check_calibration_compatibility()
-                if self.thread and self.thread.is_alive():
-                    return
-                self.error = None
-                self.stop_event.clear()
-                self.thread = threading.Thread(target=self._capture, daemon=True)
-                self.thread.start()
+                if not (self.thread and self.thread.is_alive()):
+                    self.error = None
+                    self.stop_event.clear()
+                    self.thread = threading.Thread(target=self._capture, daemon=True)
+                    self.thread.start()
+                return self.active_session_id
 
-    def start_remote(self, mode="pet", rotation=0, mirrored=True):
+    def start_remote(self, mode="pet", rotation=0, mirrored=True, *, ticket=None):
         if mode not in self.MODES:
             raise ValueError("Invalid vision mode")
-        if self.thread and self.thread.is_alive():
-            raise RuntimeError("Stop the local camera before starting remote session")
-        self._detach_remote_mp()
-        self.stop_event.clear()
+        rotation = int(rotation) % 360
+        if ticket is None:
+            ticket = self.camera_start_ticket()
         with self.display_lock:
+            # A PC start may have published its worker while we waited for the display.
+            self._check_camera_start(ticket, None)
             self._prepare_mode_and_takeover(mode, target_source="remote", target_camera=None, target_rotation=rotation, target_mirrored=mirrored)
             with self._state_lock:
+                # A full stop can invalidate either source while waiting for the board.
+                self._check_camera_start(ticket, None)
+                handle = self._take_remote_mp()
+                self.stop_event.clear()
                 self._begin_session(mode)
-                self.active_session_id = f"remote_{self.session_epoch}_{int(time.time())}"
+                session_id = f"remote_{self.session_epoch}_{int(time.time())}"
+                self.active_session_id = session_id
                 self.source = "remote"
-                self.input_rotation = int(rotation) % 360
+                self.input_rotation = rotation
                 self.input_mirrored = bool(mirrored)
                 self.input_width = 0
                 self.input_height = 0
                 self.started = True
                 self.error = None
-        self._check_calibration_compatibility()
-        return self.active_session_id
+                self._check_calibration_compatibility()
+        if handle is not None:
+            handle.request_close()
+        return session_id
+
+    @contextmanager
+    def started_session(self, source, session_id):
+        """Keep a start reply and its capability bound to the same live session."""
+        with self._state_lock:
+            if (not self.started or self.stop_event.is_set() or self.source != source
+                    or not session_id or self.active_session_id != session_id):
+                raise RuntimeError("Vision start cancelled or superseded")
+            yield self.status()
 
     def _compatible_mode(self, mode):
         compatible = {
@@ -434,22 +453,19 @@ class MultimodalHub:
                     self._readback = None
 
     def stop_remote(self, session_id=None):
-        """Only stops an active remote vision session.
-        If local PC camera is running (source == 'camera'), local camera is never touched."""
-        should_cleanup = False
+        """A delayed phone stop must never clean up a newer session."""
         with self._state_lock:
-            if self.source == "remote":
-                if session_id is None or self.active_session_id == session_id:
-                    self.started = False
-                    self.source = "none"
-                    self.active_session_id = None
-                    self.session_epoch += 1
-                    self._reset_observations()
-                    should_cleanup = True
-        if not should_cleanup:
-            return False
-        self._detach_remote_mp()
-        self._reset_device_command_state()
+            if self.source != "remote" or (session_id is not None and self.active_session_id != session_id):
+                return False
+            self.started = False
+            self.source = "none"
+            self.active_session_id = None
+            self.session_epoch += 1
+            self._reset_observations()
+            handle = self._take_remote_mp()
+            self._reset_device_command_state()
+        if handle is not None:
+            handle.request_close()
         return True
 
     def stop(self):
@@ -465,13 +481,17 @@ class MultimodalHub:
                 if worker.is_alive():
                     raise RuntimeError("Camera has not released yet")
             with self._state_lock:
+                stopped_session = self.active_session_id
                 self.started = False
                 self.source = "none"
                 self.active_session_id = None
                 self.session_epoch += 1
                 self._reset_observations()
-            self._detach_remote_mp()
-            self._reset_device_command_state()
+                handle = self._take_remote_mp()
+                self._reset_device_command_state()
+            if handle is not None:
+                handle.request_close()
+            return stopped_session
         finally:
             with self._state_lock:
                 self._stops_in_progress -= 1
@@ -798,10 +818,11 @@ class MultimodalHub:
             ) as hands, mp.solutions.face_mesh.FaceMesh(
                 max_num_faces=1, refine_landmarks=True
             ) as face:
-                self.started = True
                 while not self.stop_event.is_set():
                     with self._state_lock:
-                        meta = (self.source, self.active_session_id, self.session_epoch)
+                        if not self.started or self.source != "camera" or self.stop_event.is_set():
+                            break
+                        meta = ("camera", self.active_session_id, self.session_epoch)
                     ok, image = cap.read()
                     if not ok:
                         raise RuntimeError("Camera stream ended")

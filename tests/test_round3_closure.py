@@ -64,10 +64,11 @@ class PcWebcamAuthAndSessionOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 # 2. Local admin starts PC camera ("camera") -> 200 & issues vision token
                 def fake_cam_start(mode="pet", camera=0, *, ticket):
                     self.assertEqual(ticket, pro.vision.camera_start_ticket())
+                    pro.vision.stop_event.clear()
                     pro.vision.started = True
                     pro.vision.source = "camera"
                     pro.vision.active_session_id = "pc_cam_1"
-                    return True
+                    return pro.vision.active_session_id
 
                 with patch.object(pro.vision, "start", side_effect=fake_cam_start):
                     start_cam = await client.post("/api/pro/vision", json={"enabled": True, "source": "camera"})
@@ -93,9 +94,12 @@ class PcWebcamAuthAndSessionOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
                 # 4. Admin can stop PC camera cleanly
                 def fake_cam_stop():
+                    stopped_session = pro.vision.active_session_id
+                    pro.vision.stop_event.set()
                     pro.vision.started = False
                     pro.vision.source = "none"
                     pro.vision.active_session_id = None
+                    return stopped_session
 
                 with patch.object(pro.vision, "stop", side_effect=fake_cam_stop):
                     stop_admin = await client.post("/api/pro/vision", json={"enabled": False})

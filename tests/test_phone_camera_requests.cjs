@@ -751,7 +751,7 @@ async function runTests() {
   }
 
   console.log("Test 18: External stop and replacement release only the old capture...");
-  for (const native of [false, true]) for (const replace of [false, true]) {
+  for (const native of [false, true]) for (const replace of [false, 'remote', 'camera']) {
     let stops = 0;
     let status = phoneSession('A');
     const env = gameEnvironment(null, {
@@ -768,7 +768,7 @@ async function runTests() {
     await env.eventListeners['visionStart:click']();
     await env.eventListeners['refreshStatus:click']();
     assert.strictEqual(stops, 0);
-    status = replace ? phoneSession('B') : { running: false };
+    status = replace ? { ...phoneSession('B'), source: replace } : { running: false };
     await env.eventListeners['refreshStatus:click']();
     assert.strictEqual(stops, 1);
     assert.strictEqual(env.intervals[150], undefined);
@@ -909,7 +909,45 @@ async function runTests() {
   assert.deepStrictEqual(cleanup.visionCalls().slice(1).map(x => x.session_id), ['late', 'late']);
   assert.strictEqual(cleanup.intervals[150], undefined);
 
-  console.log("ALL 23 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
+  console.log("Test 24: A refused phone start must not stop another page's PC camera...");
+  for (const reply of [
+    { ok: false, status: 400, json: async () => ({ error: 'PC camera active' }) },
+    ok({ ...phoneSession('PC'), source: 'camera' }),
+  ]) {
+    let opens = 0;
+    const env = gameEnvironment(null, {
+      mediaDevices: { getUserMedia: async () => { opens++; throw Error('unexpected capture'); } },
+      fetchHook: async url => {
+        if (url === '/api/pro/vision') return reply;
+        if (url === '/api/pro/status') return ok({ vision: { ...phoneSession('PC'), source: 'camera' }, music: {} });
+      },
+    });
+    await tick();
+    await env.eventListeners['visionStart:click']();
+    await env.eventListeners['visionStop:click']();
+    await env.eventListeners['refreshStatus:click']();
+    await env.eventListeners['visionStop:click']();
+    assert.strictEqual(opens, 0);
+    assert.strictEqual(env.visionCalls().length, 1);
+    assert.strictEqual(env.elements.visionBadge.textContent, '运行中');
+  }
+  console.log("Test 25: A refused switch on the PC owner's page keeps its stop available...");
+  const owner = gameEnvironment(null, {
+    cameraSource: 'pc',
+    fetchHook: async (url, opts, body) => {
+      if (url === '/api/pro/vision' && body.source === 'remote') {
+        return { ok: false, status: 400, json: async () => ({ error: 'PC camera active' }) };
+      }
+    },
+  });
+  await owner.eventListeners['visionStart:click']();
+  owner.elements.cameraSource.value = 'phone';
+  await owner.eventListeners['visionStart:click']();
+  await owner.eventListeners['visionStop:click']();
+  assert.deepStrictEqual(owner.visionCalls().map(x => [x.source, x.enabled]),
+    [['camera', true], ['remote', true], ['camera', false]]);
+  assert.strictEqual(owner.elements.visionBadge.textContent, '未启用');
+  console.log("ALL 25 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
 }
 
 module.exports = { createEnvironment };

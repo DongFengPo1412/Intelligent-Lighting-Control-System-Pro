@@ -279,59 +279,50 @@ class ProApi:
                 vision_cap_cookie = None
                 clear_vision_cookie = False
                 if data.get("enabled"):
-                    if source == "remote":
-                        session_id = None
-                        try:
+                    ticket = self.vision.camera_start_ticket()
+                    session_id = None
+                    try:
+                        if source == "remote":
                             session_id = await asyncio.to_thread(
                                 self.vision.start_remote,
                                 data.get("mode", "pet"),
                                 data.get("rotation", 0),
                                 data.get("mirrored", True),
+                                ticket=ticket,
                             )
-                            result = self.vision.status()
-                            if policy is not None and session_id:
-                                vtok = policy.issue_vision_capability(
-                                    session_id,
-                                    request.remote or "127.0.0.1",
-                                    source="remote",
+                        else:
+                            camera = data.get("camera", 0)
+                            if type(camera) is not int or not 0 <= camera <= 9:
+                                raise ValueError("Invalid PC camera index")
+                            session_id = await asyncio.to_thread(
+                                self.vision.start,
+                                data.get("mode", "pet"),
+                                camera,
+                                ticket=ticket,
+                            )
+                        # Another page may have taken over since the worker returned.
+                        with self.vision.started_session(source, session_id) as result:
+                            if policy is not None:
+                                vision_cap_cookie = policy.issue_vision_capability(
+                                    session_id, request.remote or "127.0.0.1", source=source,
                                 )
-                                result["vision_token"] = vtok
-                                vision_cap_cookie = vtok
-                        except Exception:
-                            if session_id:
-                                await asyncio.to_thread(self.vision.stop_remote, session_id)
-                            raise
-                    else:
-                        await asyncio.to_thread(
-                            self.vision.start,
-                            data.get("mode", "pet"),
-                            data.get("camera", 0),
-                            ticket=self.vision.camera_start_ticket(),
-                        )
-                        result = self.vision.status()
-                        if policy is not None and result.get("session_id"):
-                            vtok = policy.issue_vision_capability(
-                                result["session_id"],
-                                request.remote or "127.0.0.1",
-                                source="camera",
-                            )
-                            result["vision_token"] = vtok
-                            vision_cap_cookie = vtok
+                                result["vision_token"] = vision_cap_cookie
+                    except Exception:
+                        if source == "remote" and session_id:
+                            await asyncio.to_thread(self.vision.stop_remote, session_id)
+                        raise
                 else:
                     if source == "remote":
-                        session_id = data.get("session_id")
-                        stopped = await asyncio.to_thread(self.vision.stop_remote, session_id)
-                        if policy is not None and stopped:
-                            policy.revoke_vision_capability(session_id)
-                            clear_vision_cookie = True
-                        result = self.vision.status()
+                        # Bind a legacy stop without an explicit ID to the session we inspected.
+                        session_id = data.get("session_id", active_sid)
+                        if session_id and not await asyncio.to_thread(self.vision.stop_remote, session_id):
+                            session_id = None
                     else:
-                        prev_sid = getattr(self.vision, "active_session_id", None)
-                        await asyncio.to_thread(self.vision.stop)
-                        if policy is not None:
-                            policy.revoke_vision_capability(prev_sid)
-                            clear_vision_cookie = True
-                        result = self.vision.status()
+                        session_id = await asyncio.to_thread(self.vision.stop)
+                    if policy is not None and session_id:
+                        policy.revoke_vision_capability(session_id)
+                        clear_vision_cookie = True
+                    result = self.vision.status()
                 resp = web.json_response(result)
                 if vision_cap_cookie:
                     resp.set_cookie(

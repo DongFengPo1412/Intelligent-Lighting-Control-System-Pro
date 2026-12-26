@@ -2024,6 +2024,8 @@
   // Intent changes before the first await. Capture epochs belong to actual streams.
   let visionOperation = 0;
   let pendingPhoneStart = null;
+  // Polling can show a PC session owned by a different page.
+  let pageVisionSource = null;
   let activeNativeEpoch = 0;
   let activeVisionToken = "";
   let pendingNativeCameraResolver = null;
@@ -2246,7 +2248,7 @@
       source: "remote",
       mode: mode,
     });
-    if (!vRes || vRes.error || vRes.running === false || !vRes.session_id) {
+    if (!vRes || vRes.error || vRes.running !== true || vRes.source !== "remote" || !vRes.session_id) {
       throw Error(vRes && vRes.error ? vRes.error : "无法在服务端创建手机视觉会话");
     }
     const sessionId = vRes.session_id;
@@ -2265,6 +2267,7 @@
     }
     const sessionEpoch = ++phoneVisionEpoch;
     currentVisionSessionId = sessionId;
+    pageVisionSource = "remote";
     activeVisionSource = "remote";
     activeVisionMode = mode;
     activeVisionToken = vRes.vision_token || "";
@@ -2558,6 +2561,9 @@ bind("visionStart", async () => {
   const src = $("cameraSource") ? $("cameraSource").value : "phone";
   const selectedMode = $("visionMode") ? $("visionMode").value : "fingertip";
   const operation = ++visionOperation;
+  // Keep this page's own PC stop available if switching to phone is refused.
+  if (src === "pc") pageVisionSource = "camera";
+  else if (pageVisionSource !== "camera") pageVisionSource = "remote";
   pendingPhoneStart = src === "phone" ? operation : null;
   try {
     await ensureGameReadyForVisionMode(selectedMode, operation);
@@ -2601,9 +2607,9 @@ bind("visionStart", async () => {
       camera: Number($("camera").value),
     });
     if (operation !== visionOperation) return;
-    if (res && res.error) {
+    if (!res || res.error || res.running !== true || res.source !== "camera" || !res.session_id) {
       if (!currentVisionSessionId) activeVisionSource = null;
-      notice("摄像头启动提示: " + res.error);
+      notice("摄像头启动提示: " + (res?.error || "电脑摄像头会话未确认"));
     } else {
       activeVisionSource = "camera";
       activeVisionMode = selectedMode;
@@ -2623,6 +2629,7 @@ if ($("visionMode")) {
     const newMode = $("visionMode").value;
     if (!activeVisionSource && !phoneStream && !state.vision?.running) return;
     if (pendingPhoneStart && !phoneStream) return;
+    if (pageVisionSource === "remote" && !currentVisionSessionId) return;
     const operation = ++visionOperation;
     pendingPhoneStart = currentVisionSessionId ? operation : null;
     try {
@@ -2642,7 +2649,9 @@ if ($("visionMode")) {
           camera: Number($("camera").value),
         });
         if (operation !== visionOperation) return;
-        if (!res || res.error) throw Error(res?.error || "无法切换电脑摄像头互动方式");
+        if (!res || res.error || res.running !== true || res.source !== "camera" || !res.session_id) {
+          throw Error(res?.error || "无法切换电脑摄像头互动方式");
+        }
         activeVisionMode = newMode;
         if (res.vision_token) activeVisionToken = res.vision_token;
         $("visionSummary").textContent = `电脑摄像头互动：${newMode} · 运行中`;
@@ -2662,11 +2671,11 @@ if ($("visionMode")) {
 }
 bind("visionStop", async () => {
   const operation = ++visionOperation;
-  if (!pendingPhoneStart && !currentVisionSessionId && activeVisionSource === "remote" &&
-      state.vision?.running && state.vision.source === "remote") {
-    // The server is showing a different phone's session. We no longer own it.
+  if (!pendingPhoneStart && !currentVisionSessionId &&
+      (pageVisionSource === "remote" || (activeVisionSource === "remote" && state.vision?.running))) {
+    // A failed or replaced phone session must never fall back to a global PC stop.
     lastPro = 0;
-    notice("本机未采集，其他视觉会话仍在运行");
+    notice(state.vision?.running ? "本机未采集，其他视觉会话仍在运行" : "本机没有待停止的手机会话");
     return;
   }
   const isPhone = Boolean(pendingPhoneStart || currentVisionSessionId || activeVisionSource === "remote");
@@ -2690,6 +2699,7 @@ bind("visionStop", async () => {
 
 function showVisionStopResult(res) {
   if (stopped(res)) {
+    if (pageVisionSource === "camera") pageVisionSource = null;
     state.vision = res;
     $("visionBadge").textContent = "未启用";
     $("visionSummary").textContent = "摄像头未启用";
