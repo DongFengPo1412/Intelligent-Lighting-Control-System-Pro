@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -29,6 +30,15 @@ public:
   void Show(){}
 };
 ''',encoding='utf-8')
+    # Compile the production display transitions with no RTOS or LED I/O.
+    manager = (source/'display_manager.cc').read_text(encoding='utf-8')
+    methods = []
+    for name in ('SetMode', 'StartCountdown', 'StopCountdown', 'IsCountdownActive',
+                 'GetCountdownRemainingSeconds', 'ArcadeSelectGame', 'ArcadeExit'):
+        method = re.search(rf'^(?:void|bool|uint32_t) DisplayManager::{name}\(.*?^}}', manager, re.M | re.S)
+        if not method:
+            raise ValueError(f'Missing DisplayManager::{name}')
+        methods.append(method.group())
     cpp=r'''
 #include <stdint.h>
 #include <stddef.h>
@@ -47,6 +57,31 @@ DisplayHAL fake_hal;
 DisplayHAL& DisplayHAL::GetInstance(){return fake_hal;}
 #include "game_engine.cc"
 #include "spectrum_engine.cc"
+#define ESP_LOGI(...)
+struct DisplayLock { explicit DisplayLock(int) {} };
+namespace arcade {
+struct ArcadeManager {
+    static ArcadeManager GetInstance() { return {}; }
+    bool SelectGame(uint8_t id) { return id == 33; }
+    void Exit() {}
+};
+}
+struct DisplayManager {
+    int mutex_ = 0;
+    enum class CanvasSource { NONE };
+    CanvasSource canvas_source_ = CanvasSource::NONE;
+    DisplayMode current_mode_ = DisplayMode::OFF;
+    bool countdown_active_ = false, countdown_finished_anim_ = false;
+    uint32_t countdown_start_ms_ = 0, countdown_total_ms_ = 0, countdown_finish_start_ms_ = 0;
+    void SetMode(DisplayMode);
+    void StartCountdown(uint32_t);
+    void StopCountdown();
+    bool IsCountdownActive() const;
+    uint32_t GetCountdownRemainingSeconds() const;
+    bool ArcadeSelectGame(uint8_t);
+    void ArcadeExit();
+};
+''' + '\n'.join(methods) + r'''
 extern "C" int run_tests(){
   GameEngine game;game.InitSnake();game.snake_len_=255;
   for(int i=0;i<255;i++){game.snake_x_[i]=i%16;game.snake_y_[i]=i/16;}
@@ -75,6 +110,20 @@ extern "C" int run_tests(){
   int beat=0,out[16];
   if(ParseSpectrumPacket("f,0,0",beat,out)||ParseSpectrumPacket("f,0,99,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",beat,out))return 10;
   if(spectrum.ParseSerialCommand("f,0,0"))return 11;
+  DisplayManager dm;
+  dm.StartCountdown(10);
+  if(dm.ArcadeSelectGame(0)||!dm.IsCountdownActive()||dm.GetCountdownRemainingSeconds()!=10)return 12;
+  if(!dm.ArcadeSelectGame(33)||dm.IsCountdownActive()||dm.GetCountdownRemainingSeconds()!=0)return 13;
+  test_now+=60000;
+  dm.StopCountdown();
+  if(dm.current_mode_!=DisplayMode::ARCADE_GAME)return 14;
+  dm.SetMode(DisplayMode::SOLID_RED);
+  dm.ArcadeExit();
+  if(dm.current_mode_!=DisplayMode::SOLID_RED)return 15;
+  dm.StartCountdown(5);dm.StopCountdown();
+  if(dm.current_mode_!=DisplayMode::OFF||dm.IsCountdownActive())return 16;
+  dm.ArcadeSelectGame(33);dm.ArcadeExit();
+  if(dm.current_mode_!=DisplayMode::OFF)return 17;
   return 0;
 }
 '''
@@ -82,7 +131,7 @@ extern "C" int run_tests(){
     env=os.environ.copy();env['TMP']=env['TEMP']=str(out.resolve())
     # Select our ESP timer/random stubs, as in scripts/build_offline_renderer.py.
     subprocess.run([a.clang,'--target=wasm32','-std=c++17','-DESP_PLATFORM','-fno-builtin','-nostdlib','-nostdinc++','--sysroot='+a.sysroot,'-I',str(out),'-Wl,--no-entry','-Wl,--export=run_tests',str(path),'-o',str(wasm)],check=True,env=env)
-    js='WebAssembly.instantiate(require("fs").readFileSync(process.argv[1])).then(x=>{let n=x.instance.exports.run_tests();console.log({cases:11,failedCase:n});process.exitCode=n;})'
+    js='WebAssembly.instantiate(require("fs").readFileSync(process.argv[1])).then(x=>{let n=x.instance.exports.run_tests();console.log({cases:17,failedCase:n});process.exitCode=n;})'
     subprocess.run([a.node,'-e',js,str(wasm)],check=True)
 
 

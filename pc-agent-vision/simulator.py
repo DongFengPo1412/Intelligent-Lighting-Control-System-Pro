@@ -122,7 +122,8 @@ class SimulatedController(LightController):
                         self._timer = (time.monotonic(), n)
                 elif name == "stop_countdown":
                     self._timer = None
-                    self.mode = 0
+                    if self.mode == 25:
+                        self.mode = 0
                 elif name == "gamma":
                     ok = type(cmd.get("enable")) is bool
                     if ok:

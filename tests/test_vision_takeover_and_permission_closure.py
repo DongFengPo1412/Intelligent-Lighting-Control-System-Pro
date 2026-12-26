@@ -1,4 +1,5 @@
 import unittest
+import threading
 from unittest.mock import MagicMock, patch
 import time
 import numpy as np
@@ -243,6 +244,76 @@ class VisionTakeoverAndClosureTests(unittest.TestCase):
                     h.process({"present": True}, now=102+i/10)
                 self.assertEqual(commands.call_count, {"retry": 2, "manual": 1, "offline": 3}[outcome])
                 self.assertEqual(self.controller.mode, 17 if outcome == "retry" else 31)
+
+    def test_manual_failure_keeps_only_automatic_ambient_restore(self):
+        from simulator import SimulatedController
+
+        device = SimulatedController()
+        self.addCleanup(device.close)
+        h = MultimodalHub(device)
+        for choice, accepted, expected in [(1, False, 17), (1, True, 1), (31, True, 31), (31, False, 31)]:
+            with self.subTest(choice=choice, accepted=accepted):
+                h.arbiter.clock = lambda: 100
+                h.start_remote("pet")
+                h.last_seen = 0
+                h.process({}, now=100)
+                self.assertEqual(device.mode, 31)
+                if accepted:
+                    self.assertTrue(device.set_mode(choice))
+                else:
+                    with patch.object(device, "send_raw", return_value=False):
+                        self.assertFalse(device.set_mode(choice))
+                h.arbiter.clock = lambda: 130
+                h.process({"present": True}, now=130)
+                self.assertEqual(device.mode, expected)
+
+    def test_ambient_ack_lost_then_readback_busy_or_superseded(self):
+        h, device = self.hub, self.controller
+        for manual in (False, True):
+            h.start_remote("pet")
+            h.last_seen = 0
+            device.command_result = MagicMock(side_effect=[
+                {"status": "error", "error": "telemetry_busy"}, {"status": "ok", "mode": 31}
+            ])
+            send = device.send_json
+            with patch.object(device, "send_json", side_effect=lambda cmd: send(cmd) and False):
+                h.process({}, now=100)
+            self.assertEqual(device.mode, 31)
+            self.assertFalse(h.automatic_enabled)
+            if manual:
+                h.manual_mode(31)
+            h.process({"present": True}, now=102)
+            self.assertEqual(device.mode, 31 if manual else 17)
+            self.assertEqual(device.command_result.call_count, 1 if manual else 2)
+
+    def test_pending_pet_frame_cannot_overwrite_music_or_a_new_session(self):
+        from light_controller import _manual_display
+        from music_engine import MusicPlayer
+
+        h, device = self.hub, self.controller
+        player = MusicPlayer(device)
+        for music in (True, False):
+            sid = h.start_remote("pet")
+            h.last_seen = 0
+            pending = threading.Event()
+            original = h._automatic_mode
+
+            def waiting(*args):
+                pending.set()
+                return original(*args)
+
+            with patch.object(h, "_automatic_mode", waiting):
+                with player.display_lock:
+                    worker = threading.Thread(target=h.process, args=({}, 100, ("remote", sid, h.session_epoch)))
+                    worker.start()
+                    self.assertTrue(pending.wait(2))
+                    if music:
+                        _manual_display(device, 30, lambda: device.send_json({"cmd": "mode", "val": 30}))
+                    else:
+                        h.start_remote("identity")
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+            self.assertEqual(device.mode, 30 if music else 17)
 
     def test_manual_mode_invalidation(self):
         """Manual mode switch to red light invalidates prior in-flight vision frames."""

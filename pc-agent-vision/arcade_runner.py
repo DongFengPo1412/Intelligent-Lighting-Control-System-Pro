@@ -404,7 +404,11 @@ class ArcadeSession:
 
         # 硬件在线，下发硬件指令
         self.simulated_mode = False
-        res = self._send_esp32_command({"cmd": "arcade", "action": "select", "game_id": game_id})
+        # Hardware selection changes the display for both Web and controller callers.
+        # A forced offline preview must leave the board and its vision session alone.
+        from light_controller import _manual_display
+        payload = {"cmd": "arcade", "action": "select", "game_id": game_id}
+        res = _manual_display(self.controller, 32, lambda: self._send_esp32_command(payload))
         if res.get("status") == "ok":
             arc_data = res.get("arcade", {})
             self._update_status_from_hardware(arc_data, game_id)

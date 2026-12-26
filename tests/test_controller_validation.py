@@ -43,6 +43,21 @@ class Tests(unittest.TestCase):
         self.assertTrue(self.client.countdown(60))
         self.assertEqual(self.commands,[{'cmd':'countdown','seconds':60}])
 
+    def test_stale_timer_stop_keeps_music_display_ownership(self):
+        from simulator import SimulatedController
+        from music_engine import MusicPlayer
+
+        device = SimulatedController()
+        self.addCleanup(device.close)
+        player = MusicPlayer(device)
+        self.assertTrue(device.countdown(10))
+        self.assertTrue(device.set_mode(30))
+        player.display_owner = player.cancel
+        self.assertTrue(device.stop_countdown())
+        self.assertEqual(device.mode, 30)
+        self.assertIs(player.display_owner, player.cancel)
+        self.assertFalse(device.status()["countdown_active"])
+
     def test_invalid_modes_never_send(self):
         for mode in (18,-1,32,True,1.5,'1'):
             with self.assertRaises(ValueError):self.client.set_mode(mode)

@@ -402,7 +402,7 @@ void DisplayManager::StopCountdown()
         DisplayLock lock(mutex_);
         countdown_active_ = false;
         countdown_finished_anim_ = false;
-        current_mode_ = DisplayMode::OFF;
+        if (current_mode_ == DisplayMode::COUNTDOWN_TIMER) current_mode_ = DisplayMode::OFF;
     }
 }
 
@@ -509,7 +509,7 @@ bool DisplayManager::ArcadeSelectGame(uint8_t game_id)
     DisplayLock lock(mutex_);
     bool ok = arcade::ArcadeManager::GetInstance().SelectGame(game_id);
     if (ok) {
-        current_mode_ = DisplayMode::ARCADE_GAME;
+        SetMode(DisplayMode::ARCADE_GAME);
     }
     return ok;
 }
@@ -562,7 +562,7 @@ void DisplayManager::ArcadeExit()
 {
     DisplayLock lock(mutex_);
     arcade::ArcadeManager::GetInstance().Exit();
-    current_mode_ = DisplayMode::OFF;
+    if (current_mode_ == DisplayMode::ARCADE_GAME) current_mode_ = DisplayMode::OFF;
 }
 
 void DisplayManager::ArcadeHeartbeat()

@@ -101,6 +101,35 @@ class MockOfflineController:
 
 
 class TestArcadeWebApi(unittest.TestCase):
+    def test_hardware_selection_stops_incompatible_vision_after_manual_hold(self):
+        from multimodal_hub import MultimodalHub
+
+        controller = MockOnlineEsp32Controller()
+        controller.pet_context = lambda *args: True
+        controller.track = lambda *args: True
+
+        def send(payload):
+            if payload.get("cmd") == "mode":
+                controller.mode = payload["val"]
+            return True
+
+        controller.send_json = send
+        session = ArcadeSession(controller)
+        hub = MultimodalHub(controller)
+        hub.arbiter.clock = lambda: 100
+        hub.start_remote("fingertip")
+        self.assertEqual(session.select_game(33, force_simulation=True)["status"], "ok")
+        self.assertTrue(hub.automatic_enabled)
+        self.assertEqual(session.select_game(33)["status"], "ok")
+        controller.mode = 32
+        self.assertEqual(session.start()["status"], "ok")
+        self.assertEqual(session.heartbeat()["status"], "ok")
+        hub.arbiter.clock = lambda: 116
+        self.assertTrue(hub.arbiter.allows_automatic())
+        hub.process({"hand": {"x": 0.1, "y": 0.5}}, now=116)
+        self.assertEqual(controller.mode, 32)
+        self.assertFalse(hub.automatic_enabled)
+
 
     def test_01_hardware_authority_mode(self):
         ctrl = MockOnlineEsp32Controller()

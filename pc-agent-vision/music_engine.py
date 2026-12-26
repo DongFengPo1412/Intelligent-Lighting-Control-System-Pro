@@ -248,7 +248,8 @@ class MusicPlayer:
         self.operations = threading.RLock()
         # Keep display writes independent of stop/join and frame telemetry.
         # The simulator already serializes commands under its own reentrant lock.
-        self.display_lock = getattr(controller, "_sim_lock", None) or threading.RLock()
+        hub = getattr(controller, "_vision_hub", None)
+        self.display_lock = getattr(hub, "display_lock", None) or getattr(controller, "_sim_lock", None) or threading.RLock()
         self.display_owner = None
         self.controller._music_player = self
 
@@ -419,6 +420,11 @@ class MusicPlayer:
     def _run(self, pcm, resume_listener, start_sample=0):
         self.running = True
         analysis_stop = threading.Event()
+        # A transport call may return after the bounded join. Only this attempt
+        # can publish MIR results, and no transport I/O runs under this lock.
+        analysis_lock = threading.Lock()
+        attempt = self.cancel
+        stats = self.analysis_stats
         has_clock = hasattr(self.controller, "playback_started_at")
         if has_clock:
             self.controller.playback_started_at = None
@@ -444,14 +450,14 @@ class MusicPlayer:
                 start = time.monotonic()
                 if has_clock:
                     while self.controller.playback_started_at is None:
-                        if self.cancel.wait(0.005) or analysis_stop.is_set():
+                        if attempt.wait(0.005) or analysis_stop.is_set():
                             return
                     start = self.controller.playback_started_at
                 base_offset = (start_sample // 512) * 512
                 next_offset = base_offset
-                while not (self.cancel.is_set() or analysis_stop.is_set()):
+                while not (attempt.is_set() or analysis_stop.is_set()):
                     wait = start + (next_offset - base_offset) / 16000 - time.monotonic()
-                    if wait > 0 and self.cancel.wait(wait):
+                    if wait > 0 and attempt.wait(wait):
                         break
                     # Use the current audio window instead of replaying stale
                     # FFT frames when ACKs or the UI temporarily take longer.
@@ -461,25 +467,31 @@ class MusicPlayer:
                     )
                     if offset + engine.size > len(samples):
                         break
-                    self.analysis_stats["skipped_frames"] += (
+                    stats["skipped_frames"] += (
                         offset - next_offset
                     ) // 512
                     f = engine.analyze(
                         samples[offset : offset + engine.size], offset / 16000
                     )
                     f["audio_time"] = offset / 16000
-                    if not transmit(f):
-                        self.error = "Music visual command not acknowledged"
-                        break
-                    lag = max(0, (time.monotonic() - start - (offset - base_offset) / 16000) * 1000)
-                    self.analysis_stats["frames"] += 1
-                    self.analysis_stats["max_dispatch_lag_ms"] = max(
-                        self.analysis_stats["max_dispatch_lag_ms"], lag
-                    )
-                    self.features = f
+                    if analysis_stop.is_set() or attempt.is_set():
+                        return
+                    acknowledged = transmit(f)
+                    with analysis_lock:
+                        if analysis_stop.is_set() or attempt.is_set():
+                            return
+                        if not acknowledged:
+                            self.error = "Music visual command not acknowledged"
+                            break
+                        lag = max(0, (time.monotonic() - start - (offset - base_offset) / 16000) * 1000)
+                        stats["frames"] += 1
+                        stats["max_dispatch_lag_ms"] = max(stats["max_dispatch_lag_ms"], lag)
+                        self.features = f
                     next_offset = offset + 512
             except Exception as exc:
-                self.error = str(exc)
+                with analysis_lock:
+                    if not analysis_stop.is_set() and not attempt.is_set():
+                        self.error = str(exc)
 
         worker = None
         confirmed = False
@@ -505,7 +517,8 @@ class MusicPlayer:
         finally:
             self.cancel.progress.set()
             final_position = self.position
-            analysis_stop.set()
+            with analysis_lock:
+                analysis_stop.set()
             if worker is not None:
                 worker.join(timeout=3)
             quiet = dict(

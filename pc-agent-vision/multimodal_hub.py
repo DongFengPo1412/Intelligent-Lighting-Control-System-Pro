@@ -119,6 +119,8 @@ class MultimodalHub:
         self.latest_jpeg = None
         self.frame_lock = threading.RLock()
         self._state_lock = threading.RLock()
+        player = getattr(controller, "_music_player", None)
+        self.display_lock = getattr(player, "display_lock", None) or getattr(controller, "_sim_lock", None) or threading.RLock()
         self._remote_mp_handle = None
         self._remote_hands = None
         self._remote_face = None
@@ -257,11 +259,33 @@ class MultimodalHub:
         self._restore_attempts = 0
         self._next_restore = 0
 
-    def _pet_mode(self, mode, frame_meta):
-        ok = self.controller.send_json({"cmd": "mode", "val": mode})
+    def pet_restore_state(self):
+        """Preserve the remaining retry budget only for automatic ambient lighting."""
         with self._state_lock:
-            if self._is_frame_valid(frame_meta) and self._record_device_command(ok):
-                self._set_restore_target(17 if mode == 31 else None)
+            if self.mode == "pet" and self.previous_auto_mode == 17:
+                return self._restore_attempts, self._next_restore
+            if self._readback:
+                return self._readback[2]
+            return None
+
+    def _automatic_mode(self, mode, frame_meta, now):
+        # A frame can wait behind music or a new camera session after inference.
+        # Revalidate at dispatch, under the same lock as the new display owner.
+        with self.display_lock:
+            if not self.automatic_enabled or not self.arbiter.allows_automatic() or not self._is_frame_valid(frame_meta):
+                return False
+            epoch = self.session_epoch
+            ok = self.controller.send_json({"cmd": "mode", "val": mode})
+            with self._state_lock:
+                if not self._is_frame_valid(frame_meta):
+                    return False
+                if self._record_device_command(ok):
+                    self._set_restore_target(17 if mode == 31 else None)
+                    return True
+            if mode == 31:
+                # The board may have entered ambient mode despite a lost ACK.
+                self.reconcile_mode(epoch, now, restore=(0, 0))
+            return False
 
     def _reset_observations(self):
         """Reset short-lived frame state under _state_lock, keeping calibration and identities."""
@@ -300,14 +324,15 @@ class MultimodalHub:
         # Detach any lingering remote MediaPipe session when switching to local PC camera
         if self.source == "remote":
             self.stop_remote()
-        self._prepare_mode_and_takeover(mode, target_source="camera", target_camera=camera, target_rotation=0, target_mirrored=True)
-        with self._state_lock:
-            self._begin_session(mode)
-            self.active_session_id = f"cam_{self.session_epoch}_{int(time.time())}"
-            self.source = "camera"
-            self.input_rotation = 0
-            self.input_mirrored = True
-            self.started = True
+        with self.display_lock:
+            self._prepare_mode_and_takeover(mode, target_source="camera", target_camera=camera, target_rotation=0, target_mirrored=True)
+            with self._state_lock:
+                self._begin_session(mode)
+                self.active_session_id = f"cam_{self.session_epoch}_{int(time.time())}"
+                self.source = "camera"
+                self.input_rotation = 0
+                self.input_mirrored = True
+                self.started = True
         self._check_calibration_compatibility()
         if self.thread and self.thread.is_alive():
             if camera != self.camera:
@@ -326,17 +351,18 @@ class MultimodalHub:
             raise RuntimeError("Stop the local camera before starting remote session")
         self._detach_remote_mp()
         self.stop_event.clear()
-        self._prepare_mode_and_takeover(mode, target_source="remote", target_camera=None, target_rotation=rotation, target_mirrored=mirrored)
-        with self._state_lock:
-            self._begin_session(mode)
-            self.active_session_id = f"remote_{self.session_epoch}_{int(time.time())}"
-            self.source = "remote"
-            self.input_rotation = int(rotation) % 360
-            self.input_mirrored = bool(mirrored)
-            self.input_width = 0
-            self.input_height = 0
-            self.started = True
-            self.error = None
+        with self.display_lock:
+            self._prepare_mode_and_takeover(mode, target_source="remote", target_camera=None, target_rotation=rotation, target_mirrored=mirrored)
+            with self._state_lock:
+                self._begin_session(mode)
+                self.active_session_id = f"remote_{self.session_epoch}_{int(time.time())}"
+                self.source = "remote"
+                self.input_rotation = int(rotation) % 360
+                self.input_mirrored = bool(mirrored)
+                self.input_width = 0
+                self.input_height = 0
+                self.started = True
+                self.error = None
         self._check_calibration_compatibility()
         return self.active_session_id
 
@@ -361,26 +387,30 @@ class MultimodalHub:
             self._set_restore_target(None)
             return self.session_epoch
 
-    def reconcile_mode(self, epoch, now=None):
+    def reconcile_mode(self, epoch, now=None, restore=None):
         """Recover after a failed command only when the actual mode is known."""
         now = time.monotonic() if now is None else now
         with self._state_lock:
             if self.session_epoch != epoch or not self.started:
                 return
             self.automatic_enabled = False
-            self._readback = (epoch, now + 1.0)
+            self._readback = (epoch, now + 1.0, restore)
         if getattr(self.controller, "port", None) == "SIMULATION":
             actual = self.controller.mode
         else:
             try:
                 result = self.controller.command_result({"cmd": "status"})
-            except (OSError, RuntimeError, ValueError):
+            except (AttributeError, OSError, RuntimeError, ValueError):
                 return
             actual = result.get("mode") if isinstance(result, dict) and result.get("status") == "ok" else None
         if type(actual) is int and 0 <= actual <= 32:
             with self._state_lock:
                 if self.session_epoch == epoch:
-                    self.automatic_enabled = self._compatible_mode(actual)
+                    automatic_ambient = self.mode == "pet" and actual == 31 and restore is not None
+                    self.automatic_enabled = automatic_ambient or self._compatible_mode(actual)
+                    if automatic_ambient:
+                        self.previous_auto_mode = 17
+                        self._restore_attempts, self._next_restore = restore
                     self._readback = None
 
     def stop_remote(self, session_id=None):
@@ -800,7 +830,7 @@ class MultimodalHub:
         )
         readback = self._readback
         if readback and now >= readback[1]:
-            self.reconcile_mode(readback[0], now)
+            self.reconcile_mode(readback[0], now, readback[2])
         if not self.automatic_enabled or not self.arbiter.allows_automatic() or not self._is_frame_valid(frame_meta):
             return
         hand = observation.get("hand", {})
@@ -814,7 +844,7 @@ class MultimodalHub:
             if mode != desired:
                 if not self._is_frame_valid(frame_meta):
                     return
-                if not self._record_device_command(self.controller.send_json({"cmd": "mode", "val": desired})):
+                if not self._automatic_mode(desired, frame_meta, now):
                     return
             if not self._is_frame_valid(frame_meta):
                 return
@@ -907,7 +937,7 @@ class MultimodalHub:
             if not self._is_frame_valid(frame_meta):
                 return
             if now - self.last_seen > 15 and mode == 17:
-                self._pet_mode(31, frame_meta)
+                self._automatic_mode(31, frame_meta, now)
             elif present and mode == 31:
                 with self._state_lock:
                     if (not self._is_frame_valid(frame_meta) or self.previous_auto_mode != 17
@@ -915,7 +945,7 @@ class MultimodalHub:
                         return
                     self._restore_attempts += 1
                     self._next_restore = now + 1.0
-                self._pet_mode(17, frame_meta)
+                self._automatic_mode(17, frame_meta, now)
             if (
                 (observation.get("tired")
                 or (self.strain_since is not None and now - self.strain_since > 2))
@@ -923,7 +953,7 @@ class MultimodalHub:
                 and now - self.last_greet > 120
             ):
                 self.last_greet = now
-                self._pet_mode(31, frame_meta)
+                self._automatic_mode(31, frame_meta, now)
                 if self.voice and self._is_frame_valid(frame_meta):
                     self.voice.speak("休息一下眼睛吧。\n少し目を休めてね。", block=False)
             elif (

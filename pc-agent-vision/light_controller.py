@@ -21,9 +21,9 @@ def _display_command(controller, payload, send):
         return send()
     cmd = str(payload.get("cmd", "")).lower()
     changes_mode = (
-        cmd in ("mode", "countdown", "stop_countdown", "pet", "kurisu")
+        cmd in ("mode", "countdown", "pet", "kurisu")
         or (cmd in ("canvas", "pixel", "canvas_chunk") and payload.get("auto_mode") is True)
-        or (cmd == "arcade" and payload.get("action") in ("select", "start", "resume", "reset", "exit"))
+        or (cmd == "arcade" and payload.get("action") == "select")
     )
     if not changes_mode:
         return send()
@@ -47,15 +47,19 @@ def _manual_display(controller, mode, send):
     hub = getattr(controller, "_vision_hub", None)
     if not hub:
         return send()
-    epoch = hub.manual_mode(mode)
-    accepted = False
-    try:
-        reply = send()
-        accepted = reply is True or (isinstance(reply, dict) and reply.get("status") == "ok")
-        return reply
-    finally:
-        if not accepted:
-            hub.reconcile_mode(epoch)
+    # Serialize the intent and its dispatch with automatic display writes.
+    # Never hold the vision state lock during board I/O.
+    with hub.display_lock:
+        restore = hub.pet_restore_state() if mode != 31 else None
+        epoch = hub.manual_mode(mode)
+        accepted = False
+        try:
+            reply = send()
+            accepted = reply is True or (isinstance(reply, dict) and reply.get("status") == "ok")
+            return reply
+        finally:
+            if not accepted:
+                hub.reconcile_mode(epoch, restore=restore)
 
 
 class _PendingSpeech:
@@ -620,7 +624,7 @@ class LightController(ProControlMixin):
         from arcade_runner import get_arcade_session
         session = get_arcade_session(self)
         if hasattr(session, 'select_game') and hasattr(session, 'start'):
-            sel_res = _manual_display(self, 32, lambda: session.select_game(gid))
+            sel_res = session.select_game(gid)
             if sel_res.get("status") != "ok":
                 return sel_res
             start_res = session.start()

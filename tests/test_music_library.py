@@ -705,6 +705,32 @@ class LibraryContracts(unittest.TestCase):
         queue.stop()
         self.assertEqual(device.mode, 1)
 
+    def test_late_visual_failure_does_not_reach_next_track(self):
+        blocked, release = threading.Event(), threading.Event()
+        workers = []
+
+        def delayed(energy, *args, **kwargs):
+            if energy and not workers:
+                workers.append(threading.current_thread())
+                blocked.set()
+                release.wait(8)
+                return False
+            return True
+
+        with patch.object(self.device, "music_features", delayed):
+            try:
+                self.queue.play(self.library.tracks[0]["id"], single=True)
+                self.assertTrue(blocked.wait(2))
+                self.wait_idle(timeout=5)
+                self.queue.play(self.library.tracks[1]["id"], single=True)
+            finally:
+                release.set()
+            workers[0].join(2)
+            self.assertFalse(workers[0].is_alive())
+            self.wait_idle()
+            self.assertIsNone(self.player.error)
+            self.assertIsNone(self.queue.status()["error"])
+
     def test_stop_invalidates_pending_auto_next(self):
         self.queue.play(self.library.tracks[0]["id"])
         self.assertTrue(self.device.started.wait(2))
