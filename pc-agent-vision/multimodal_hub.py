@@ -99,7 +99,8 @@ class MultimodalHub:
         self.last_seen = time.monotonic()
         self.last_input = 0
         self.last_greet = 0
-        self.previous_auto_mode = None
+        self._set_restore_target(None)
+        self._readback = None
         self.started = False
         self.source = "none"
         self.active_session_id = None
@@ -108,6 +109,7 @@ class MultimodalHub:
         self.direction_since = 0
         self.last_face = None
         self.face_sample_at = None
+        self.face_session = None
         self.face_lock = threading.RLock()
         self.identity = None
         self.smile_since = None
@@ -250,10 +252,43 @@ class MultimodalHub:
             if not self._record_device_command(self.controller.send_json({"cmd": "mode", "val": desired})):
                 raise ConnectionError(f"视觉显示模式切换失败 (mode {desired})，未收到板端回执")
 
+    def _set_restore_target(self, mode):
+        self.previous_auto_mode = mode
+        self._restore_attempts = 0
+        self._next_restore = 0
+
+    def _pet_mode(self, mode, frame_meta):
+        ok = self.controller.send_json({"cmd": "mode", "val": mode})
+        with self._state_lock:
+            if self._is_frame_valid(frame_meta) and self._record_device_command(ok):
+                self._set_restore_target(17 if mode == 31 else None)
+
+    def _reset_observations(self):
+        """Reset short-lived frame state under _state_lock, keeping calibration and identities."""
+        self.last_observation = {}
+        self.observed_at = 0
+        self.last_seen = time.monotonic()
+        self.last_input = self.direction_since = 0
+        self.pending_direction = None
+        self.smile_since = self.strain_since = None
+        self._set_restore_target(None)
+        self._readback = None
+        self._record_face(None)
+        with self.frame_lock:
+            self.latest_jpeg = None
+        # Old inference may still finish. Keep its blink history separate.
+        gaze = self.features.gaze
+        self.features = VisualFeatures()
+        self.features.gaze = gaze
+
+    def _begin_session(self, mode):
+        self.session_epoch += 1
+        self._reset_observations()
         self.automatic_enabled = True
         self.arbiter.until = 0
-        with self._state_lock:
-            self.session_epoch += 1
+        self.mode = mode
+        if mode in ("gesture_game", "gaze_game"):
+            self._reset_device_command_state()
 
     def start(self, mode="pet", camera=0):
         if camera in ("remote", -1, "phone"):
@@ -267,6 +302,7 @@ class MultimodalHub:
             self.stop_remote()
         self._prepare_mode_and_takeover(mode, target_source="camera", target_camera=camera, target_rotation=0, target_mirrored=True)
         with self._state_lock:
+            self._begin_session(mode)
             self.active_session_id = f"cam_{self.session_epoch}_{int(time.time())}"
             self.source = "camera"
             self.input_rotation = 0
@@ -276,12 +312,9 @@ class MultimodalHub:
         if self.thread and self.thread.is_alive():
             if camera != self.camera:
                 raise ValueError("Stop the camera before changing its index")
-            self.mode = mode
             return
-        self.mode = mode
         self.camera = camera
         self.error = None
-        self._record_face(None)
         self.stop_event.clear()
         self.thread = threading.Thread(target=self._capture, daemon=True)
         self.thread.start()
@@ -295,9 +328,9 @@ class MultimodalHub:
         self.stop_event.clear()
         self._prepare_mode_and_takeover(mode, target_source="remote", target_camera=None, target_rotation=rotation, target_mirrored=mirrored)
         with self._state_lock:
+            self._begin_session(mode)
             self.active_session_id = f"remote_{self.session_epoch}_{int(time.time())}"
             self.source = "remote"
-            self.mode = mode
             self.input_rotation = int(rotation) % 360
             self.input_mirrored = bool(mirrored)
             self.input_width = 0
@@ -307,7 +340,7 @@ class MultimodalHub:
         self._check_calibration_compatibility()
         return self.active_session_id
 
-    def manual_mode(self, mode):
+    def _compatible_mode(self, mode):
         compatible = {
             "pet": {17},
             "identity": {17},
@@ -316,13 +349,39 @@ class MultimodalHub:
             "gesture_game": {19, 21, 32},
             "gaze_game": {19, 21, 32},
         }
-        was_enabled = self.automatic_enabled
-        self.automatic_enabled = mode in compatible.get(self.mode, set())
-        if was_enabled and not self.automatic_enabled:
-            # User manually switched to a mode incompatible with current vision interaction.
-            # Invalidate in-flight frames immediately so late frames don't override user choice.
+        return mode in compatible.get(self.mode, set())
+
+    def manual_mode(self, mode):
+        with self._state_lock:
+            # Invalidate in-flight frames before dispatch, including consecutive
+            # manual selections. A failed older request cannot restore control.
+            self.session_epoch += 1
+            self.automatic_enabled = self._compatible_mode(mode)
+            self._readback = None
+            self._set_restore_target(None)
+            return self.session_epoch
+
+    def reconcile_mode(self, epoch, now=None):
+        """Recover after a failed command only when the actual mode is known."""
+        now = time.monotonic() if now is None else now
+        with self._state_lock:
+            if self.session_epoch != epoch or not self.started:
+                return
+            self.automatic_enabled = False
+            self._readback = (epoch, now + 1.0)
+        if getattr(self.controller, "port", None) == "SIMULATION":
+            actual = self.controller.mode
+        else:
+            try:
+                result = self.controller.command_result({"cmd": "status"})
+            except (OSError, RuntimeError, ValueError):
+                return
+            actual = result.get("mode") if isinstance(result, dict) and result.get("status") == "ok" else None
+        if type(actual) is int and 0 <= actual <= 32:
             with self._state_lock:
-                self.session_epoch += 1
+                if self.session_epoch == epoch:
+                    self.automatic_enabled = self._compatible_mode(actual)
+                    self._readback = None
 
     def stop_remote(self, session_id=None):
         """Only stops an active remote vision session.
@@ -335,13 +394,10 @@ class MultimodalHub:
                     self.source = "none"
                     self.active_session_id = None
                     self.session_epoch += 1
+                    self._reset_observations()
                     should_cleanup = True
         if not should_cleanup:
             return False
-        self._record_face(None)
-        if hasattr(self, "frame_lock"):
-            with self.frame_lock:
-                self.latest_jpeg = None
         self._detach_remote_mp()
         self._reset_device_command_state()
         return True
@@ -357,16 +413,16 @@ class MultimodalHub:
             self.source = "none"
             self.active_session_id = None
             self.session_epoch += 1
-        self._record_face(None)
-        if hasattr(self, "frame_lock"):
-            with self.frame_lock:
-                self.latest_jpeg = None
+            self._reset_observations()
         self._detach_remote_mp()
         self._reset_device_command_state()
 
-    def _record_face(self, image):
+    def _record_face(self, image, frame_meta=None):
         """Publish a detached sample; a missing/invalid crop invalidates enrollment."""
-        with self.face_lock:
+        with self._state_lock, self.face_lock:
+            if frame_meta is not None and not self._is_frame_valid(frame_meta):
+                return
+            self.face_session = (self.active_session_id, self.session_epoch) if image is not None else None
             self.last_face = image.copy() if image is not None else None
             self.face_sample_at = time.monotonic() if image is not None else None
 
@@ -426,18 +482,22 @@ class MultimodalHub:
         image = image[
             (h - side) // 2 : (h + side) // 2, (w - side) // 2 : (w + side) // 2
         ]
-        self.input_width = int(w)
-        self.input_height = int(h)
-        frame_source = source or (frame_meta[0] if frame_meta else None) or (self.source if self.source in ("camera", "remote") else "camera")
-        active_profile = self.current_calibration_profile(
-            source=frame_source,
-            camera_id=self.camera if frame_source == "camera" else None,
-            rotation=frame_rotation,
-            mirrored=effective_mirrored,
-            width=w,
-            height=h,
-        )
-        self._check_calibration_compatibility(active_profile)
+        with self._state_lock:
+            if not self._is_frame_valid(frame_meta):
+                return {"present": False, "stale": True}
+            features = self.features
+            self.input_width = int(w)
+            self.input_height = int(h)
+            frame_source = source or (frame_meta[0] if frame_meta else None) or (self.source if self.source in ("camera", "remote") else "camera")
+            active_profile = self.current_calibration_profile(
+                source=frame_source,
+                camera_id=self.camera if frame_source == "camera" else None,
+                rotation=frame_rotation,
+                mirrored=effective_mirrored,
+                width=w,
+                height=h,
+            )
+            self._check_calibration_compatibility(active_profile)
 
         preview = image.copy()
         rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -456,7 +516,7 @@ class MultimodalHub:
         observation = {"present": bool(faces.multi_face_landmarks)}
         if hand.multi_hand_landmarks:
             hl = hand.multi_hand_landmarks[0]
-            observation["hand"] = self.features.hand(
+            observation["hand"] = features.hand(
                 [[v.x, v.y, v.z] for v in hl.landmark]
             )
             mp.solutions.drawing_utils.draw_landmarks(
@@ -471,7 +531,7 @@ class MultimodalHub:
         if faces.multi_face_landmarks:
             fl = faces.multi_face_landmarks[0]
             points = [[v.x, v.y, v.z] for v in fl.landmark]
-            observation.update(self.features.face(points, time.monotonic(), side, side, active_profile=active_profile))
+            observation.update(features.face(points, time.monotonic(), side, side, active_profile=active_profile))
 
             pts = np.array(points)
             lo = np.clip(pts[:, :2].min(axis=0), 0, 1)
@@ -485,27 +545,25 @@ class MultimodalHub:
                 cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (100, 100))
                 if crop.size else None
             )
-            if self._is_frame_valid(frame_meta):
-                self._record_face(image_sample)
+            self._record_face(image_sample, frame_meta)
             if self.mode == "identity" and self.identity is None:
                 from identity_store import IdentityStore
 
                 self.identity = IdentityStore()
             if self.mode == "identity" and self.identity and self._is_frame_valid(frame_meta):
-                label, confidence = self.identity.predict(self.last_face)
+                label, confidence = self.identity.predict(image_sample)
                 observation["identity"] = label
                 observation["identity_distance"] = confidence
                 cv2.putText(preview, f"{label}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
         else:
-            if self._is_frame_valid(frame_meta):
-                self._record_face(None)
+            self._record_face(None, frame_meta)
 
         if not self._is_frame_valid(frame_meta):
             return {"present": False, "stale": True}
 
         enc_ok, enc_buf = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 70])
-        if enc_ok and hasattr(self, "frame_lock") and self._is_frame_valid(frame_meta):
-            with self.frame_lock:
+        if enc_ok:
+            with self._state_lock, self.frame_lock:
                 if self._is_frame_valid(frame_meta):
                     self.latest_jpeg = enc_buf.tobytes()
 
@@ -647,7 +705,9 @@ class MultimodalHub:
                 }
             return obs
         except Exception as exc:
-            self.error = f"远程视觉推理异常: {exc}"
+            with self._state_lock:
+                if self._is_frame_valid(frame_meta):
+                    self.error = f"远程视觉推理异常: {exc}"
             raise
         finally:
             self._frame_cmd_ctx.current = prev_ctx
@@ -681,10 +741,11 @@ class MultimodalHub:
             ) as face:
                 self.started = True
                 while not self.stop_event.is_set():
+                    with self._state_lock:
+                        meta = (self.source, self.active_session_id, self.session_epoch)
                     ok, image = cap.read()
                     if not ok:
                         raise RuntimeError("Camera stream ended")
-                    meta = (self.source, self.active_session_id, self.session_epoch)
                     self._process_cv_frame(
                         image,
                         hands,
@@ -709,22 +770,25 @@ class MultimodalHub:
                     self.latest_jpeg = None
 
     def process(self, observation, now=None, frame_meta=None):
-        if not self._is_frame_valid(frame_meta):
-            return
-        self.observed_at = time.time()
-        now = time.monotonic() if now is None else now
-        self.last_observation = dict(observation)
-        present = observation.get("present", False)
-        if present:
-            self.last_seen = now
-        smiling = present and bool(observation.get("smiling"))
-        strained = present and observation.get("frustration", 0) > 0.7
-        self.smile_since = (
-            (now if self.smile_since is None else self.smile_since) if smiling else None
-        )
-        self.strain_since = (
-            (now if self.strain_since is None else self.strain_since) if strained else None
-        )
+        with self._state_lock:
+            if not self._is_frame_valid(frame_meta):
+                return
+            if frame_meta is None and self.started:
+                frame_meta = (self.source, self.active_session_id, self.session_epoch)
+            self.observed_at = time.time()
+            now = time.monotonic() if now is None else now
+            self.last_observation = dict(observation)
+            present = observation.get("present", False)
+            if present:
+                self.last_seen = now
+            smiling = present and bool(observation.get("smiling"))
+            strained = present and observation.get("frustration", 0) > 0.7
+            self.smile_since = (
+                (now if self.smile_since is None else self.smile_since) if smiling else None
+            )
+            self.strain_since = (
+                (now if self.strain_since is None else self.strain_since) if strained else None
+            )
         if not self._is_frame_valid(frame_meta):
             return
         # Context does not switch a user-selected display mode.
@@ -734,8 +798,10 @@ class MultimodalHub:
             present or now - self.last_seen < 15,
             bool(observation.get("tired", False)),
         )
-        allowed = self.automatic_enabled and self.arbiter.allows_automatic()
-        if not allowed or not self._is_frame_valid(frame_meta):
+        readback = self._readback
+        if readback and now >= readback[1]:
+            self.reconcile_mode(readback[0], now)
+        if not self.automatic_enabled or not self.arbiter.allows_automatic() or not self._is_frame_valid(frame_meta):
             return
         hand = observation.get("hand", {})
         from wifi_gateway import get_wifi_gateway
@@ -794,30 +860,25 @@ class MultimodalHub:
                 else None
             )
             if not valid:
-                if self.pending_direction is not None:
-                    self.pending_direction = None
-                    if mode == 32:
-                        try:
-                            from arcade_runner import get_arcade_session
-                            get_arcade_session(self.controller).input_state(0, 0)
-                        except Exception:
-                            pass
-                return
-
-            if direction != self.pending_direction:
-                self.pending_direction = direction
-                self.direction_since = now
-                if direction is None and mode == 32:
-                    try:
-                        from arcade_runner import get_arcade_session
-                        get_arcade_session(self.controller).input_state(0, 0)
-                    except Exception:
-                        pass
-            if direction and now - self.direction_since > 0.2 and now - self.last_input > 0.3:
-                reaction = (
-                    min(10000, max(0, (now - self.last_input) * 1000)) if self.last_input else 1000
-                )
-                self.last_input = now
+                direction = None
+            with self._state_lock:
+                if not self._is_frame_valid(frame_meta):
+                    return
+                changed = direction != self.pending_direction
+                if changed:
+                    self.pending_direction = direction
+                    self.direction_since = now
+                send_input = direction and now - self.direction_since > 0.2 and now - self.last_input > 0.3
+                if send_input:
+                    reaction = min(10000, (now - self.last_input) * 1000) if self.last_input else 1000
+                    self.last_input = now
+            if changed and direction is None and mode == 32 and self._is_frame_valid(frame_meta):
+                try:
+                    from arcade_runner import get_arcade_session
+                    get_arcade_session(self.controller).input_state(0, 0)
+                except Exception:
+                    pass
+            if send_input:
                 game_success = bool(
                     observation.get(
                         "game_success",
@@ -846,11 +907,15 @@ class MultimodalHub:
             if not self._is_frame_valid(frame_meta):
                 return
             if now - self.last_seen > 15 and mode == 17:
-                if self._record_device_command(self.controller.send_json({"cmd": "mode", "val": 31})):
-                    self.previous_auto_mode = 17
-            elif present and mode == 31 and self.previous_auto_mode == 17:
-                self._record_device_command(self.controller.send_json({"cmd": "mode", "val": 17}))
-                self.previous_auto_mode = None
+                self._pet_mode(31, frame_meta)
+            elif present and mode == 31:
+                with self._state_lock:
+                    if (not self._is_frame_valid(frame_meta) or self.previous_auto_mode != 17
+                            or now < self._next_restore or self._restore_attempts >= 3):
+                        return
+                    self._restore_attempts += 1
+                    self._next_restore = now + 1.0
+                self._pet_mode(17, frame_meta)
             if (
                 (observation.get("tired")
                 or (self.strain_since is not None and now - self.strain_since > 2))
@@ -858,8 +923,7 @@ class MultimodalHub:
                 and now - self.last_greet > 120
             ):
                 self.last_greet = now
-                if self._record_device_command(self.controller.send_json({"cmd": "mode", "val": 31})):
-                    self.previous_auto_mode = 17
+                self._pet_mode(31, frame_meta)
                 if self.voice and self._is_frame_valid(frame_meta):
                     self.voice.speak("休息一下眼睛吧。\n少し目を休めてね。", block=False)
             elif (
@@ -878,13 +942,14 @@ class MultimodalHub:
                 )
 
     def enroll(self, name):
-        with self.face_lock:
+        with self._state_lock, self.face_lock:
             age = (
                 time.monotonic() - self.face_sample_at
                 if self.face_sample_at is not None else None
             )
             if (
                 not self.started or not self.last_observation.get("present", False)
+                or self.face_session != (self.active_session_id, self.session_epoch)
                 or self.last_face is None or age is None or not 0 <= age <= 1.0
             ):
                 raise ValueError("No current face to enroll; a sample within 1 second is required")
@@ -895,22 +960,23 @@ class MultimodalHub:
             return self.identity.enroll(name, self.last_face.copy())
 
     def status(self):
-        age = time.time() - self.observed_at if self.observed_at else None
-        cal_ok, cal_reason = self._check_calibration_compatibility()
-        return dict(
-            running=self.started,
-            source=self.source,
-            session_id=self.active_session_id,
-            mode=self.mode,
-            automatic_enabled=self.automatic_enabled,
-            error=self.error,
-            age_seconds=age,
-            fresh=bool(self.started and age is not None and age < 3),
-            observation=self.last_observation,
-            calibration_valid=cal_ok,
-            calibration_profile=getattr(self.features.gaze, "profile", None),
-            calibration_invalidated_reason=cal_reason,
-            device_command_attempted=self.last_device_command_attempted,
-            device_command_acknowledged=self.last_device_command_acknowledged,
-            device_error=self.last_device_error,
-        )
+        with self._state_lock:
+            age = time.time() - self.observed_at if self.observed_at else None
+            cal_ok, cal_reason = self._check_calibration_compatibility()
+            return dict(
+                running=self.started,
+                source=self.source,
+                session_id=self.active_session_id,
+                mode=self.mode,
+                automatic_enabled=self.automatic_enabled,
+                error=self.error,
+                age_seconds=age,
+                fresh=bool(self.started and age is not None and age < 3),
+                observation=self.last_observation,
+                calibration_valid=cal_ok,
+                calibration_profile=getattr(self.features.gaze, "profile", None),
+                calibration_invalidated_reason=cal_reason,
+                device_command_attempted=self.last_device_command_attempted,
+                device_command_acknowledged=self.last_device_command_acknowledged,
+                device_error=self.last_device_error,
+            )

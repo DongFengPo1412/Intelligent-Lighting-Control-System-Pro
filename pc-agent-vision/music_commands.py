@@ -221,7 +221,11 @@ class MusicCommands:
             raise ValueError("点歌内容无效。")
         if self.library.scanning:
             return self.reply("曲库正在扫描，请稍后再点歌。")
-        matches = self.library.all_matches(query)
+        matches = (
+            self.library.ranked_matches(query)
+            if collection and self.playback.order != "shuffle"
+            else self.library.all_matches(query)
+        )
         if not matches:
             suggestions = self.library.suggest(query)
             if suggestions:

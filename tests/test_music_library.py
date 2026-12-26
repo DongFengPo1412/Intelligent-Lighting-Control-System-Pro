@@ -945,13 +945,61 @@ class LibraryContracts(unittest.TestCase):
         self.assertTrue(player.paused)
         self.assertIsNotNone(player.error)
         self.assertAlmostEqual(player.position, 2 + 1024 / 32000)
-        queue.seek(2)
+        self.assertTrue(player.stop_pending)
+        with patch.object(client, "abort", return_value=True) as abort:
+            queue.seek(2)
+            abort.assert_called_once()
         with patch.object(client, "play", return_value=True) as recovered:
             retry()
             self.assertEqual(len(recovered.call_args.args[0]), 6 * 32000)
         self.assertIsNone(player.error)
         self.assertFalse(player.paused)
         self.assertEqual(player.position, 8)
+
+    def test_wifi_interrupted_stream_settles_before_resume(self):
+        ctrl, client, player, queue = self._wifi_playback()
+        counters = dict(audio_rx=0, audio_played=0, audio_dropped=0, audio_errors=0)
+        events = []
+        snapshots = []
+        resumed = []
+
+        def reply(cmd):
+            events.append(cmd["cmd"])
+            if "audio_abort" in events and cmd["cmd"] == "status":
+                # One old block finishes after the acknowledgement.
+                if snapshots:
+                    counters["audio_played"] = counters["audio_rx"]
+                snapshots.append(counters["audio_played"])
+            return dict(status="ok", **counters)
+
+        def drop(kind, chunk):
+            if counters["audio_rx"]:
+                raise OSError("connection lost")
+            counters["audio_rx"] += len(chunk) // 2
+
+        def resume(kind, chunk):
+            if kind == 5:
+                events.append("barrier")
+                client._barriers[chunk].set()
+                return
+            resumed.append((counters["audio_rx"], counters["audio_played"]))
+            counters["audio_rx"] += len(chunk) // 2
+            counters["audio_played"] += len(chunk) // 2
+
+        ctrl.command_result = reply
+        client._send = drop
+        queue.play(self.library.tracks[0]["id"], single=True)
+        player.thread.join(3)
+        client._send = resume
+        self.assertTrue(player.paused and player.stop_pending)
+        self.assertEqual(counters["audio_rx"], 512)
+        queue.resume()
+        player.thread.join(3)
+        self.assertFalse(player.thread.is_alive())
+        self.assertLess(events.index("barrier"), events.index("audio_abort"))
+        self.assertEqual(snapshots[:2], [0, 512])
+        self.assertEqual(resumed[0], (512, 512))
+        self.assertFalse(player.stop_pending or player.paused or player.error)
 
     def test_sent_but_unconfirmed_track_does_not_auto_advance(self):
         ctrl, client, player, queue = self._wifi_playback()
@@ -1076,6 +1124,21 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(self.queue.queue[self.queue.cursor], self.queue.current["id"])
         with self.assertRaises(ValueError):
             self.queue.set_options(repeat="invalid")
+
+    def test_spoken_collection_starts_at_first_ranked_song(self):
+        for title in ("aaaaaa", "bb", "c"):
+            sf.write(self.music / ("ZZZ - " + title + ".wav"), np.zeros(2400), 16000)
+        self.library.scan()
+        rows = self.library.search("ZZZ")["items"]
+        self.assertEqual([r["title"] for r in rows], ["c", "bb", "aaaaaa"])
+        with self.queue.operations:
+            result = self.commands.handle("播放ZZZ的歌")
+            self.assertFalse(result["error"])
+            self.assertEqual(self.queue.queue, [r["id"] for r in rows])
+            self.assertEqual(self.queue.cursor, 0)
+        self.wait_idle()
+        self.assertEqual(len(self.device.played), 3)
+        self.assertEqual(self.queue.cursor, 2)
 
     def test_search_rank_is_queue_order_across_pages_and_shuffle(self):
         for name in ("AAA - blue sky", "BBB - blue river", "CCC - blue"):

@@ -139,6 +139,111 @@ class VisionTakeoverAndClosureTests(unittest.TestCase):
             self.assertIsNone(self.hub.pending_direction)
             self.assertIn((0, 0), snake_session.input_history)
 
+    def test_restarts_require_fresh_faces_and_observations(self):
+        h = self.hub
+        h.identity = MagicMock()
+        gaze = h.features.gaze
+        for explicit_stop in (False, True):
+            first = h.start_remote("identity")
+            meta = ("remote", first, h.session_epoch)
+            h.process({"present": True}, frame_meta=meta)
+            h._record_face(np.ones((100, 100)), meta)
+            h.latest_jpeg = b"preview"
+            h.features.closed_since = 2
+            h.features.history.append((2, True))
+            if explicit_stop:
+                h.stop_remote(first)
+            self.assertNotEqual(first, h.start_remote("identity"))
+            self.assertIs(h.features.gaze, gaze)
+            self.assertFalse(h.features.history)
+            self.assertIsNone(h.features.closed_since)
+            self.assertFalse(h.status()["fresh"])
+            self.assertEqual(h.status()["observation"], {})
+            self.assertIsNone(h.get_latest_jpeg())
+            h._record_face(np.ones((100, 100)), meta)  # Old inference completed late.
+            h.process({"present": True}, frame_meta=meta)
+            self.assertFalse(h.status()["fresh"])
+            self.assertIsNone(h.last_face)
+            with self.assertRaises(ValueError):
+                h.enroll("test")
+            h.identity.enroll.assert_not_called()
+
+    def test_first_hand_frame_cannot_reuse_previous_dwell(self):
+        h = self.hub
+        self.controller.mode = 19
+        hand = {"hand": {"x": 0.1, "y": 0.5}}
+        sid = h.start_remote("gesture_game")
+        h.process(hand, now=100)
+        h.stop_remote(sid)
+        h.start_remote("gesture_game")
+        h.process(hand, now=101)
+        self.assertFalse(self.controller.snake_moved)
+        h.process(hand, now=101.3)
+        self.assertEqual(self.controller.snake_moved, [(-1, 0)])
+
+    def test_failed_manual_change_recovers_only_after_current_mode_is_known(self):
+        from simulator import SimulatedController
+
+        device = SimulatedController()
+        self.addCleanup(device.close)
+        h = MultimodalHub(device)
+        h.start_remote("fingertip")
+        h.arbiter.clock = lambda: 100
+        with patch.object(device, "send_raw", return_value=False):
+            self.assertFalse(device.set_mode(1))
+            self.assertFalse(device.countdown(10))
+        h.arbiter.clock = lambda: 130
+        with patch.object(device, "track", return_value=True) as track:
+            h.process({"hand": {"x": 0.4, "y": 0.7}}, now=130)
+            track.assert_called_once()
+        self.assertEqual(device.mode, 26)
+
+    def test_late_readback_does_not_override_new_manual_choice(self):
+        h = self.hub
+        h.start_remote("fingertip")
+        self.controller.command_result = MagicMock(side_effect=[
+            {"status": "error", "error": "telemetry_busy"}, {"status": "ok", "mode": 26}
+        ])
+        h.reconcile_mode(h.manual_mode(1), now=100)
+        h.process({}, now=100.5)
+        self.assertFalse(h.automatic_enabled)
+        h.process({}, now=101.1)
+        self.assertTrue(h.automatic_enabled)
+
+        def late_status(cmd):
+            h.manual_mode(2)
+            return {"status": "ok", "mode": 26}
+
+        self.controller.command_result = late_status
+        h.reconcile_mode(h.manual_mode(1))
+        self.assertFalse(h.automatic_enabled)
+
+    def test_pet_retries_restoration_without_overriding_manual_mode(self):
+        h = self.hub
+        for outcome in ("retry", "manual", "offline"):
+            h.start_remote("pet")
+            h.last_seen = 0
+            h.process({}, now=100)
+            self.assertEqual(self.controller.mode, 31)
+            send = self.controller.send_json
+
+            def fail_first(payload):
+                if outcome == "retry" and commands.call_count > 1:
+                    return send(payload)
+                return False
+
+            with patch.object(self.controller, "send_json", side_effect=fail_first) as commands:
+                h.process({"present": True}, now=101)
+                self.assertEqual(h.previous_auto_mode, 17)
+                h.process({"present": True}, now=101.1)
+                self.assertEqual(commands.call_count, 1)
+                if outcome == "manual":
+                    h.manual_mode(31)
+                for i in range(100):
+                    h.process({"present": True}, now=102+i/10)
+                self.assertEqual(commands.call_count, {"retry": 2, "manual": 1, "offline": 3}[outcome])
+                self.assertEqual(self.controller.mode, 17 if outcome == "retry" else 31)
+
     def test_manual_mode_invalidation(self):
         """Manual mode switch to red light invalidates prior in-flight vision frames."""
         sess_id = self.hub.start_remote(mode="fingertip")

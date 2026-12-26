@@ -527,6 +527,10 @@ class MusicPlayer:
                 self._position = final_position
                 self.paused = not self._explicit_stop and 0.0 < final_position < self.duration
             elif not confirmed and sent < remaining_bytes:
+                # A partial Wi-Fi send can leave samples queued on the board.
+                # Fence and drain them before taking a new playback baseline.
+                if sent and getattr(self.controller, "_network_audio", None) is not None:
+                    self.stop_pending = True
                 # A failed connection leaves the original seek point intact.
                 self._position = final_position if sent else self._start_offset
                 self.paused = True

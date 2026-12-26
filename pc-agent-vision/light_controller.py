@@ -39,6 +39,25 @@ def _display_command(controller, payload, send):
         return reply
 
 
+def _manual_display(controller, mode, send):
+    """Suspend stale vision frames before dispatch, then reconcile on failure."""
+    arbiter = getattr(controller, "_arbiter", None)
+    if arbiter:
+        arbiter.claim_user()
+    hub = getattr(controller, "_vision_hub", None)
+    if not hub:
+        return send()
+    epoch = hub.manual_mode(mode)
+    accepted = False
+    try:
+        reply = send()
+        accepted = reply is True or (isinstance(reply, dict) and reply.get("status") == "ok")
+        return reply
+    finally:
+        if not accepted:
+            hub.reconcile_mode(epoch)
+
+
 class _PendingSpeech:
     """Bind unsent speech to the music attempt that preceded its synthesis."""
 
@@ -571,8 +590,7 @@ class LightController(ProControlMixin):
             raise ValueError("Countdown seconds must be an integer")
         if not 1 <= seconds <= 86400:
             raise ValueError("Countdown must be between 1 and 86400 seconds")
-        if hasattr(self,'_vision_hub'):self._vision_hub.manual_mode(25)
-        return self.send_json({"cmd": "countdown", "seconds": seconds})
+        return _manual_display(self, 25, lambda: self.send_json({"cmd": "countdown", "seconds": seconds}))
 
     def stop_countdown(self) -> bool:
         """停止倒计时"""
@@ -599,14 +617,10 @@ class LightController(ProControlMixin):
                 "message": f"未知的街机游戏: {target}",
             }
         gid, name = resolved
-        if hasattr(self, '_arbiter'):
-            self._arbiter.claim_user()
-        if hasattr(self, '_vision_hub'):
-            self._vision_hub.manual_mode(32)
         from arcade_runner import get_arcade_session
         session = get_arcade_session(self)
         if hasattr(session, 'select_game') and hasattr(session, 'start'):
-            sel_res = session.select_game(gid)
+            sel_res = _manual_display(self, 32, lambda: session.select_game(gid))
             if sel_res.get("status") != "ok":
                 return sel_res
             start_res = session.start()
@@ -686,7 +700,7 @@ class LightController(ProControlMixin):
                 "message": f"已成功启动 #{gid:03d} {name}",
             }
         elif hasattr(session, 'legacy_control'):
-            res = session.legacy_control(gid, 'start')
+            res = _manual_display(self, 32, lambda: session.legacy_control(gid, 'start'))
             if res.get('status') == 'ok':
                 return {
                     "status": "ok",
@@ -707,9 +721,7 @@ class LightController(ProControlMixin):
         if mode_num in (19,21):
             res = self.start_arcade(33 if mode_num==19 else 41)
             return res.get('status') == 'ok'
-        if hasattr(self,'_arbiter'):self._arbiter.claim_user()
-        if hasattr(self,'_vision_hub'):self._vision_hub.manual_mode(mode_num)
-        return self.send_json({"cmd": "mode", "val": mode_num})
+        return _manual_display(self, mode_num, lambda: self.send_json({"cmd": "mode", "val": mode_num}))
 
     def snake_move(self, dx: int, dy: int) -> bool:
         """贪吃蛇方向输入 (dx: -1, 0, 1; dy: -1, 0, 1)"""
