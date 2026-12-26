@@ -35,6 +35,7 @@ class KurisuAgent:
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "ollama")
         self.model = model
         self._chat_lock = threading.RLock()
+        self._chat_context = threading.local()
         self._turn_counter = 0
         self._active_turn_id = 0
         self.semantic = SemanticControl(model=self.model, api_base=self.api_base, backend=self.backend)
@@ -107,6 +108,8 @@ class KurisuAgent:
     def chat(self, user_message: str, speak=True, cancelled=None) -> str:
         from conversation_session import ConversationSession
 
+        # The executor may handle overlapping voice and web turns.
+        self._chat_context.music_attempt = None
         turn_internal_cancel = threading.Event()
 
         class _TurnCancel:
@@ -220,6 +223,7 @@ class KurisuAgent:
                 if music_commands:
                     music_result = music_commands.handle(user_message)
                     if music_result is not None:
+                        self._chat_context.music_attempt = music_result.get("music_attempt")
                         reply = self._finish_reply(
                             music_result['reply'],
                             turn_id=turn_id,

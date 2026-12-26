@@ -5,6 +5,7 @@ import math
 import os
 import threading
 import time
+import uuid
 from pathlib import Path
 from collections import deque
 from urllib.parse import urlsplit
@@ -212,9 +213,13 @@ class _PlaybackAttempt(threading.Event):
     def __init__(self):
         super().__init__()
         self.sent_bytes = None
+        self.request_id = uuid.uuid4().hex
+        self.progress = threading.Event()
 
     def record_sent(self, size):
         self.sent_bytes = (self.sent_bytes or 0) + size
+        if size and not self.progress.is_set():
+            self.progress.set()
 
 
 class MusicPlayer:
@@ -240,6 +245,7 @@ class MusicPlayer:
         self._full_pcm = b""
         self.paused = False
         self._explicit_stop = False
+        self.stop_pending = False
         self.operations = threading.RLock()
         self.controller._music_player = self
 
@@ -324,7 +330,7 @@ class MusicPlayer:
 
     def pause(self):
         with self.operations:
-            if not self.running:
+            if not self.running and (not self.stop_pending or not self._full_pcm):
                 if self.paused and self._full_pcm:
                     return self._position
                 raise ValueError("当前没有正在播放的音乐。")
@@ -336,7 +342,7 @@ class MusicPlayer:
 
     def resume(self):
         with self.operations:
-            if self.running:
+            if self.running and not self.stop_pending:
                 return self.position
             if not self._full_pcm:
                 raise ValueError("当前没有可恢复播放的音乐。")
@@ -369,6 +375,8 @@ class MusicPlayer:
                     _decoded_pcm=self._full_pcm,
                 )
             else:
+                if self.stop_pending:
+                    self._stop(keep_paused=True)
                 self._position = target
                 self._start_offset = target
             return self._position
@@ -477,6 +485,7 @@ class MusicPlayer:
         except Exception as exc:
             self.error = str(exc) or "PCM playback failed"
         finally:
+            self.cancel.progress.set()
             final_position = self.position
             analysis_stop.set()
             if worker is not None:
@@ -528,17 +537,21 @@ class MusicPlayer:
                     self._full_pcm = b""
                     self.paused = False
                     self.duration = self._position = self._start_offset = 0.0
-                    self.error = None
+                    if not self.stop_pending:
+                        self.error = None
                     self.features, self.analysis_stats = {}, {}
 
     def _stop(self, keep_paused=False):
         active = self.running
+        retry = self.stop_pending
+        if active and getattr(self.controller, "port", None) != "SIMULATION":
+            self.stop_pending = True
         self._explicit_stop = not keep_paused
         if not keep_paused:
             self.paused = False
         self.cancel.set()
         client = getattr(self.controller, "_network_audio", None)
-        if active and client:
+        if active and getattr(client, "cancelled", None):
             client.cancelled.set()
         cancel = getattr(self.controller, "playback_cancel", None)
         if active and cancel:
@@ -546,7 +559,26 @@ class MusicPlayer:
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=4)
         if self.thread and self.thread.is_alive():
-            raise RuntimeError("Previous music playback has not stopped")
+            self.error = "Previous music playback has not stopped"
+            raise RuntimeError(self.error)
         self.running = False
-        if active and hasattr(self.controller, "send_json"):
-            self.controller.send_json({"cmd": "audio_abort"})
+        if not self.stop_pending:
+            return
+        # The worker may have opened Wi-Fi while we were joining it. A failed
+        # drain remains outstanding even after the local worker has exited.
+        client = getattr(self.controller, "_network_audio", None)
+        try:
+            if client is not None:
+                if retry and getattr(client, "connected", None) is False:
+                    client.connect()
+                confirmed = client.abort()
+            else:
+                confirmed = self.controller.send_json({"cmd": "audio_abort"})
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.error = f"设备未确认音乐停止：{exc}"
+            raise ConnectionError(self.error) from exc
+        if not confirmed:
+            self.error = "设备未确认音乐停止，请检查连接后重试。"
+            raise ConnectionError(self.error)
+        self.stop_pending = False
+        self.error = None

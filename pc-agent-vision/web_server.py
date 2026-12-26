@@ -436,7 +436,8 @@ async def run_chat(message: str, cancelled=None):
                 _finish_job("unsubmitted_cancelled", "Server is shutting down during lock wait")
                 raise RuntimeError("Server is shutting down: rejecting new chat requests")
 
-            interrupt_music = pro_api and getattr(getattr(pro_api, 'music', None), 'running', False)
+            music = getattr(pro_api, 'music', None)
+            interrupt_music = getattr(music, 'running', False) or getattr(music, 'stop_pending', False)
             if interrupt_music:
                 # Let music commands validate the request before replacing audio.
                 # Only ordinary chat needs to free the channel for speech here.
@@ -507,8 +508,10 @@ async def run_chat(message: str, cancelled=None):
                     except Exception as resume_ex:
                         print(f"[WebServer] 恢复收音异常: {resume_ex}")
 
+            music_attempt = None
+
             def _sync_chat_worker():
-                nonlocal worker_started
+                nonlocal worker_started, music_attempt
                 th = threading.current_thread()
                 if 'active_chat_threads' in globals():
                     active_chat_threads.add(th)
@@ -528,9 +531,13 @@ async def run_chat(message: str, cancelled=None):
 
                 try:
                     try:
-                        return agent.chat(message, cancelled=effective_cancel)
+                        reply = agent.chat(message, cancelled=effective_cancel)
                     except TypeError:
-                        return agent.chat(message)
+                        reply = agent.chat(message)
+                    attempt = getattr(getattr(agent, "_chat_context", None), "music_attempt", None)
+                    if reply and isinstance(attempt, str):
+                        music_attempt = attempt
+                    return reply
                 except Exception as ex:
                     if job:
                         job.error = str(ex)
@@ -556,6 +563,7 @@ async def run_chat(message: str, cancelled=None):
             response_text = await executor_fut
             return {
                 "reply": response_text,
+                "music_attempt": music_attempt,
                 "model_error": getattr(agent, 'last_model_error', None),
                 "translation_error": getattr(agent, 'last_translation_error', None),
                 "tts_error": getattr(agent, 'last_tts_error', None),
@@ -624,7 +632,8 @@ async def handle_chat(request: web.Request):
         await broadcast_ws({
             "type": "chat_reply",
             "user": message,
-            "text": reply
+            "text": reply,
+            "music_attempt": result.get("music_attempt"),
         })
 
         return web.json_response(result)
@@ -1149,7 +1158,8 @@ async def process_voice_interaction(speech_text: str, turn_id: Optional[int] = N
         await broadcast_ws({
             "type": "chat_reply",
             "user": speech_text,
-            "text": reply
+            "text": reply,
+            "music_attempt": result.get("music_attempt"),
         })
     except Exception as e:
         print(f"[免触语音交互异常]: {e}")

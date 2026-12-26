@@ -214,7 +214,7 @@ class MusicCommands:
                 return self.started(self.playback.play(choices[number - 1]["id"]))
             return self.select(request["query"], request.get("collection", False))
         except (OSError, ValueError, ConnectionError, RuntimeError) as exc:
-            return self.reply("歌曲没有开始播放：" + str(exc), error=True)
+            return self.reply("音乐操作失败：" + str(exc), speak=False, error=True)
 
     def select(self, query, collection=False):
         if not isinstance(query, str) or len(query) > 300:
@@ -286,20 +286,30 @@ class MusicCommands:
 
     def reply(self, message, speak=True, error=False, spoken_reply=None):
         # A failed lookup or request for clarification must not speak over a track.
-        if getattr(getattr(self.playback, "player", None), "running", False):
+        player = getattr(self.playback, "player", None)
+        if getattr(player, "running", False) or getattr(player, "stop_pending", False):
             speak = False
         return dict(reply=message, speak=speak, error=error, spoken_reply=spoken_reply)
 
     def started(self, result):
-        # Playback itself is the audible confirmation; TTS must not interrupt it.
-        return self.reply(
-            "开始播放：" + self.label(result["current"]) + "，音乐灯光随动已启用。",
-            speak=False,
-        )
+        return self._requested(result, "播放")
 
     def resumed(self, result):
-        current = result.get("current") or self.playback.current or {"title": "当前歌曲", "artist": ""}
-        return self.reply(
-            "继续播放：" + self.label(current) + "，音乐灯光随动已恢复。",
-            speak=False,
-        )
+        return self._requested(result, "续播")
+
+    def _requested(self, result, action):
+        # Catch immediate transport failures without waiting for a song to end.
+        # A first write only signals progress. Final confirmation is asynchronous.
+        attempt = getattr(self.playback.player, "cancel", None)
+        request_id = result.get("music_attempt")
+        error = result.get("error")
+        if request_id and request_id == getattr(attempt, "request_id", None):
+            attempt.progress.wait(0.08)
+            status = self.playback.status()
+            if status.get("music_attempt") == request_id:
+                error = status["error"]
+        current = result.get("current") or {"title": "当前歌曲", "artist": ""}
+        text = f"已提交{action}请求：{self.label(current)}"
+        if error:
+            text = f"{action}未确认：{self.label(current)}（{error}）"
+        return dict(self.reply(text, speak=False, error=bool(error)), music_attempt=request_id)

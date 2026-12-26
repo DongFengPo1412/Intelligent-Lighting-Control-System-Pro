@@ -75,6 +75,7 @@ class ProApi:
         result = self.playback.status()
         result.update(
             running=self.music.running,
+            sending=bool(self.music.running and getattr(self.music.cancel, "sent_bytes", 0)),
             error=self.music.error or result["error"],
             features=self.music.features,
             analysis=self.music.analysis_stats,
@@ -445,6 +446,7 @@ class ProApi:
                 raise ValueError("Music visual must be fluid or spectrum")
             await asyncio.to_thread(self.playback.play_upload, raw, visual == "fluid")
             return web.json_response(
+                # Existing API field denotes startup of the host worker only.
                 {"started": True, "simulated": self.controller.port == "SIMULATION"}
             )
         except (ValueError, RuntimeError) as exc:
@@ -518,7 +520,11 @@ class ProApi:
             await asyncio.gather(self.life_task, return_exceptions=True)
             self.life_task = None
         await asyncio.to_thread(self.vision.stop)
-        await asyncio.to_thread(self.playback.stop, False)
+        try:
+            await asyncio.to_thread(self.playback.stop, False)
+        except ConnectionError as exc:
+            # A missing board ACK must not prevent local shutdown.
+            print(f"[Music] {exc}")
         if self.scan_task:
             if not self.scan_task.done():
                 self.scan_task.cancel()

@@ -582,13 +582,14 @@
       matrix3d.draw();
     }
   };
-  function addMessage(role, text) {
+  function addMessage(role, text, musicAttempt) {
     const d = document.createElement("div");
     d.className = "chat-message " + role;
     const name = document.createElement("span"),
       p = document.createElement("p");
     name.textContent = role === "user" ? "你" : "红莉栖";
     p.textContent = text;
+    if (musicAttempt && text.startsWith("已提交")) p.dataset.musicAttempt = musicAttempt;
     d.append(name, p);
     $("chatLog").append(d);
     while ($("chatLog").children.length > 80)
@@ -620,7 +621,7 @@
     $("chatStatus").textContent = "正在处理，请稍候…";
     try {
       const r = await api("/api/chat", { message }, "POST", 120000);
-      addMessage("assistant", r.reply || "暂时没有收到回复");
+      addMessage("assistant", r.reply || "暂时没有收到回复", r.music_attempt);
       if (r.model_error) {
         $("chatStatus").textContent = "模型状态：" + r.model_error;
       } else if (r.translation_error) {
@@ -692,7 +693,7 @@
         const v = JSON.parse(e.data);
         if (v.type === "chat_reply" && v.user !== state.ownChat) {
           if (v.user) addMessage("user", v.user);
-          addMessage("assistant", v.text || "");
+          addMessage("assistant", v.text || "", v.music_attempt);
         }
         if (["mode_changed", "countdown_started"].includes(v.type)) lastPro = 0;
       } catch (_) {
@@ -718,15 +719,17 @@
     $("nowArtist").textContent = current
       ? current.artist || current.filename || "本地曲库"
       : "由板载扬声器播放，灯光随音乐律动";
-    $("playerState").textContent = m.running
-      ? state.simulated
-        ? "SIMULATED PLAYBACK"
-        : "NOW PLAYING"
-      : m.paused
-        ? "PAUSED"
-        : current
-          ? "PLAYBACK STOPPED"
-          : "READY WHEN YOU ARE";
+    $("playerState").textContent = m.stop_pending
+      ? "STOP UNCONFIRMED"
+      : m.running
+        ? state.simulated
+          ? "SIMULATED PLAYBACK"
+          : m.sending ? "SENDING AUDIO" : "PREPARING AUDIO"
+        : m.paused
+          ? "PAUSED"
+          : current
+            ? "PLAYBACK STOPPED"
+            : "READY WHEN YOU ARE";
     document
       .querySelector(".music-player")
       .classList.toggle("playing", !!m.running);
@@ -752,7 +755,7 @@
       if (icon) icon.setAttribute("href", m.running ? "#i-pause" : "#i-play");
       $("pauseResumeMusic").setAttribute("aria-label", m.running ? "暂停音乐" : "继续播放");
     }
-    $("stopMusic").disabled = !state.board || (!m.running && !m.paused);
+    $("stopMusic").disabled = !state.board || (!m.running && !m.paused && !m.stop_pending);
     $("musicVoiceHint").textContent = m.running
       ? m.voice_wake
         ? "播放中先说“助手”，音乐停止后可说“下一首”或继续点歌。"
@@ -774,6 +777,13 @@
       message;
     if (document.activeElement !== $("libraryRoot") && l.root)
       $("libraryRoot").value = l.root;
+    if (m.error && m.music_attempt && !m.stop_pending) {
+      for (const p of $$("#chatLog [data-music-attempt]")) {
+        if (p.dataset.musicAttempt !== m.music_attempt) continue;
+        p.textContent += "。播放未确认：" + m.error;
+        delete p.dataset.musicAttempt;
+      }
+    }
     if (m.error && m.error !== lastMusicError) notice(m.error);
     lastMusicError = m.error || "";
   }
@@ -818,12 +828,12 @@
       b.onclick = async () => {
         b.disabled = true;
         try {
-          await api("/api/pro/music", {
+          const result = await api("/api/pro/music", {
             track_id: t.id,
             visual: $("musicVisual").value,
             scope: query,
           });
-          notice(state.simulated ? "模拟点播已提交" : "已开始播放：" + t.title);
+          notice(result.error || (state.simulated ? "模拟点播已提交" : "已提交播放请求：" + t.title));
           lastPro = 0;
         } catch (e) {
           notice(e.message);
@@ -903,8 +913,8 @@
   if ($("pauseResumeMusic")) {
     bind("pauseResumeMusic", async () => {
       const action = state.music.running ? "pause" : "resume";
-      await api("/api/pro/music", { action });
-      notice(action === "pause" ? "音乐已暂停" : "已恢复播放");
+      const result = await api("/api/pro/music", { action });
+      notice(result.error || (action === "pause" ? "音乐已暂停" : "已提交续播请求"));
       lastPro = 0;
     });
   }
@@ -943,8 +953,8 @@
       const sec = calcSeekSeconds(e);
       if (sec === null) return;
       try {
-        await api("/api/pro/music", { action: "seek", position: sec });
-        notice("已跳转至 " + time(sec));
+        const result = await api("/api/pro/music", { action: "seek", position: sec });
+        notice(result.error || ("已请求跳转至 " + time(sec)));
         lastPro = 0;
       } catch (err) {
         notice(err.message);
@@ -997,7 +1007,7 @@
       if (file.size > 20 * 1024 * 1024) throw Error("临时上传不能超过 20 MiB");
       await pairedHttp("/api/pro/music-upload?visual=" +
         encodeURIComponent($("musicVisual").value), { method: "POST", body: file });
-      notice(state.simulated ? "模拟音源已提交" : "音乐已开始");
+      notice(state.simulated ? "模拟音源已提交" : "已提交播放请求");
       lastPro = 0;
     } catch (error) {
       notice(error.message);

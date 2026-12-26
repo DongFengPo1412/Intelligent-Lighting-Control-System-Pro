@@ -189,7 +189,7 @@ class VoiceMusicCommandE2ETests(unittest.TestCase):
         res = self.commands.handle("播放七里香")
         self.assertIsNotNone(res)
         self.assertIn("七里香", res["reply"])
-        self.assertIn("开始播放", res["reply"])
+        self.assertIn("已提交播放请求", res["reply"])
         self.assertFalse(res["speak"]) # TTS must not speak over music
 
     def test_e2e_artist_beyond_match(self):
@@ -211,11 +211,11 @@ class VoiceMusicCommandE2ETests(unittest.TestCase):
     def test_e2e_ambiguous_song_requests_candidate_choice(self):
         res = self.commands.handle("播放晴天")
         self.assertIsNotNone(res)
-        self.assertTrue("请说“播放第几首”" in res["reply"] or "开始播放" in res["reply"])
+        self.assertTrue("请说“播放第几首”" in res["reply"] or "已提交播放请求" in res["reply"])
 
     def test_e2e_playback_pause_resume_step_and_stop(self):
         res = self.commands.handle("播放七里香")
-        self.assertIn("开始播放", res["reply"])
+        self.assertIn("已提交播放请求", res["reply"])
         self.assertTrue(self.player.running)
         self.assertTrue(self.playback.pause())
         self.assertTrue(self.player.paused)

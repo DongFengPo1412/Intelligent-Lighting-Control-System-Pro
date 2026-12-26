@@ -140,6 +140,116 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(self.device.mode, 30)
         self.assertEqual(self.queue.current["title"], "晴天")
 
+    def test_play_and_resume_rejected_before_first_packet(self):
+        with patch.object(self.device, "play_audio_pcm", return_value=False):
+            for command in ("播放周杰伦的晴天", "继续播放"):
+                result = self.commands.handle(command)
+                self.player.thread.join(3)
+                self.assertTrue(result["error"], result)
+                self.assertFalse(result["speak"])
+                self.assertIn("未确认", result["reply"])
+                self.assertTrue(self.player.paused)
+                self.assertEqual(self.player.position, 0)
+
+    def test_delayed_failure_has_the_same_request_id_and_no_success_claim(self):
+        release = threading.Event()
+        def delay(*args, **kwargs):
+            release.wait(3)
+            return False
+        with patch.object(self.device, "play_audio_pcm", side_effect=delay):
+            try:
+                result = self.commands.handle("播放周杰伦的晴天")
+                self.assertIn("已提交", result["reply"])
+                self.assertFalse(result["speak"])
+                self.assertNotIn("已启用", result["reply"])
+            finally:
+                release.set()
+            self.player.thread.join(3)
+            state = self.queue.status()
+            self.assertEqual(result["music_attempt"], state["music_attempt"])
+            self.assertIn("not confirmed", state["error"])
+            other = self.commands.handle("继续播放")
+            self.assertNotEqual(other["music_attempt"], result["music_attempt"])
+
+    def test_abort_rejection_blocks_replacement_and_retries_before_new_pcm(self):
+        first, other = self.library.tracks[:2]
+        for action in ("pause", "stop", "switch", "seek"):
+            with self.subTest(action=action), patch("music_engine.decode_audio", return_value=bytes(8 * 32000)):
+                self.device.started.clear()
+                self.queue.play(first["id"])
+                self.assertTrue(self.device.started.wait(3))
+                previous = self.player.thread
+                with patch.object(self.device, "send_json", return_value=False) as abort:
+                    if action in ("pause", "stop"):
+                        result = self.commands.handle("暂停音乐" if action == "pause" else "停止音乐")
+                        self.assertTrue(result["error"])
+                        self.assertFalse(result["speak"])
+                        self.assertIn("未确认", result["reply"])
+                    else:
+                        with self.assertRaises(ConnectionError):
+                            self.queue.play(other["id"]) if action == "switch" else self.queue.seek(2)
+                    self.assertTrue(self.queue.status()["stop_pending"])
+                    for text in ("这是什么歌？", "顺序播放", "播放不存在的歌"):
+                        self.assertFalse(self.commands.handle(text)["speak"], text)
+                    self.assertFalse(previous.is_alive())
+                    for retry in (self.queue.pause, self.queue.resume, lambda: self.queue.seek(1),
+                                  lambda: self.queue.play(other["id"])):
+                        with self.assertRaises(ConnectionError):
+                            retry()
+                    self.assertIs(previous, self.player.thread)
+                    self.assertEqual(self.queue.current["id"], first["id"])
+                    abort.assert_called_with({"cmd": "audio_abort"})
+                self.queue.play(other["id"])
+                self.assertFalse(self.queue.status()["stop_pending"])
+                self.assertIsNone(self.player.error)
+                self.queue.stop()
+
+    def test_detach_after_abort_timeout_drops_pcm_but_retains_stop_barrier(self):
+        first = self.library.tracks[0]["id"]
+        self.queue.play(first, single=True)
+        self.assertTrue(self.device.started.wait(3))
+        with patch.object(self.device, "send_json", side_effect=TimeoutError("no ACK")):
+            with self.assertRaises(ConnectionError):
+                self.queue.detach()
+            self.assertFalse(self.queue.current or self.player._full_pcm or self.player.paused)
+            self.assertTrue(self.player.stop_pending)
+            with self.assertRaises(ConnectionError):
+                self.queue.play(first)
+        self.queue.stop()
+        self.assertFalse(self.player.stop_pending)
+
+    def test_wifi_stop_requires_fence_ack_and_drain(self):
+        ctrl, client, player, queue = self._wifi_playback()
+        started = threading.Event()
+        commands = []
+        def hold(pcm, *args, cancelled):
+            started.set()
+            return not cancelled.wait(3)
+        def barrier(kind, marker):
+            self.assertEqual(kind, 5)
+            self.assertFalse(player.thread.is_alive())
+            commands.append("echo")
+            client._barriers[marker].set()
+        def command(payload):
+            commands.append(payload["cmd"])
+            return dict(status="ok", audio_rx=4, audio_played=4, audio_dropped=0, audio_errors=0)
+        client._send = barrier
+        with patch.object(client, "play", side_effect=hold), patch.object(ctrl, "send_json") as raw:
+            queue.play(self.library.tracks[0]["id"], single=True)
+            self.assertTrue(started.wait(3))
+            with patch.object(ctrl, "command_result", return_value={"status": "error"}):
+                with self.assertRaises(ConnectionError):
+                    queue.pause()
+            self.assertTrue(player.stop_pending)
+            self.assertEqual(client.last_error, "audio_abort_not_acknowledged")
+            ctrl.command_result = command
+            queue.pause()
+            self.assertEqual(commands[:4], ["echo", "echo", "audio_abort", "status"])
+            self.assertFalse(player.stop_pending)
+            self.assertTrue(player.paused)
+            self.assertFalse(client._barriers or client.play_lock.locked())
+            raw.assert_not_called()
+
     def test_music_headroom_does_not_attenuate_the_analysis_source(self):
         self.player.gain = 0.25
         track = self.library.tracks[0]
@@ -431,6 +541,7 @@ class LibraryContracts(unittest.TestCase):
             return not cancelled.wait(3)
 
         with patch("music_engine.decode_audio", return_value=bytes(8 * 32000)), \
+                patch.object(client, "abort", return_value=True), \
                 patch.object(client, "play", side_effect=hold):
             queue.play(first, single=True)
             self.assertTrue(started.wait(3))
@@ -533,6 +644,9 @@ class LibraryContracts(unittest.TestCase):
                     return True
 
                 def send(kind, data):
+                    if kind == 5:
+                        client._barriers[data].set()
+                        return
                     if stage == "reconnect" and not entered.is_set():
                         raise OSError("connection dropped")
                     sent.append(len(data))
@@ -545,7 +659,8 @@ class LibraryContracts(unittest.TestCase):
                 self.assertFalse(ctrl.play_audio_pcm(bytes(512), cancelled=cancelled))
                 self.assertEqual(attempts, 0)
                 ctrl.command_result = lambda _: dict(status="ok", audio_rx=sum(sent) // 2,
-                                                     audio_played=sum(sent) // 2)
+                                                     audio_played=sum(sent) // 2,
+                                                     audio_dropped=0, audio_errors=0)
                 try:
                     queue.play(self.library.tracks[0]["id"], single=True)
                     self.assertTrue(entered.wait(3))
@@ -705,10 +820,32 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
         await self.client.post("/api/pro/music", json={"stop": True})
         # Same callback path as recognized speech, with silent fake TTS/devices.
         r = await self.client.post("/api/chat", json={"message": "播放测试"})
-        self.assertIn("开始播放", (await r.json())["reply"])
+        reply = await r.json()
+        self.assertIn("已提交播放请求", reply["reply"])
         state = await (await self.client.get("/api/pro/status")).json()
         self.assertEqual(state["music"]["current"]["title"], "测试")
+        self.assertEqual(state["music"]["music_attempt"], reply["music_attempt"])
         self.assertTrue(state["simulated"])
+
+    async def test_failed_board_stop_blocks_web_seek_and_ordinary_chat(self):
+        api = self.web_server.pro_api
+        api.library.configure(str(self.songs))
+        device = Device()
+        api.music.controller = device
+        with patch("music_engine.decode_audio", return_value=bytes(8 * 32000)):
+            await asyncio.to_thread(api.playback.play, api.library.tracks[0]["id"])
+            self.assertTrue(await asyncio.to_thread(device.started.wait, 3))
+            with patch.object(device, "send_json", return_value=False):
+                for body in ({"action": "pause"}, {"seek": 2}, {"action": "stop"}):
+                    response = await self.client.post("/api/pro/music", json=body)
+                    self.assertEqual(response.status, 503)
+                    self.assertIn("未确认", (await response.json())["error"])
+                with patch.object(self.web_server.agent, "chat") as chat:
+                    response = await self.client.post("/api/chat", json={"message": "你好"})
+                    self.assertIn("未确认", (await response.json())["error"])
+                    chat.assert_not_called()
+            await asyncio.to_thread(api.playback.stop)
+            self.assertFalse(api.music.stop_pending)
 
     async def test_chat_checks_intent_before_interrupting_music(self):
         api = self.web_server.pro_api

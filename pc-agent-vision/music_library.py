@@ -377,7 +377,9 @@ class LibraryPlayback:
                 queue_index=self.cursor,
                 repeat=self.repeat,
                 order=self.order,
-                error=self.error,
+                error=getattr(self.player, "error", None) or self.error,
+                music_attempt=getattr(getattr(self.player, "cancel", None), "request_id", None),
+                stop_pending=getattr(self.player, "stop_pending", False),
                 position=round(self.player.position, 2),
                 duration=round(self.player.duration, 2),
                 paused=bool(getattr(self.player, "paused", False)),
@@ -430,7 +432,7 @@ class LibraryPlayback:
                 random.shuffle(ids)
                 ids.insert(0, track_id)
             self._start(track_id, ids, ids.index(track_id), visual)
-        return self.status()
+            return self.status()
 
     def _start(self, track_id, ids, cursor, visual, *, automatic=False):
         path = self.library.path(track_id)
@@ -497,7 +499,7 @@ class LibraryPlayback:
                 index,
                 "fluid" if self.player.visual_fluid else "spectrum",
             )
-        return self.status()
+            return self.status()
 
     def pause(self):
         with self.operations:
@@ -507,7 +509,7 @@ class LibraryPlayback:
 
     def resume(self):
         with self.operations:
-            if self.player.running:
+            if self.player.running and not getattr(self.player, "stop_pending", False):
                 return self.status()
             if not getattr(self.player, "_full_pcm", b"") and self.current:
                 return self.play(
@@ -519,7 +521,7 @@ class LibraryPlayback:
                 self.generation += 1
                 self.error = None
             self._watch_end()
-        return self.status()
+            return self.status()
 
     def seek(self, position_seconds):
         with self.operations:
