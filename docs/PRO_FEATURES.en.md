@@ -25,7 +25,7 @@ The [historical SRS](HIGH_STAGE_SYSTEM_SPEC_18.md) is a design reference, not a 
 | 11 Gaze/head pose | Iris ratios, nine-point affine calibration, approximate solvePnP | Calibration fit error is not independent gaze accuracy; approximate intrinsics. |
 | 12 Expression cues | EAR/PERCLOS, mouth/brow geometry, fatigue/frown hints, smile celebration | Heuristic interaction cues, not psychological or medical classifiers. |
 | 13 Pet lifecycle | Idle/closed-eye/mouth frames, night/rest/presence/fatigue context | Existing user palette overrides retained; mouth animation is not phoneme synchronization. |
-| 14 Wireless music | TCP PCM, local catalog/search, web/voice requests, previous/next, shuffle/repeat, uploads/direct URLs | 16 kHz mono PCM16, default music gain 0.20; original-source losslessness is not claimed. See the [library guide](LOCAL_MUSIC.en.md). |
+| 14 Wireless music | TCP PCM, local catalog/search, web/voice requests, previous/next, shuffle/repeat, temporary file uploads | 16 kHz mono PCM16, default music gain 0.20; original-source losslessness is not claimed. See the [library guide](LOCAL_MUSIC.en.md). |
 | 15 MIR music halo | 1024-point FFT, 16 logarithmic bands, RMS, spectral flux, onset and beat phase drive concentric square rings; optional 16-column spectrum | Stale-input decay and heuristic rhythm estimation. Band distribution is not separate fundamental-frequency extraction from polyphonic songs; no song-library accuracy or objective audiovisual latency result. |
 | 16 Motion games | Dwell/debounce hand or calibrated-gaze controls for Snake/Tetris | One camera owner; manual incompatible mode changes pause automatic control. |
 | 17 DDA | Manual 0–1 difficulty and bounded adaptive hints from input intervals/expression cues | Speed floors remain; no demonstrated psychological flow-state result. |
@@ -87,7 +87,7 @@ The build uses production Effect/Game/Spectrum/Interaction/Fingertip sources wit
 - Vision is off until enabled. Choose 19/21 before gesture/gaze gaming. Gaze gaming requires nine-point calibration; look at each orange point and press Space. Stop capture before changing its index.
 - Selecting an incompatible mode/countdown pauses automatic switching; re-enable the visual mode to resume. Local LBPH greetings are not secure identity authentication.
 - Face enrollment requires a running camera, a currently detected face and a sample no older than **1 second**. Missing/empty crops and stopped/failed capture invalidate the cache; enrollment uses a detached image under the sample lock. This is an offline-tested freshness guard, not a recognition-accuracy claim.
-- Audio upload/direct links are limited to 20 MiB and 30 minutes. Account/DRM/redirect-dependent music services are not universally supported. Failures appear in status; stopping interrupts playback/feature output.
+- The web app plays library tracks or temporary file uploads. Uploads are limited to 20 MiB and tracks to 30 minutes. The music endpoint rejects remote audio URLs. Status reports playback and feature delivery errors. Stopping music interrupts both streams.
 - The halo maps low-to-high bands from inner to outer rings, RMS to overall intensity, attacks to expanding pulses, and beat phase to motion. Analysis follows the actual PCM send-start clock and skips stale windows under slow ACKs. `music.analysis` reports command dispatch statistics, not speaker-to-panel optical latency. Playback suspends normal listening. Wi-Fi music can still monitor wake words when enabled and both KWS and ASR are ready.
 - DDA input intervals and facial geometry are hints. Adaptive control can be disabled and difficulty set manually; existing game rules/results remain.
 
@@ -110,7 +110,7 @@ Existing `/api/chat`, `mode`, `volume`, `cmd`, `game`, `status`, `ceremony` and 
 | `POST /api/pro/track-calibrate` | x0/y0/x1/y1 and invert_x/invert_y. |
 | `POST /api/pro/difficulty` | `{"level":0.5,"adaptive":true}`. |
 | `POST /api/pro/music-upload?visual=fluid` | Raw audio bytes, not multipart; `visual=fluid` (default, halo) or `spectrum` (16 columns). |
-| `POST /api/pro/music` | `{"url":"...","visual":"fluid"}` or `{"stop":true}`; `visual` also accepts `spectrum`. |
+| `POST /api/pro/music` | `{"track_id":"catalog ID","visual":"fluid"}` or `{"stop":true}`; `visual` also accepts `spectrum`. |
 | `GET/POST /api/pro/library`, `POST /api/pro/music` | Catalog configuration/scan/search and ID/query playback, queue and repeat options; see the [library API](LOCAL_MUSIC.en.md). |
 | `POST /api/pro/observations` | Synthetic observations, simulation only. |
 | `POST /api/pro/device-tool` | Call a connected native XiaoZhi device's advertised MCP tool; validate name/arguments against its schema. |

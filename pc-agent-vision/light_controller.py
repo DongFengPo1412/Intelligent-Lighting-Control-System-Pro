@@ -13,6 +13,32 @@ import serial
 import serial.tools.list_ports
 from pro_control import ProControlMixin, DIRECT_MODES, integer
 
+
+class _PendingSpeech:
+    """Bind unsent speech to the music attempt that preceded its synthesis."""
+
+    def __init__(self, player, turn):
+        self.player = player
+        self.attempt = player.cancel
+        self.turn = turn
+        self.started = False
+
+    def is_set(self):
+        if self.turn is not None and self.turn.is_set():
+            return True
+        # Do not take player.operations here. A stop can own that lock while
+        # waiting for the PCM producer, and a retry can clear stop_pending.
+        return not self.started and (
+            self.player.stop_pending or self.player.running or self.player.cancel is not self.attempt
+        )
+
+    def record_sent(self, size):
+        if size:
+            # A later song must wait for an admitted utterance to drain. The
+            # original turn and transport cancellation signals still apply.
+            self.started = True
+
+
 class LightController(ProControlMixin):
     def __init__(self, port: Optional[str] = None, baudrate: int = 115200, timeout: float = 0.5):
         self.baudrate = baudrate
@@ -216,9 +242,16 @@ class LightController(ProControlMixin):
             return True
         return False
 
+    def _playback_token(self, cancelled):
+        player = getattr(self, '_music_player', None)
+        if player is None or cancelled is player.cancel or isinstance(cancelled, _PendingSpeech):
+            return cancelled
+        return _PendingSpeech(player, cancelled)
+
     def play_audio_stream(self, chunks, chunk_samples=512, cancelled=None):
         """Keep one WiFi playback session across incremental speech segments."""
-        if self._music_stop_pending():
+        cancelled = self._playback_token(cancelled)
+        if self._music_stop_pending() or (cancelled is not None and cancelled.is_set()):
             return False
         if self.audio_transport != 'wifi':
             return self.play_audio_pcm(b''.join(chunks), chunk_samples, cancelled=cancelled)
@@ -237,6 +270,7 @@ class LightController(ProControlMixin):
         - 始终维持 120ms 的 DMA 硬件安全蓄水深度 (Pre-roll Jitter Buffer)
         - 杜绝传统相对 sleep 累计时钟漂移，从数学与通信链路上彻底杜绝溢出丢包与欠载断流
         """
+        cancelled = self._playback_token(cancelled)
         if not pcm_data or self._music_stop_pending():
             return False
         if len(pcm_data) % 2:
@@ -248,7 +282,6 @@ class LightController(ProControlMixin):
             ok = self._network_audio.play(pcm_data, chunk_samples, **options)
             self.last_audio_error = self._network_audio.last_error if not ok else None
             return ok
-        self.playback_cancel.clear()
         self.last_audio_error = None
             
         chunk_bytes = chunk_samples * 2 # 16-bit = 2 bytes/sample
@@ -275,6 +308,9 @@ class LightController(ProControlMixin):
             restore_mic = self._mic_enabled
             muted = False
             try:
+                if cancelled is not None and cancelled.is_set():
+                    return False
+                self.playback_cancel.clear()
                 # 硬件级静音：下发关闭麦克风推流指令，杜绝扬声器自激啸叫与回声循环
                 if not self.enable_mic(False):
                     return False

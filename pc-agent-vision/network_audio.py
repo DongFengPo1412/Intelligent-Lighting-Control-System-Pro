@@ -229,15 +229,17 @@ class WiFiPcmClient:
         chunks = iter(chunks)
         if cancelled is not None and cancelled.is_set():return False
         first = next(chunks, None)
-        if first is None:
+        if first is None or (cancelled is not None and cancelled.is_set()):
             return False
         with self.play_lock:
             if cancelled is not None and cancelled.is_set():return False
             if not self.connect():
                 return False
+            # A stop may have arrived during connect. A superseded request
+            # must not clear the transport cancellation of a newer attempt.
+            if cancelled is not None and cancelled.is_set():
+                return False
             self.cancelled.clear()
-            # The caller's event survives this transport reset, including a stop
-            # received while connect() was blocked.
             if cancelled is not None and cancelled.is_set():
                 return False
             restore = self.controller._mic_enabled
@@ -250,8 +252,8 @@ class WiFiPcmClient:
                 if before.get("status") != "ok":
                     time.sleep(0.1)
                     before = self.controller.command_result({"cmd": "status"})
-                # Music uses a per-attempt token. Ordinary speech still passes
-                # a plain cancellation event and needs no progress accounting.
+                # Music tracks transmitted bytes. Pending speech uses the
+                # first successful write to finish its admission check.
                 record_sent = getattr(cancelled, "record_sent", None)
                 if record_sent is not None:
                     record_sent(0)
@@ -285,6 +287,8 @@ class WiFiPcmClient:
                         echo = getattr(self.controller, "echo_canceller", None)
                         if echo is not None:
                             echo.feed_reference(chunk)
+                        if self.cancelled.is_set() or (cancelled is not None and cancelled.is_set()):
+                            return False
                         try:
                             self._send(1, chunk)
                         except OSError:

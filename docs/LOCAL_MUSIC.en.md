@@ -22,6 +22,8 @@ Chat acknowledges play and resume requests when submitted. An immediate failure 
 
 Pausing, stopping, changing tracks, seeking or interrupting music with a wake word first cancels the current stream. For Wi-Fi PCM, the host waits for a TCP marker echo, an `audio_abort` acknowledgement and stable playback counters. USB audio uses the control acknowledgement. If the board does not confirm the stop, `stop_pending` remains set. The next request must confirm the stop before sending new audio.
 
+If a song starts while speech is waiting for synthesis, a connection or the playback lock, the pending reply is discarded before its first packet. A successful stop retry does not replay it.
+
 If the connection or the first PCM packet fails, pressing Resume again retries from the original pause point. If transmission stops partway through, the player adds the shorter of elapsed playback time and the duration of the audio sent to the starting position. If all data was sent but the board did not confirm playback, the player shows the end position and reports an error without automatically advancing or repeating the track.
 
 During Wi-Fi music, the complete voice service can monitor the wake word. Acoustic KWS and unprompted ASR must both confirm it before cancelling the song and accepting the next command. Lyrics do not directly enter normal command transcription. Reference-audio processing is not a claim of mature acoustic AEC; false/missed wakes still require listening tests across songs, distances and levels. Disable with `KURISU_MUSIC_WAKE=0`; USB playback does not enable this monitor. `--no-audio` disables automatic voice/TTS but retains web music playback.
@@ -33,7 +35,8 @@ API:
 - `GET /api/pro/library?q=...&offset=0&limit=30`: paginated catalog, maximum 100 entries per page.
 - `POST /api/pro/library`: `{"action":"configure","root":"absolute path"}` or `{"action":"scan"}`.
 - `POST /api/pro/music`: `{"track_id":"catalog ID","visual":"fluid","scope":"query"}`; optional `single:true`. A `query` field instead resolves a song request and explains ambiguity.
-- Music actions: `next`, `previous`, `pause`, `resume`, `stop`, or `options` with `order:sequential|shuffle` and `repeat:off|one|all`. Use `{"action":"seek","position":30}` to jump to 30 seconds. Uploads and direct URLs detach the library queue.
+- Music actions: `next`, `previous`, `pause`, `resume`, `stop`, or `options` with `order:sequential|shuffle` and `repeat:off|one|all`. Use `{"action":"seek","position":30}` to jump to 30 seconds.
+- `POST /api/pro/music-upload?visual=fluid` accepts raw audio bytes. Starting an uploaded track clears the library queue.
 - `GET /api/pro/status`: current track, queue position, duration/progress, errors, library status, dispatch statistics and `voice_wake`.
 
 Only catalog IDs resolve to local files, with a containment check on playback. Missing files, failed decoding and unacknowledged commands are not reported as successful playback. Stop/switch invalidates the prior automatic queue continuation.

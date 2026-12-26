@@ -68,6 +68,7 @@ class VoiceRegressionTests(unittest.TestCase):
                          ConversationSession=ConversationSession)['VoiceListener']
         obj = cls.__new__(cls)
         obj._work_lock = threading.Lock()
+        obj.controller = types.SimpleNamespace()
         obj._stop_event = threading.Event()
         obj._pending_prefix = ''
         obj.session=ConversationSession()
@@ -177,15 +178,24 @@ class VoiceRegressionTests(unittest.TestCase):
         self.assertFalse(listener.is_awake)
         self.assertEqual(calls,[True])
 
+    @staticmethod
+    def playing_music(listener, audio=None):
+        from music_engine import MusicPlayer
+        listener.controller = types.SimpleNamespace(
+            _network_audio=audio, playback_cancel=threading.Event(),
+            send_json=lambda cmd: listener.commands.append(cmd) or True,
+        )
+        player = MusicPlayer(listener.controller)
+        player.running = True
+        return player
+
     def test_music_wake_requires_acoustic_and_exact_asr_then_cancels_song(self):
         listener=self.listener(iter(['助手，下一首']))
         del listener.__dict__['_check_wake_word']
         listener.duplex=False;listener.is_paused=True;listener._music_monitor=True
         listener._music_suspended=True;listener._barge_audio=bytearray()
         listener._utterance_queue=queue.Queue()
-        music=types.SimpleNamespace(running=True,cancel=threading.Event())
-        listener.controller=types.SimpleNamespace(_music_player=music,_network_audio=None,
-            playback_cancel=threading.Event(),send_json=listener.commands.append)
+        music = self.playing_music(listener)
         pcm=bytes(960)
         listener._check_barge(pcm)
         self.assertTrue(music.cancel.is_set())
@@ -208,9 +218,7 @@ class VoiceRegressionTests(unittest.TestCase):
         del listener.__dict__['_check_wake_word']
         listener.duplex=False;listener.is_paused=True;listener._music_monitor=True
         listener._barge_audio=bytearray()
-        music=types.SimpleNamespace(running=True,cancel=threading.Event())
-        listener.controller=types.SimpleNamespace(_music_player=music,_network_audio=None,
-            playback_cancel=threading.Event(),send_json=listener.commands.append)
+        music = self.playing_music(listener)
         listener._check_barge(bytes(960))
         self.assertTrue(music.cancel.is_set())
         self.assertTrue(listener._barge_woke)
@@ -223,7 +231,6 @@ class VoiceRegressionTests(unittest.TestCase):
         listener._utterance_queue=queue.Queue()
         ack_calls=[]
         listener._acknowledge_wake=lambda kw=None:ack_calls.append(kw)
-        music=types.SimpleNamespace(running=True,cancel=threading.Event())
         def fake_abort():
             # Simulate music thread exiting during audio.abort() and calling finish_music()
             t=threading.Thread(target=listener.finish_music,daemon=True)
@@ -236,8 +243,7 @@ class VoiceRegressionTests(unittest.TestCase):
             holder['t'] = t
             return ok
         audio=types.SimpleNamespace(cancelled=threading.Event(),abort=abort_wrapper,last_error=None)
-        listener.controller=types.SimpleNamespace(_music_player=music,_network_audio=audio,
-            playback_cancel=threading.Event(),send_json=listener.commands.append)
+        self.playing_music(listener, audio)
         listener._check_barge(bytes(960))
         if 't' in holder:
             holder['t'].join(timeout=1.0)
@@ -381,7 +387,8 @@ class AgentRegressionTests(unittest.TestCase):
                          LIGHT_TOOL_DEFINITIONS=[])['KurisuAgent']
         obj = cls.__new__(cls)
         obj._tool_results = {}
-        obj._chat_lock = threading.Lock()
+        obj._chat_lock = threading.RLock()
+        obj._chat_context = threading.local()
         obj.history = [{'role': 'system', 'content': 'persona'}]
         obj.memory=types.SimpleNamespace(append_turn=lambda *a:None,search=lambda *a:[],remember=lambda *a,**k:None)
         obj.calls = calls

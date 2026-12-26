@@ -218,6 +218,92 @@ class LibraryContracts(unittest.TestCase):
         self.queue.stop()
         self.assertFalse(self.player.stop_pending)
 
+    def test_delayed_speech_cannot_outlive_a_music_stop_or_retry(self):
+        for retry_first in (False, True):
+            with self.subTest(retry_first=retry_first):
+                ctrl, client, player, queue = self._wifi_playback()
+                sent = []
+                started = threading.Event()
+
+                def music(pcm, *args, cancelled):
+                    started.set()
+                    return not cancelled.wait(3)
+
+                def speech():
+                    # First synthesis is outside the transport lock. Interleave
+                    # a web song request and a failed stop before it returns.
+                    queue.play(self.library.tracks[0]["id"], single=True)
+                    self.assertTrue(started.wait(3))
+                    with self.assertRaises(ConnectionError):
+                        queue.stop()
+                    self.assertTrue(player.stop_pending)
+                    if retry_first:
+                        queue.stop()
+                        self.assertFalse(player.stop_pending)
+                    yield bytes(32)
+
+                def status(_):
+                    count = sum(map(len, sent)) // 2
+                    return dict(status="ok", audio_rx=count, audio_played=count,
+                                audio_dropped=0, audio_errors=0)
+
+                ctrl.command_result = status
+                client._send = lambda kind, chunk: sent.append(chunk)
+                turn = threading.Event()
+                with patch.object(client, "play", side_effect=music), \
+                        patch.object(client, "abort", side_effect=[False, True]):
+                    try:
+                        self.assertFalse(ctrl.play_audio_stream(speech(), cancelled=turn))
+                        self.assertTrue(client.cancelled.is_set())
+                        self.assertEqual(sent, [])
+                        self.assertFalse(turn.is_set())
+                    finally:
+                        if player.stop_pending:
+                            queue.stop()
+                self.assertTrue(ctrl.play_audio_stream(iter([bytes(64)])))
+                self.assertEqual(sent, [bytes(64)])
+
+    def test_stop_during_stream_connect_keeps_the_transport_cancelled(self):
+        ctrl, client, player, _ = self._wifi_playback()
+        calls = []
+
+        def connect():
+            calls.append("connect")
+            if len(calls) == 2:  # After acquiring the PCM lock
+                player.stop_pending = True
+                client.cancelled.set()
+            return True
+
+        client.connect = connect
+        client._send = lambda *_: self.fail("stale speech was sent")
+        try:
+            self.assertFalse(ctrl.play_audio_stream(iter([bytes(32)])))
+            self.assertTrue(client.cancelled.is_set())
+            self.assertFalse(client.play_lock.locked())
+        finally:
+            player.stop_pending = False
+
+    def test_usb_join_retains_the_speech_attempt_until_first_write(self):
+        ctrl, _, player, queue = self._wifi_playback()
+        ctrl.audio_transport = "usb"
+        ctrl._network_audio = None
+        ctrl.is_connected = True
+        sent = []
+        ctrl.ser = types.SimpleNamespace(write=sent.append, is_open=True, close=lambda: None)
+
+        def speech():
+            yield bytes(32)
+            queue.play(self.library.tracks[0]["id"], single=True)
+            queue.stop()
+            yield bytes(32)
+
+        # Use a silent worker. The new song has already stopped by the time
+        # the buffered USB utterance is ready, but its identity has changed.
+        with patch.object(player, "_run"):
+            self.assertFalse(ctrl.play_audio_stream(speech()))
+        self.assertEqual(sent, [])
+        self.assertFalse(player.stop_pending)
+
     def test_music_wake_retries_failed_stop_before_next_play(self):
         from voice_listener import VoiceListener
 
@@ -1203,6 +1289,7 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
         for url, payload in (
             ("/api/pro/library", {"action": "configure", "root": "relative"}),
             ("/api/pro/music", {"track_id": "../../file"}),
+            ("/api/pro/music", {"url": "https://example.invalid/file.wav", "visual": "fluid"}),
             ("/api/pro/music", {"action": "options", "repeat": "bad"}),
         ):
             r = await self.client.post(url, json=payload)
