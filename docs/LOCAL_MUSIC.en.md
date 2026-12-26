@@ -18,11 +18,15 @@ Text chat checks intent before interrupting playback. `下一首？`, `暂停一
 
 A successful library switch clears the old queue, candidates and decoded audio. If the new directory is invalid or cannot be scanned, the previous library and playback state remain available. Invalid seeks leave automatic advance intact. Resuming after a paused seek to the end uses the clamped position. Both manual and automatic skips retain the current music visualization.
 
+The web selector reads `visual_fluid` from the player to show the halo (30) or spectrum (15). It stays locked during pause. The player requests a music mode only after the worker starts. Switching to another mode through the same PC keeps that mode across automatic track changes, playback completion and stop. If the player still controls the display, it checks the current frame on completion or stop. It retries a busy read for up to one second and restores the pet (17) only after confirming a music mode.
+
 A track change replaces the cached audio only after the playback thread starts. If the analysis thread cannot start, the selected track stays paused at its start or seek position. If the end-of-track monitor cannot start, playback continues and the queue reports an error. Automatic advance is unavailable for that play.
 
 Chat acknowledges play and resume requests when submitted. An immediate failure appears in the reply. If a later status update reports an error for the same `music_attempt`, the web client adds it to that message. If an automatic track change fails before the next request starts, the client shows a separate notice and preserves the previous track’s result. A successful first write alone does not confirm board playback.
 
 The player requires a complete counter snapshot before sending the first packet. If web polling occupies the status channel, the initial read and Wi-Fi stop check retry within their respective time limits. Playback confirmation requires four unsigned 32-bit counters before and after playback. Accounting for wraparound, both received and played sample counts must increase by the number sent, with no new drops or errors.
+
+The firmware rounds positive and negative samples symmetrically during linear interpolation from 16 to 24 kHz. `audio_played` counts input samples. A failed write of the final interpolated frame increments `audio_errors` once for the active stream. Cancelling the stream discards its pending tail.
 
 Pausing, stopping, changing tracks, seeking or interrupting music with a wake word first cancels the current stream. For Wi-Fi PCM, the host waits for a TCP marker echo, an `audio_abort` acknowledgement and stable playback counters. USB audio uses the control acknowledgement. If the board does not confirm the stop, `stop_pending` remains set. The next request must confirm the stop before sending new audio.
 

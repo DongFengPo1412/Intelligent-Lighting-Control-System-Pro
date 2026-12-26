@@ -368,13 +368,22 @@ void AudioHAL::ResetPcmStream() {
 }
 
 bool AudioHAL::HasPendingPcmStream() const {
-    return pcm_pipeline_.HasBufferedHistory();
+    // ResetPcmStream can run concurrently on abort or beep preemption.
+    if (!playback_mutex_ || xSemaphoreTake(playback_mutex_, 0) != pdTRUE) return false;
+    bool pending = pcm_pipeline_.HasBufferedHistory();
+    xSemaphoreGive(playback_mutex_);
+    return pending;
 }
 
 esp_err_t AudioHAL::FlushPcmStream() {
     if (!initialized_ || !tx_chan_) return ESP_ERR_INVALID_STATE;
-    if (!playback_mutex_ || xSemaphoreTake(playback_mutex_, pdMS_TO_TICKS(200)) != pdTRUE) return ESP_ERR_TIMEOUT;
-    if (!pcm_pipeline_.HasBufferedHistory()) {
+    if (!playback_mutex_) return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(playback_mutex_, pdMS_TO_TICKS(200)) != pdTRUE) {
+        // Nothing was consumed. Retry on the next idle interval.
+        return ESP_ERR_NOT_FINISHED;
+    }
+    const uint32_t stream_gen = pcm_stream_generation_.load(std::memory_order_acquire);
+    if (!pcm_pipeline_.HasBufferedHistory() || pcm_pipeline_.ActiveGeneration() != stream_gen) {
         pcm_pipeline_.Reset();
         xSemaphoreGive(playback_mutex_);
         return ESP_OK;
@@ -383,12 +392,12 @@ esp_err_t AudioHAL::FlushPcmStream() {
     esp_err_t ret = EnableSpeaker(true);
     if (ret != ESP_OK) {
         pcm_pipeline_.Reset();
+        if (pcm_stream_generation_.load(std::memory_order_acquire) != stream_gen) ret = ESP_OK;
         xSemaphoreGive(playback_mutex_);
         return ret;
     }
     const uint32_t v_factor = volume_factor_.load();
-    const uint32_t stream_gen = pcm_stream_generation_.load(std::memory_order_acquire);
-    pcm_pipeline_.FlushStream(v_factor, stream_gen, tx_buffer_, [&](const int32_t* frames, size_t frame_count) {
+    const bool flushed = pcm_pipeline_.FlushStream(v_factor, stream_gen, tx_buffer_, [&](const int32_t* frames, size_t frame_count) {
         size_t written_frames = 0;
         while (written_frames < frame_count) {
             if (pcm_stream_generation_.load(std::memory_order_acquire) != stream_gen) {
@@ -399,17 +408,22 @@ esp_err_t AudioHAL::FlushPcmStream() {
             ret = i2s_channel_write(tx_chan_, frames + written_frames,
                                     (frame_count - written_frames) * audio_pcm::kI2sBytesPerSample,
                                     &bytes_out, 200);
-            if (ret != ESP_OK || bytes_out == 0) {
-                if (ret == ESP_OK) ret = ESP_ERR_TIMEOUT;
+            if (ret != ESP_OK || bytes_out == 0 || bytes_out % audio_pcm::kI2sBytesPerSample) {
+                if (ret == ESP_OK) ret = bytes_out ? ESP_FAIL : ESP_ERR_TIMEOUT;
                 return false;
             }
             written_frames += bytes_out / audio_pcm::kI2sBytesPerSample;
         }
         return true;
     });
-    uint32_t next = pcm_stream_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (next == 0) {
-        pcm_stream_generation_.fetch_add(1, std::memory_order_acq_rel);
+    // A reset during the write retires this tail. Do not charge a deliberate
+    // cancellation to the next stream or advance its generation again.
+    uint32_t expected = stream_gen;
+    const uint32_t next = stream_gen == UINT32_MAX ? 1 : stream_gen + 1;
+    if (!pcm_stream_generation_.compare_exchange_strong(expected, next)) {
+        ret = ESP_OK;
+    } else if (!flushed && ret == ESP_OK) {
+        ret = ESP_FAIL;
     }
     ResetSpeakerTimer();
     xSemaphoreGive(playback_mutex_);

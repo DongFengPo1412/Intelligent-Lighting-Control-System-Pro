@@ -15,6 +15,7 @@ import random
 import re
 import tempfile
 import threading
+import time
 import unicodedata
 
 
@@ -443,7 +444,7 @@ class LibraryPlayback:
     def _start(self, track_id, ids, cursor, visual, *, automatic=False):
         path = self.library.path(track_id)
         # Decode errors do not announce success or replace the current song.
-        self.player.play_file(path, fluid=visual == "fluid")
+        self.player.play_file(path, fluid=visual == "fluid", automatic=automatic)
         with self.state:
             self.generation += 1
             self.queue, self.cursor = list(ids), cursor
@@ -572,9 +573,29 @@ class LibraryPlayback:
                 self._restore_display()
 
     def _restore_display(self):
-        # Preserve a user-selected mode that replaced the music display.
+        owner = getattr(self.player, "display_owner", None)
+        if owner is None:
+            return
+        # Never block a manual mode command behind a frame read or a retry.
+        # Recheck ownership under the write lock before committing the change.
         try:
-            if self.controller.frame().get("mode") in (15, 30):
-                self.controller.set_mode(17)
+            deadline = time.monotonic() + 1.0
+            while self.player.display_owner is owner:
+                frame = self.controller.frame()
+                if frame.get("error") != "telemetry_busy":
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(0.05, remaining))
+            else:
+                return
+            if frame.get("status", "ok") != "ok":
+                return
+            with self.player.display_lock:
+                if self.player.display_owner is not owner or self.player.running:
+                    return
+                if frame.get("mode") not in (15, 30) or self.controller.set_mode(17):
+                    self.player.display_owner = None
         except (AttributeError, OSError, ConnectionError):
             pass

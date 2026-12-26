@@ -245,14 +245,19 @@ class MusicPlayer:
         self._explicit_stop = False
         self.stop_pending = False
         self.operations = threading.RLock()
+        # Keep display writes independent of stop/join and frame telemetry.
+        # The simulator already serializes commands under its own reentrant lock.
+        self.display_lock = getattr(controller, "_sim_lock", None) or threading.RLock()
+        self.display_owner = None
         self.controller._music_player = self
 
     def play(self, raw, fluid=True):
         with self.operations:
             return self._play(raw, fluid)
 
-    def play_file(self, path, fluid=True):
-        return self.play(Path(path), fluid)
+    def play_file(self, path, fluid=True, *, automatic=False):
+        with self.operations:
+            return self._play(Path(path), fluid, automatic=automatic)
 
     @property
     def position(self):
@@ -266,15 +271,11 @@ class MusicPlayer:
             elapsed = min(elapsed, sent / 32000)
         return min(self.duration, self._start_offset + elapsed)
 
-    def _play(self, raw, fluid=True, start_offset=0.0, _decoded_pcm=None):
+    def _play(self, raw, fluid=True, start_offset=0.0, _decoded_pcm=None, *, automatic=False):
         if type(fluid) is not bool:
             raise ValueError("Music visual must be fluid or spectrum")
         pcm = _decoded_pcm if _decoded_pcm is not None else decode_audio(raw)
         self._stop(keep_paused=True)
-        # The queue still identifies the old song until playback is accepted.
-        # Keep its resume data and cancellation flag intact on transport failure.
-        if not self.controller.set_mode(30 if fluid else 15):
-            raise ConnectionError("Board rejected music mode")
         duration = len(pcm) / 32000
         start_offset = min(duration, max(0.0, float(start_offset)))
         start_sample = min(len(pcm) // 2, max(0, int(round(start_offset * 16000))))
@@ -285,7 +286,8 @@ class MusicPlayer:
 
         def play_when_ready():
             ready.wait()
-            self._run(pcm, resume_listener, start_sample)
+            if self.cancel is cancel:
+                self._run(pcm, resume_listener, start_sample)
 
         # Keep the previous PCM, position, visual and cancelled worker together
         # until a replacement thread actually exists.
@@ -298,23 +300,33 @@ class MusicPlayer:
                     resume_listener = listener
                     listener.pause()
             worker.start()
+            # No display change until a worker exists. A rejected command
+            # releases the waiting worker without publishing or sending PCM.
+            with self.display_lock:
+                use_display = not automatic or self.display_owner is self.cancel
+                if use_display and not self.controller.set_mode(30 if fluid else 15):
+                    raise ConnectionError("Board rejected music mode")
+                self.display_owner = cancel if use_display else None
+                self.thread = worker
+                self._full_pcm = pcm
+                self.cancel = cancel
+                self._explicit_stop = self.paused = False
+                self.error = None
+                self.features = {}
+                self.duration = duration
+                self._start_offset = self._position = start_offset
+                self.analysis_stats = dict(frames=0, skipped_frames=0, max_dispatch_lag_ms=0)
+                self.visual_fluid = fluid
+                self.running = True
         except Exception:
+            ready.set()
+            if worker.is_alive():
+                worker.join()
             self.controller._music_wake_active = False
             if resume_listener and resume_listener.is_listening:
                 resume_listener.resume()
             raise
 
-        self.thread = worker
-        self._full_pcm = pcm
-        self.cancel = cancel
-        self._explicit_stop = self.paused = False
-        self.error = None
-        self.features = {}
-        self.duration = duration
-        self._start_offset = self._position = start_offset
-        self.analysis_stats = dict(frames=0, skipped_frames=0, max_dispatch_lag_ms=0)
-        self.visual_fluid = fluid
-        self.running = True
         try:
             if hasattr(self.controller, "playback_started_at"):
                 self.controller.playback_started_at = None

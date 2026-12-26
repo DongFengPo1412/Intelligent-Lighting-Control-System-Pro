@@ -162,7 +162,7 @@ class VoiceMusicCommandE2ETests(unittest.TestCase):
                 self.visual_fluid = True
                 self._full_pcm = b"\x00\x00"
 
-            def play_file(self, path, fluid=True):
+            def play_file(self, path, fluid=True, *, automatic=False):
                 self.running = True
                 self.paused = False
                 self.current_track = str(path)

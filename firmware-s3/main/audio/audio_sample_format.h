@@ -37,6 +37,12 @@ public:
         phase_ = 0;
     }
 
+    // C++ integer division truncates toward zero. Round both polarities
+    // to the nearest sample before applying the volume factor.
+    static int64_t RoundThird(int64_t sum) {
+        return (sum + (sum < 0 ? -1 : 1)) / 3;
+    }
+
     size_t Process(const int16_t* source, size_t count_16k, uint32_t factor, int32_t* output, bool flush = false) {
         if (!output) return 0;
         size_t out_idx = 0;
@@ -57,16 +63,13 @@ public:
                     phase_ = 0;
                 } else if (phase_ == 0) {
                     // Previous was even (x_{2k}), current is odd (x_{2k+1}):
-                    // y_1 = (x_{2k} + 2*x_{2k+1} + 1) / 3
-                    int64_t y1 = (last_sample_ + 2 * curr + 1) / 3;
+                    int64_t y1 = RoundThird(last_sample_ + 2 * curr);
                     output[out_idx++] = scale(y1);
                     last_sample_ = source[i];
                     phase_ = 1;
                 } else {
                     // Previous was odd (x_{2k+1}), current is even (x_{2k+2}):
-                    // y_2 = (2*x_{2k+1} + x_{2k+2} + 1) / 3
-                    // y_3 = x_{2k+2}
-                    int64_t y2 = (2 * last_sample_ + curr + 1) / 3;
+                    int64_t y2 = RoundThird(2 * last_sample_ + curr);
                     int64_t y3 = curr;
                     output[out_idx++] = scale(y2);
                     output[out_idx++] = scale(y3);

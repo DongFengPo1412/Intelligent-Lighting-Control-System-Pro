@@ -611,6 +611,75 @@ class LibraryContracts(unittest.TestCase):
             self.assertTrue(finished.wait(3))
         self.assertEqual(self.device.mode, 1)
 
+    def test_busy_frame_retry_restores_only_after_a_confirmed_music_frame(self):
+        busy = dict(status="error", error="telemetry_busy")
+        for stop in (True, False):
+            with self.subTest(stop=stop), patch.object(
+                self.device, "frame", side_effect=[busy, busy, dict(status="ok", mode=30)]
+            ) as frame:
+                self.queue.play(self.library.tracks[0]["id"], single=True)
+                if stop:
+                    self.queue.stop()
+                self.wait_idle()
+                self.assertEqual(frame.call_count, 3)
+
+    def test_restore_never_guesses_after_an_error_or_busy_deadline(self):
+        for reply in (dict(status="error", mode=30), dict(status="error", error="telemetry_busy")):
+            with self.subTest(reply=reply), patch.object(self.device, "frame", return_value=reply) as frame:
+                self.queue.play(self.library.tracks[0]["id"], single=True)
+                self.queue.stop()
+                self.assertEqual(self.device.mode, 30)
+                self.assertLessEqual(frame.call_count, 22)
+
+    def test_delayed_frame_cannot_overwrite_manual_display(self):
+        from simulator import SimulatedController
+
+        for mode in (1, 15, 30):
+            device = SimulatedController()
+            player = MusicPlayer(device)
+            queue = LibraryPlayback(self.library, player)
+            captured, release = threading.Event(), threading.Event()
+            def delayed():
+                previous = device.mode
+                captured.set()
+                release.wait(3)
+                return dict(status="ok", mode=previous)
+            with self.subTest(mode=mode), patch.object(device, "frame", side_effect=delayed):
+                queue.play(self.library.tracks[0]["id"], single=True)
+                self.assertTrue(captured.wait(3))
+                try:
+                    self.assertTrue(device.set_mode(mode))
+                finally:
+                    release.set()
+                with queue.operations:  # End callback must have returned.
+                    self.assertEqual(device.mode, mode)
+                device.close()
+
+    def test_live_music_visual_switch_and_non_music_takeover_during_auto_advance(self):
+        from simulator import SimulatedController
+
+        device = SimulatedController()
+        self.addCleanup(device.close)
+        player = MusicPlayer(device)
+        queue = LibraryPlayback(self.library, player)
+        self.addCleanup(queue.stop)
+        with queue.operations:
+            queue.play(self.library.tracks[0]["id"])
+            self.assertTrue(device.set_mode(15))
+            self.assertFalse(player.visual_fluid)
+            self.assertIs(player.display_owner, player.cancel)
+            self.assertTrue(device.set_mode(1))
+            self.assertIsNone(player.display_owner)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            with queue.operations:
+                if queue.cursor == 3 and not player.running:
+                    break
+            time.sleep(0.02)
+        self.assertEqual(queue.cursor, 3)
+        queue.stop()
+        self.assertEqual(device.mode, 1)
+
     def test_stop_invalidates_pending_auto_next(self):
         self.queue.play(self.library.tracks[0]["id"])
         self.assertTrue(self.device.started.wait(2))
@@ -629,6 +698,17 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(len(self.device.played), 2)
         self.assertEqual(self.queue.current["id"], songs[1]["id"])
 
+    def test_worker_start_failure_leaves_display_unchanged(self):
+        for original in (17, 1):
+            self.device.mode = original
+            with self.subTest(original=original), patch.object(
+                threading.Thread, "start", side_effect=RuntimeError("no worker")
+            ), self.assertRaisesRegex(RuntimeError, "no worker"):
+                self.queue.play(self.library.tracks[0]["id"])
+            self.assertEqual(self.device.mode, original)
+            self.assertIsNone(self.queue.current)
+            self.assertFalse(self.player.running or self.device.played)
+
     def test_switch_start_failure_preserves_paused_pcm_and_queue(self):
         first, other = self.library.tracks[:2]
         with patch("music_engine.decode_audio", side_effect=[bytes(8 * 32000), bytes(12 * 32000)]):
@@ -643,6 +723,7 @@ class LibraryContracts(unittest.TestCase):
                     self.queue.play(other["id"], visual="spectrum")
         self.assertFalse(self.player.running)
         self.assertTrue(self.player.paused and self.player.visual_fluid)
+        self.assertEqual(self.device.mode, 30)
         self.assertIs(self.player._full_pcm, old)
         self.assertEqual((self.player.duration, self.player.position), (8, 2))
         self.assertEqual(self.queue.current["id"], first["id"])
@@ -1046,6 +1127,25 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["music"]["current"]["title"], "测试")
         self.assertEqual(state["music"]["music_attempt"], reply["music_attempt"])
         self.assertTrue(state["simulated"])
+
+    async def test_music_status_reports_the_selected_visual_across_pause_and_resume(self):
+        api = self.web_server.pro_api
+        api.library.configure(str(self.songs))
+        with patch("music_engine.decode_audio", return_value=bytes(32000 * 8)):
+            await asyncio.to_thread(api.playback.play, api.library.tracks[0]["id"], "spectrum")
+            try:
+                for action in (None, "pause", "resume"):
+                    if action:
+                        response = await self.client.post("/api/pro/music", json={"action": action})
+                        self.assertEqual(response.status, 200)
+                    result = await (await self.client.get("/api/pro/status")).json()
+                    self.assertIs(result["music"]["visual_fluid"], False)
+                    self.assertEqual(result["music"]["paused"], action == "pause")
+                changed = await self.client.post("/api/mode", json={"mode": 30})
+                self.assertEqual(changed.status, 200)
+                self.assertIs(api.music_status()["visual_fluid"], True)
+            finally:
+                await asyncio.to_thread(api.playback.stop)
 
     async def test_failed_board_stop_blocks_web_seek_and_ordinary_chat(self):
         api = self.web_server.pro_api

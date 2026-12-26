@@ -32,6 +32,40 @@ test('compact native frames preserve all 768 RGB bytes and require exact encodin
   await assert.rejects(nativeExchange(bridge)({cmd:'frame'},'bad_frame',{timeout:450,retries:0}),/不完整/);
 });
 
+test('music visual follows playback on reload, locks while paused and reverts rejected changes', async () => {
+  const vm = require('node:vm');
+  const source = require('node:fs').readFileSync(
+    require('node:path').join(__dirname, '../pc-agent-vision/web_app/app.js'), 'utf8');
+  const visual = {value: 'fluid'}, elements = {musicVisual: visual}, requests = [];
+  const $ = id => elements[id] ??= {classList: {toggle() {}}, setAttribute() {}};
+  const context = {
+    $, $$: () => [], state: {board: true}, time: () => '', lastMusicError: '', lastPro: 1,
+    document: {querySelector: $}, notice() {},
+    async api(path, data) { requests.push([path, data.mode]); throw Error('mode rejected'); },
+  };
+  const render = vm.runInNewContext('(' + source.slice(
+    source.indexOf('function updateMusic('), source.indexOf('async function loadLibrary(')) + ')', context);
+  vm.runInNewContext(source.slice(source.indexOf('$("musicVisual").onchange'),
+    source.indexOf('bind("playUrl"')), context);
+  render({running: true, visual_fluid: false});
+  assert.equal(visual.value, 'spectrum');
+  render({paused: true, visual_fluid: false});
+  assert.equal(visual.disabled, true);
+  await visual.onchange();
+  assert.equal(requests.length, 0);
+  render({running: true, visual_fluid: false});
+  assert.equal(visual.disabled, false);
+  visual.value = 'fluid';
+  await visual.onchange();
+  assert.deepEqual(requests, [['/api/mode', 30]]);
+  assert.equal(visual.value, 'spectrum');
+  render({running: true, visual_fluid: true});
+  assert.equal(visual.value, 'fluid');
+  visual.value = 'spectrum';
+  render({running: false, paused: false, visual_fluid: true});
+  assert.equal(visual.value, 'spectrum'); // Idle selection belongs to the next track.
+});
+
 test('music gain follows the configured value without rounding to a nearby preset', () => {
   const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
   const web = path.join(__dirname, '../pc-agent-vision/web_app');

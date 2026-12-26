@@ -241,7 +241,12 @@ void CommandDispatcher::AudioPlayTaskLoop()
             if (AudioHAL::GetInstance().HasPendingPcmStream()) {
                 idle_ms += 60;
                 if (idle_ms >= 150) {
-                    AudioHAL::GetInstance().FlushPcmStream();
+                    // The last interpolated frame can fail after its input
+                    // samples were counted. A busy mutex leaves it pending.
+                    const esp_err_t flush = AudioHAL::GetInstance().FlushPcmStream();
+                    if (flush != ESP_OK && flush != ESP_ERR_NOT_FINISHED) {
+                        audio_errors_.fetch_add(1);
+                    }
                     idle_ms = 0;
                 }
             } else {

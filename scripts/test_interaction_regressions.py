@@ -321,7 +321,7 @@ class TransportTests(unittest.TestCase):
 
     def test_playback_preserves_listener_mute_ownership(self):
         clock = types.SimpleNamespace(perf_counter=lambda: 0, monotonic=lambda: 0, sleep=lambda _: None)
-        cls = load_nodes('light_controller.py', {'LightController'}, time=clock,
+        cls = load_nodes('light_controller.py', {'LightController', '_display_command'}, time=clock,
                          sys=types.SimpleNamespace(platform='test'))['LightController']
         for initially_enabled in (False, True):
             obj = cls.__new__(cls)

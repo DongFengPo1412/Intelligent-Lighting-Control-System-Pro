@@ -325,6 +325,26 @@ int main() {
         std::puts("PASS: 24kHz resampler chunk slicing invariance (1, 2, 4 chunk splits identical)");
     }
 
+    // Constant signals must survive either interpolation phase. Signed
+    // transitions must round identically on both sides of zero.
+    {
+        int32_t out[96] = {}, opposite[96] = {};
+        int16_t input[64] = {};
+        Resampler16kTo24k resampler;
+        for (int sample : {-32768, -1000, -1, 0, 1, 1000, 32767}) {
+            for (auto& x : input) x = static_cast<int16_t>(sample);
+            assert(resampler.Process(input, 64, 1, out, true) == 96);
+            for (auto x : out) assert(x == sample);
+        }
+        for (int i = 0; i < 64; ++i) input[i] = static_cast<int16_t>(i - 32);
+        assert(resampler.Process(input, 64, 1, out, true) == 96);
+        for (auto& x : input) x = -x;
+        assert(resampler.Process(input, 64, 1, opposite, true) == 96);
+        for (int i = 0; i < 96; ++i) assert(out[i] == -opposite[i]);
+        assert(out[47] == -1 && out[48] == 0 && out[49] == 1);
+        std::puts("PASS: signed PCM interpolation, constant signals and zero crossings");
+    }
+
     // Test F06: Production PcmPlaybackPipeline continuous 3.5kHz stream across 480-sample chunks,
     // random chunking, odd incomplete tail, explicit reset between streams, and cancel/preemption recovery.
     {
@@ -412,6 +432,20 @@ int main() {
             [&](const int32_t* f, size_t n) { replay_out.insert(replay_out.end(), f, f + n); return true; }, true));
         for (int32_t v : replay_out) assert(v == 0);
 
+        // A failed final frame is observable exactly once. Preemption discards
+        // the old generation without emitting a tail or reporting a write fault.
+        for (uint32_t generation : {5u, 6u}) {
+            size_t frames = 0, tail = 0;
+            assert(session_pipe.ProcessChunk(sine_pcm.data(), 64, factor, 5, scratch,
+                [&](const int32_t*, size_t n) { frames += n; return true; }));
+            assert(frames == 95);
+            auto fail_tail = [&](const int32_t*, size_t n) { tail += n; return false; };
+            bool flushed = session_pipe.FlushStream(factor, generation, scratch, fail_tail);
+            assert(flushed == (generation != 5));
+            assert(!session_pipe.HasBufferedHistory());
+            assert(session_pipe.FlushStream(factor, generation, scratch, fail_tail));
+            assert(tail == (generation == 5 ? 1u : 0u));
+        }
         std::puts("PASS: F06 PcmPlaybackPipeline continuous/480/random/odd-tail invariance, stream reset & error recovery (host)");
     }
 

@@ -77,6 +77,7 @@ class ProApi:
             running=self.music.running,
             sending=bool(self.music.running and getattr(self.music.cancel, "sent_bytes", 0)),
             features=self.music.features,
+            visual_fluid=self.music.visual_fluid,
             analysis=self.music.analysis_stats,
             library=self.library.status(),
             gain=self.music.gain,

@@ -743,6 +743,11 @@
       ["musicRepeat", m.repeat],
     ])
       if (value && document.activeElement !== $(id)) $(id).value = value;
+    const visual = $("musicVisual");
+    visual.disabled = !!(m.paused || m.stop_pending);
+    visual.title = visual.disabled ? "续播后可切换音乐灯效" : "";
+    if ((m.running || m.paused) && typeof m.visual_fluid === "boolean" && !state.changingVisual)
+      visual.value = m.visual_fluid ? "fluid" : "spectrum";
     const boost = $("musicBoost");
     const gain = Number(m.gain);
     if (boost && gain > 0 && gain <= 5 && document.activeElement !== boost) {
@@ -994,13 +999,18 @@
     };
   }
   $("musicVisual").onchange = async () => {
+    const visual = $("musicVisual");
+    if (visual.disabled || !state.music.running) return;
+    const fluid = visual.value === "fluid";
+    state.changingVisual = true;
     try {
-      if (state.music.running)
-        await api("/api/mode", {
-          mode: $("musicVisual").value === "fluid" ? 30 : 15,
-        });
+      await api("/api/mode", { mode: fluid ? 30 : 15 });
+      lastPro = 0;
     } catch (e) {
+      visual.value = state.music.visual_fluid ? "fluid" : "spectrum";
       notice(e.message);
+    } finally {
+      state.changingVisual = false;
     }
   };
   bind("playUrl", async () => {

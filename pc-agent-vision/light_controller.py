@@ -14,6 +14,31 @@ import serial.tools.list_ports
 from pro_control import ProControlMixin, DIRECT_MODES, integer
 
 
+def _display_command(controller, payload, send):
+    """Order acknowledged display changes with the music player's final restore."""
+    music = getattr(controller, "_music_player", None)
+    if music is None or not isinstance(payload, dict):
+        return send()
+    cmd = str(payload.get("cmd", "")).lower()
+    changes_mode = (
+        cmd in ("mode", "countdown", "stop_countdown", "pet", "kurisu")
+        or (cmd in ("canvas", "pixel", "canvas_chunk") and payload.get("auto_mode") is True)
+        or (cmd == "arcade" and payload.get("action") in ("select", "start", "resume", "reset", "exit"))
+    )
+    if not changes_mode:
+        return send()
+    with music.display_lock:
+        reply = send()
+        if reply is True or (isinstance(reply, dict) and reply.get("status") == "ok"):
+            mode = payload.get("val", payload.get("mode")) if cmd == "mode" else None
+            if music.running and mode in (15, 30):
+                music.visual_fluid = mode == 30
+                music.display_owner = music.cancel
+            else:
+                music.display_owner = None
+        return reply
+
+
 class _PendingSpeech:
     """Bind unsent speech to the music attempt that preceded its synthesis."""
 
@@ -230,11 +255,13 @@ class LightController(ProControlMixin):
 
     def send_json(self, payload: Dict[str, Any]) -> bool:
         """发送标准 cJSON 指令包"""
-        return self.send_raw(json.dumps(payload, separators=(',', ':')))
+        line = json.dumps(payload, separators=(',', ':'))
+        return _display_command(self, payload, lambda: self.send_raw(line))
 
     def command_result(self, payload):
         from wifi_gateway import get_wifi_gateway
-        return get_wifi_gateway().request(json.dumps(payload, separators=(',', ':')))
+        line = json.dumps(payload, separators=(',', ':'))
+        return _display_command(self, payload, lambda: get_wifi_gateway().request(line))
 
     def _music_stop_pending(self):
         if getattr(getattr(self, '_music_player', None), 'stop_pending', False):
@@ -663,11 +690,7 @@ class LightController(ProControlMixin):
             return res.get('status') == 'ok'
         if hasattr(self,'_arbiter'):self._arbiter.claim_user()
         if hasattr(self,'_vision_hub'):self._vision_hub.manual_mode(mode_num)
-        ok = self.send_json({"cmd": "mode", "val": mode_num})
-        music = getattr(self, '_music_player', None)
-        if ok and music and music.running and mode_num in (15, 30):
-            music.visual_fluid = mode_num == 30
-        return ok
+        return self.send_json({"cmd": "mode", "val": mode_num})
 
     def snake_move(self, dx: int, dy: int) -> bool:
         """贪吃蛇方向输入 (dx: -1, 0, 1; dy: -1, 0, 1)"""
