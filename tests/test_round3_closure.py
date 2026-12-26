@@ -62,7 +62,8 @@ class PcWebcamAuthAndSessionOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     )
 
                 # 2. Local admin starts PC camera ("camera") -> 200 & issues vision token
-                def fake_cam_start(mode="pet", camera=0):
+                def fake_cam_start(mode="pet", camera=0, *, ticket):
+                    self.assertEqual(ticket, pro.vision.camera_start_ticket())
                     pro.vision.started = True
                     pro.vision.source = "camera"
                     pro.vision.active_session_id = "pc_cam_1"

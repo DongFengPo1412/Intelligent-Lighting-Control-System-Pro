@@ -775,6 +775,13 @@ async function runTests() {
     assert.strictEqual(env.elements.phoneCameraVideo.srcObject, null);
     assert.strictEqual(env.visionCalls().length, 1); // No write against the new session.
     assert.strictEqual(env.elements.visionBadge.textContent, replace ? '运行中' : '未启用');
+    if (replace) {
+      for (let i = 0; i < 2; i++) await env.eventListeners['visionStop:click']();
+      assert.strictEqual(stops, 1);
+      assert.strictEqual(env.visionCalls().length, 1);
+      assert.strictEqual(env.elements.visionBadge.textContent, '运行中');
+      assert.notStrictEqual(env.elements.visionSummary.textContent, '摄像头未启用');
+    }
   }
 
   console.log("Test 19: Stop, hide or unload during a pending start wins over a late reply...");

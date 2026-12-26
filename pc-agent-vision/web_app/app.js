@@ -2662,6 +2662,13 @@ if ($("visionMode")) {
 }
 bind("visionStop", async () => {
   const operation = ++visionOperation;
+  if (!pendingPhoneStart && !currentVisionSessionId && activeVisionSource === "remote" &&
+      state.vision?.running && state.vision.source === "remote") {
+    // The server is showing a different phone's session. We no longer own it.
+    lastPro = 0;
+    notice("本机未采集，其他视觉会话仍在运行");
+    return;
+  }
   const isPhone = Boolean(pendingPhoneStart || currentVisionSessionId || activeVisionSource === "remote");
   let res;
   if (isPhone) {

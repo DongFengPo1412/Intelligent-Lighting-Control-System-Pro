@@ -306,6 +306,7 @@ class ProApi:
                             self.vision.start,
                             data.get("mode", "pet"),
                             data.get("camera", 0),
+                            ticket=self.vision.camera_start_ticket(),
                         )
                         result = self.vision.status()
                         if policy is not None and result.get("session_id"):

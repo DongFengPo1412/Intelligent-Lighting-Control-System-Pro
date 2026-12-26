@@ -119,6 +119,8 @@ class MultimodalHub:
         self.latest_jpeg = None
         self.frame_lock = threading.RLock()
         self._state_lock = threading.RLock()
+        self._camera_generation = 0
+        self._stops_in_progress = 0
         player = getattr(controller, "_music_player", None)
         self.display_lock = getattr(player, "display_lock", None) or getattr(controller, "_sim_lock", None) or threading.RLock()
         self._remote_mp_handle = None
@@ -314,35 +316,53 @@ class MultimodalHub:
         if mode in ("gesture_game", "gaze_game"):
             self._reset_device_command_state()
 
-    def start(self, mode="pet", camera=0):
+    def camera_start_ticket(self):
+        """Snapshot before dispatch so even a queued start can be cancelled."""
+        with self._state_lock:
+            if self._stops_in_progress:
+                raise RuntimeError("Camera is still stopping")
+            return self._camera_generation
+
+    def _check_camera_start(self, ticket, camera):
+        with self._state_lock:
+            if ticket != self._camera_generation or self._stops_in_progress:
+                raise RuntimeError("Camera start cancelled by stop")
+            if self.thread and self.thread.is_alive():
+                if self.stop_event.is_set():
+                    raise RuntimeError("Camera has not released yet")
+                if camera != self.camera:
+                    raise ValueError("Stop the camera before changing its index")
+
+    def start(self, mode="pet", camera=0, *, ticket=None):
         if camera in ("remote", -1, "phone"):
             return self.start_remote(mode=mode)
         if mode not in self.MODES or type(camera) is not int or not 0 <= camera <= 9:
             raise ValueError("Invalid vision mode/camera")
-        if self.thread and self.thread.is_alive() and camera != self.camera:
-            raise ValueError("Stop the camera before changing its index")
-        # Detach any lingering remote MediaPipe session when switching to local PC camera
-        if self.source == "remote":
-            self.stop_remote()
+        if ticket is None:
+            ticket = self.camera_start_ticket()
         with self.display_lock:
+            self._check_camera_start(ticket, camera)
+            if self.source == "remote":
+                self.stop_remote()
             self._prepare_mode_and_takeover(mode, target_source="camera", target_camera=camera, target_rotation=0, target_mirrored=True)
+            # Stop can run while waiting for the board. Publish the session and
+            # launch its worker atomically with respect to stop's thread snapshot.
             with self._state_lock:
+                self._check_camera_start(ticket, camera)
                 self._begin_session(mode)
                 self.active_session_id = f"cam_{self.session_epoch}_{int(time.time())}"
                 self.source = "camera"
                 self.input_rotation = 0
                 self.input_mirrored = True
                 self.started = True
-        self._check_calibration_compatibility()
-        if self.thread and self.thread.is_alive():
-            if camera != self.camera:
-                raise ValueError("Stop the camera before changing its index")
-            return
-        self.camera = camera
-        self.error = None
-        self.stop_event.clear()
-        self.thread = threading.Thread(target=self._capture, daemon=True)
-        self.thread.start()
+                self.camera = camera
+                self._check_calibration_compatibility()
+                if self.thread and self.thread.is_alive():
+                    return
+                self.error = None
+                self.stop_event.clear()
+                self.thread = threading.Thread(target=self._capture, daemon=True)
+                self.thread.start()
 
     def start_remote(self, mode="pet", rotation=0, mirrored=True):
         if mode not in self.MODES:
@@ -433,19 +453,28 @@ class MultimodalHub:
         return True
 
     def stop(self):
-        self.stop_event.set()
-        if self.thread:
-            self.thread.join(timeout=4)
-        if self.thread and self.thread.is_alive():
-            raise RuntimeError("Camera has not released yet")
         with self._state_lock:
-            self.started = False
-            self.source = "none"
-            self.active_session_id = None
-            self.session_epoch += 1
-            self._reset_observations()
-        self._detach_remote_mp()
-        self._reset_device_command_state()
+            self._camera_generation += 1
+            self._stops_in_progress += 1
+            self.stop_event.set()
+            worker = self.thread
+        try:
+            # Capture may need the state or display lock to finish.
+            if worker:
+                worker.join(timeout=4)
+                if worker.is_alive():
+                    raise RuntimeError("Camera has not released yet")
+            with self._state_lock:
+                self.started = False
+                self.source = "none"
+                self.active_session_id = None
+                self.session_epoch += 1
+                self._reset_observations()
+            self._detach_remote_mp()
+            self._reset_device_command_state()
+        finally:
+            with self._state_lock:
+                self._stops_in_progress -= 1
 
     def _record_face(self, image, frame_meta=None):
         """Publish a detached sample; a missing/invalid crop invalidates enrollment."""

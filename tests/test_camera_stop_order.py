@@ -1,0 +1,91 @@
+"""Regression tests for camera start/stop ordering without camera hardware."""
+import asyncio
+import sys
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pc-agent-vision"))
+from advanced_api import ProApi
+from multimodal_hub import MultimodalHub
+
+
+class CameraOrderTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.api = object.__new__(ProApi)
+        self.api.controller = SimpleNamespace(port="test", send_json=lambda _: True)
+        self.hub = self.api.vision = MultimodalHub(self.api.controller)
+        self.opened = threading.Event()
+        self.hub._capture = self.capture
+        self.addCleanup(self.hub.stop)
+
+    def capture(self):
+        self.opened.set()
+        self.hub.stop_event.wait(10)
+
+    async def request(self, enabled, mode="pet"):
+        async def body():
+            return dict(enabled=enabled, mode=mode, source="camera")
+
+        return await self.api.handle(SimpleNamespace(
+            method="POST", match_info={"action": "vision"}, json=body, app={}
+        ))
+
+    async def start_and_check(self):
+        self.assertEqual((await self.request(True)).status, 200)
+        self.assertTrue(await asyncio.to_thread(self.opened.wait, 2))
+        self.assertTrue(self.hub.started)
+
+    async def test_stop_during_board_ack(self):
+        for switching in (False, True):
+            for ack in (False, True):
+                with self.subTest(switching=switching, ack=ack):
+                    if switching:
+                        await self.start_and_check()
+                    self.opened.clear()
+                    waiting, release = threading.Event(), threading.Event()
+
+                    def send(_):
+                        waiting.set()
+                        return release.wait(5) and ack
+
+                    with patch.object(self.api.controller, "send_json", send):
+                        start = asyncio.create_task(self.request(True, "fingertip"))
+                        try:
+                            self.assertTrue(await asyncio.to_thread(waiting.wait, 2))
+                            for _ in range(2):
+                                self.assertEqual((await self.request(False)).status, 200)
+                        finally:
+                            release.set()
+                        self.assertEqual((await start).status, 400 if ack else 503)
+                    self.assertFalse(self.opened.is_set())
+                    self.assertFalse(self.hub.started)
+                    self.assertFalse(self.hub.thread and self.hub.thread.is_alive())
+                    await self.start_and_check()
+                    await self.request(False)
+
+    async def test_queued_start_cannot_replace_explicit_restart(self):
+        queued, release = asyncio.Event(), asyncio.Event()
+        dispatch = asyncio.to_thread
+
+        async def delayed(fn, *args, **kwargs):
+            if fn == self.hub.start and not queued.is_set():
+                queued.set()
+                await release.wait()
+            return await dispatch(fn, *args, **kwargs)
+
+        with patch.object(asyncio, "to_thread", delayed):
+            old = asyncio.create_task(self.request(True, "fingertip"))
+            try:
+                await asyncio.wait_for(queued.wait(), 2)
+                self.assertEqual((await self.request(False)).status, 200)
+                await self.start_and_check()
+                sid = self.hub.active_session_id
+            finally:
+                release.set()
+            self.assertEqual((await old).status, 400)
+            self.assertEqual(self.hub.active_session_id, sid)
+            self.assertEqual(self.hub.mode, "pet")
+            self.assertTrue(self.hub.thread.is_alive())
