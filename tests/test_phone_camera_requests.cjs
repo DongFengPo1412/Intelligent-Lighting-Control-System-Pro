@@ -60,7 +60,7 @@ function createEnvironment(options = {}) {
   const origin = `${proto}//${host}`;
 
   const mockWindow = {
-    addEventListener: () => {},
+    addEventListener: (event, fn) => { eventListeners['window:' + event] = fn; },
     removeEventListener: () => {},
     dispatchEvent: () => true,
     scrollTo: () => {},
@@ -132,11 +132,11 @@ function createEnvironment(options = {}) {
   const mockDoc = {
     body: getEl('body'),
     getElementById: (id) => getEl(id),
-    addEventListener: () => {},
+    addEventListener: (event, fn) => { eventListeners['document:' + event] = fn; },
     removeEventListener: () => {},
     createElement: () => getEl('canvas'),
-    querySelectorAll: () => [],
-    querySelector: () => null,
+    querySelectorAll: key => options.groups?.[key] || [],
+    querySelector: key => key === '.music-player' ? getEl('music-player') : null,
     hidden: false,
   };
 
@@ -145,6 +145,7 @@ function createEnvironment(options = {}) {
 
   const context = {
     ...mockWindow,
+    WebSocket: class { close() {} },
     URL: global.URL,
     URLSearchParams: global.URLSearchParams,
     AbortController: global.AbortController,
@@ -738,10 +739,174 @@ async function runTests() {
   assert.deepStrictEqual(running.arcadeActions(), ['status', 'status', 'heartbeat', 'status', 'heartbeat']);
   assert.deepStrictEqual(running.visionCalls().map(b => b.mode), ['gesture_game', 'gaze_game']);
 
-  console.log("ALL 17 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
+  const ok = data => ({ ok: true, status: 200, json: async () => data });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  function deferred() {
+    let resolve;
+    const promise = new Promise(r => { resolve = r; });
+    return { promise, resolve };
+  }
+  function phoneSession(id) {
+    return { running: true, source: 'remote', session_id: id, mode: 'pet', vision_token: 'token-' + id };
+  }
+
+  console.log("Test 18: External stop and replacement release only the old capture...");
+  for (const native of [false, true]) for (const replace of [false, true]) {
+    let stops = 0;
+    let status = phoneSession('A');
+    const env = gameEnvironment(null, {
+      mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop: () => stops++ }] }) },
+      AmadeusNative: native ? {
+        hasNativeCamera: () => true, startFrontCamera: () => true, stopFrontCamera: () => stops++,
+      } : null,
+      fetchHook: async url => {
+        if (url === '/api/pro/vision') return ok(phoneSession('A'));
+        if (url === '/api/pro/status') return ok({ vision: status, music: {} });
+      },
+    });
+    await tick();
+    await env.eventListeners['visionStart:click']();
+    await env.eventListeners['refreshStatus:click']();
+    assert.strictEqual(stops, 0);
+    status = replace ? phoneSession('B') : { running: false };
+    await env.eventListeners['refreshStatus:click']();
+    assert.strictEqual(stops, 1);
+    assert.strictEqual(env.intervals[150], undefined);
+    assert.strictEqual(env.elements.phoneCameraVideo.srcObject, null);
+    assert.strictEqual(env.visionCalls().length, 1); // No write against the new session.
+    assert.strictEqual(env.elements.visionBadge.textContent, replace ? '运行中' : '未启用');
+  }
+
+  console.log("Test 19: Stop, hide or unload during a pending start wins over a late reply...");
+  for (const phase of ['game', 'start', 'permission', 'play', 'hidden', 'pagehide']) {
+    const gate = deferred();
+    let opens = 0, stops = 0;
+    const env = gameEnvironment(null, {
+      mediaDevices: { getUserMedia: async () => {
+        opens++;
+        if (phase === 'permission') await gate.promise;
+        return { getTracks: () => [{ stop: () => stops++ }] };
+      } },
+      fetchHook: async (url, opts, body) => {
+        if (url === '/api/arcade') { await gate.promise; return ok(liveGame(41, 1)); }
+        if (url === '/api/pro/vision' && body.enabled) {
+          if (!['permission', 'play'].includes(phase)) await gate.promise;
+          return ok(phoneSession('A'));
+        }
+      },
+    });
+    if (phase === 'game') env.elements.visionMode.value = 'gesture_game';
+    if (phase === 'play') env.context.document.getElementById('phoneCameraVideo').play = () => gate.promise;
+    const pending = env.eventListeners['visionStart:click']();
+    await tick();
+    assert.strictEqual(env.visionCalls().length, phase === 'game' ? 0 : 1, phase);
+    if (phase === 'hidden') {
+      env.context.document.hidden = true;
+      env.eventListeners['document:visibilitychange']();
+    } else if (phase === 'pagehide') env.eventListeners['window:pagehide']();
+    else await env.eventListeners['visionStop:click']();
+    gate.resolve();
+    await pending;
+    assert.strictEqual(opens, ['permission', 'play'].includes(phase) ? 1 : 0, phase);
+    assert.strictEqual(stops, opens, phase);
+    assert.strictEqual(env.intervals[150], undefined);
+    assert.strictEqual(env.elements.visionBadge.textContent, '未启用', phase);
+    assert.deepStrictEqual(env.visionCalls().filter(x => !x.enabled).map(x => x.session_id),
+      phase === 'game' ? [] : ['A'], phase);
+  }
+
+  console.log("Test 20: A failed or unreadable stop reply preserves the scoped retry...");
+  for (const failure of [
+    { ok: true, status: 200, json: async () => { throw Error('truncated'); } },
+    { ok: false, status: 503, json: async () => ({ running: false }) },
+    ok({ status: 'error', running: false }),
+  ]) {
+    const attempts = [];
+    const env = gameEnvironment(null, {
+      fetchHook: async (url, opts, body) => {
+        if (url !== '/api/pro/vision') return;
+        if (body.enabled) return ok(phoneSession('A'));
+        attempts.push([body.session_id, opts.headers['X-Vision-Token']]);
+        return attempts.length === 1 ? failure : ok({ running: false });
+      },
+    });
+    await env.eventListeners['visionStart:click']();
+    await env.eventListeners['visionStop:click']();
+    assert.strictEqual(env.elements.visionBadge.textContent, '停止未确认');
+    assert.strictEqual(env.intervals[150], undefined);
+    await env.eventListeners['visionStop:click']();
+    assert.strictEqual(env.elements.visionBadge.textContent, '未启用');
+    assert.deepStrictEqual(attempts, [['A', 'token-A'], ['A', 'token-A']]);
+  }
+
+  console.log("Test 21: A status read issued for A cannot close B...");
+  const oldStatus = deferred();
+  let starts = 0;
+  const replacement = gameEnvironment(null, {
+    fetchHook: async (url, opts, body) => {
+      if (url === '/api/pro/vision' && body.enabled) return ok(phoneSession(++starts === 1 ? 'A' : 'B'));
+    },
+  });
+  await tick();
+  await replacement.eventListeners['visionStart:click']();
+  const originalHook = replacement.fetchHook;
+  replacement.fetchHook = (url, ...args) => url === '/api/pro/status' ? oldStatus.promise : originalHook(url, ...args);
+  const refresh = replacement.eventListeners['refreshStatus:click']();
+  await tick();
+  await replacement.eventListeners['visionStop:click']();
+  await replacement.eventListeners['visionStart:click']();
+  oldStatus.resolve(ok({ vision: { running: false }, music: {} }));
+  await refresh;
+  assert.strictEqual(replacement.elements.visionBadge.textContent, '运行中');
+  assert.ok(replacement.intervals[150]);
+  await replacement.eventListeners['visionStop:click']();
+  assert.deepStrictEqual(replacement.visionCalls().filter(x => !x.enabled).map(x => x.session_id), ['A', 'B']);
+
+  console.log("Test 22: An interrupted native permission request cannot roll back the next session...");
+  let request, nativeStops = 0;
+  const native = gameEnvironment(null, {
+    AmadeusNative: {
+      hasNativeCamera: () => true,
+      requestFrontCamera: id => { request = id; return { status: 'pending' }; },
+      stopFrontCamera: () => nativeStops++,
+    },
+  });
+  const pending = native.eventListeners['visionStart:click']();
+  await tick();
+  assert.ok(request);
+  await native.eventListeners['visionStop:click']();
+  await pending;
+  native.context.window.onNativeCameraStatus({ request_id: request, status: 'started' });
+  assert.strictEqual(nativeStops, 1);
+  assert.deepStrictEqual(native.visionCalls().map(x => x.enabled), [true, false]);
+  assert.strictEqual(native.elements.visionBadge.textContent, '未启用');
+
+  console.log("Test 23: Retry only the late session if its cleanup reply is lost...");
+  const startGate = deferred();
+  const cleanup = gameEnvironment(null, {
+    fetchHook: async (url, opts, body) => {
+      if (url !== '/api/pro/vision') return;
+      if (body.enabled) { await startGate.promise; return ok(phoneSession('late')); }
+      if (cleanup.visionCalls().length === 2) return { ok: false, status: 503, json: async () => ({}) };
+      return ok({ running: false });
+    },
+  });
+  const starting = cleanup.eventListeners['visionStart:click']();
+  await tick();
+  await cleanup.eventListeners['visionStop:click']();
+  startGate.resolve();
+  await starting;
+  assert.strictEqual(cleanup.elements.visionBadge.textContent, '停止未确认');
+  await cleanup.eventListeners['visionStop:click']();
+  assert.strictEqual(cleanup.elements.visionBadge.textContent, '未启用');
+  assert.deepStrictEqual(cleanup.visionCalls().slice(1).map(x => x.session_id), ['late', 'late']);
+  assert.strictEqual(cleanup.intervals[150], undefined);
+
+  console.log("ALL 23 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
 }
 
-runTests().catch(err => {
+module.exports = { createEnvironment };
+if (require.main === module) runTests().catch(err => {
   console.error("Test failed:", err);
   process.exit(1);
 });

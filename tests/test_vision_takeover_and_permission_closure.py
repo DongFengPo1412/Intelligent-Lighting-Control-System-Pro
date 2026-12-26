@@ -83,6 +83,37 @@ class VisionTakeoverAndClosureTests(unittest.TestCase):
         self.assertEqual(self.controller.mode, 26)
         self.assertIn({"cmd": "mode", "val": 26}, self.controller.sent_json)
 
+    def test_another_clients_mode_change_pauses_hand_tracking_until_reenabled(self):
+        h, device = self.hub, self.controller
+        device.mode = None  # The PC receives the current mode from the Wi-Fi gateway.
+        gateway = MagicMock()
+        for vision, desired, feed in (("fingertip", 26, "track"), ("sandbox", 27, "hand")):
+            with self.subTest(vision=vision), patch("wifi_gateway.get_wifi_gateway", return_value=gateway), \
+                    patch.object(device, feed, return_value=True) as send:
+                def select(command):
+                    gateway.last_mode = command["val"]
+                    return True
+
+                device.send_json = MagicMock(side_effect=select)
+                h.start_remote(vision)
+                h.process({}, now=100)
+                self.assertEqual(send.call_count, 1)
+                # The phone started a timer after the previous frame. Only the
+                # next pet_context reply tells this client what the board shows.
+                with patch.object(device, "pet_context", side_effect=lambda *args: setattr(gateway, "last_mode", 25)):
+                    h.process({}, now=101)
+                self.assertEqual(gateway.last_mode, 25)
+                self.assertFalse(h.automatic_enabled)
+                gateway.last_mode = 0  # Timer finished, no implicit takeover.
+                h.process({}, now=162)
+                self.assertEqual(send.call_count, 1)
+                device.send_json.assert_called_once_with({"cmd": "mode", "val": desired})
+                h.start_remote(vision)
+                h.process({}, now=163)
+                self.assertTrue(h.automatic_enabled)
+                self.assertEqual(gateway.last_mode, desired)
+                self.assertEqual(send.call_count, 2)
+
     def test_pure_red_blocks_gesture_game_with_explicit_guidance(self):
         """Selecting gesture_game when on pure red must raise ValueError demanding arcade cartridge."""
         self.controller.mode = 1  # Pure red

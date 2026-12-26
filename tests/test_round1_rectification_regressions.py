@@ -776,6 +776,8 @@ class Round2TargetedPatchTests(unittest.IsolatedAsyncioTestCase):
                         self.track_calls = 0
 
                     def send_json(self, payload):
+                        if self.ack_ok and payload.get("cmd") == "mode":
+                            self.mode = payload["val"]
                         return bool(self.ack_ok)
 
                     def track(self, x, y, present, count=1):

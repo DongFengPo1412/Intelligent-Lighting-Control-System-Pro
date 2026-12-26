@@ -177,12 +177,23 @@
         throw error;
       }).finally(() => { --this.pending; });
     }
+    // Another display mode owns the board. Cancel queued controls locally,
+    // without sending an exit, pause or release to the new owner.
+    detach() {
+      ++this.epoch;
+      this.down=0;
+      this.blocked=true;
+    }
     async suspend() {
       this.down=0;
+      const epoch=this.epoch;
       try { await this.call("/api/arcade",{action:"input",down:0,pressed:0}); } catch (_) {}
+      if (epoch!==this.epoch) return;
+      const pause=this.call("/api/arcade",{action:"pause"});
+      const pauseEpoch=this.epoch;
       let reply;
-      try { reply=await this.call("/api/arcade",{action:"pause"}); } catch (_) {}
-      this.blocked=true;
+      try { reply=await pause; } catch (_) {}
+      if (pauseEpoch===this.epoch) this.blocked=true;
       return reply;
     }
   }

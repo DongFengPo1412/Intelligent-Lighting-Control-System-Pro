@@ -5,6 +5,106 @@ const {ArcadeTransport,nativeExchange}=require("../pc-agent-vision/web_app/arcad
 const ok={status:"ok",game_status:{active:true,game_id:1,state:1}};
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 
+test("gamepad controls follow the current display and cartridge",async t=>{
+  const {createEnvironment}=require("./test_phone_camera_requests.cjs");
+  const click={preventDefault(){}};
+  const button=dataset=>({dataset,classList:{toggle(){},remove(){}},setAttribute(){},removeAttribute(){}});
+  const ok=body=>({status:200,ok:true,json:async()=>body});
+  for(const change of ["none","timer","timer-ended","timer-during-pause","external","during-resume","heartbeat"]){
+    await t.test(change,async()=>{
+      let mode=0,state=0;
+      const calls=[], intervals=new Map();
+      const card=button({arcadeId:"33"}),timer=button({timer:"60"});
+      const lamps=button({page:"lights"}),games=button({page:"interaction"});
+      const env=createEnvironment({
+        hash:"#interaction",
+        groups:{"[data-page]":[lamps,games],"[data-arcade-id]":[card],"[data-timer]":[timer]},
+        setInterval:(fn,ms)=>{intervals.set(ms,fn);return ms;},clearInterval:ms=>intervals.delete(ms),
+        fetchHook:async(url,opts,body)=>{
+          if(url==="/api/status")return ok({is_connected:true});
+          if(url==="/api/pro/status")return ok({vision:{running:false},music:{}});
+          if(url==="/api/pro/frame")return ok({mode,pixels:"000000".repeat(256)});
+          if(url==="/api/cmd"){mode=body.cmd==="countdown"?25:0;return ok({status:"ok"});}
+          if(url!=="/api/arcade")return;
+          const {action}=body;
+          calls.push(action);
+          if(action==="select")mode=32;
+          if(action==="start"||action==="resume")state=1;
+          if(action==="pause")state=2;
+          if(change==="during-resume"&&action==="resume")mode=25;
+          // A loaded cartridge can report PLAYING even when the display shows a timer.
+          const game={active:true,game_id:33,state};
+          const board=action==="status"?{hardware_reply:{mode,arcade:game}}:{mode};
+          return ok({status:"ok",source:"esp32_hardware",game_status:game,...board});
+        }
+      });
+      await turn();
+      card.onclick(click);await turn();
+      const ui=env.elements;
+      await ui.marioStartBtn.onclick(click);
+      assert.equal(state,1);
+      if(change==="heartbeat"){
+        mode=25;await intervals.get(300)();
+        assert.match(ui.toast.textContent,/重新选择游戏/);
+      }else{
+        lamps.onclick();
+        if(change!=="timer-during-pause"){
+          await turn();
+          assert.equal(state,2);
+        }
+        if(change.startsWith("timer")){
+          await timer.onclick();
+          await env.eventListeners["refreshStatus:click"]();
+          assert.match(ui.countdownState.textContent,/计时画面显示中/);
+          assert.equal(ui.marioContainer.style.display,"none");
+          if(change==="timer-ended")await env.eventListeners["stopTimer:click"]();
+        }
+        if(change==="external")mode=25;
+        games.onclick();await turn();
+        await (change==="external"?ui.fsPauseBtn:ui.arcadePauseBtn).onclick(click);
+      }
+      if(change==="none"){
+        assert.equal(mode,32);
+        assert.match(ui.toast.textContent,/已恢复/);
+        assert.ok(intervals.has(300));
+      }else{
+        assert.equal(mode,change==="timer-ended"?0:25);
+        assert.equal(ui.marioContainer.style.display,"none");
+        assert.doesNotMatch(ui.toast.textContent,/已恢复/);
+        assert.equal(intervals.has(300),false);
+        assert.equal(calls.filter(a=>a==="select").length,1);
+        assert.equal(calls.includes("resume"),change==="during-resume");
+        assert.ok(!calls.includes("exit"));
+        // Only a deliberate selection may take the display back from the timer.
+        card.onclick(click);await turn();
+        await ui.marioStartBtn.onclick(click);
+        assert.equal(mode,32);
+        assert.equal(state,1);
+        assert.ok(intervals.has(300));
+        assert.equal(calls.filter(a=>a==="select").length,2);
+      }
+    });
+  }
+});
+
+test("displaced controls cannot pause a newer selection after an old release arrives",async()=>{
+  let release;
+  const sent=[];
+  const transport=new ArcadeTransport(command=>{
+    sent.push(command.action);
+    if(command.action==="input")return new Promise(resolve=>release=resolve);
+    return Promise.resolve(ok);
+  });
+  const suspended=transport.suspend();
+  await turn();
+  transport.detach();
+  const selected=transport.call("/api/arcade",{action:"select",game_id:33});
+  release(ok);
+  await Promise.all([suspended,selected]);
+  assert.deepEqual(sent,["input","select"]);
+  assert.equal(transport.blocked,false);
+});
+
 test("Mario right+jump keeps both bits and releasing A keeps right",async()=>{
   const sent=[];const t=new ArcadeTransport(async c=>{sent.push(c);return ok;});
   await t.call("/api/arcade",{action:"key",key:"right",down:true});

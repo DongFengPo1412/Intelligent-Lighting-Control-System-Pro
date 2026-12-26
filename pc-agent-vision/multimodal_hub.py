@@ -842,9 +842,18 @@ class MultimodalHub:
         if self.mode in ("fingertip", "sandbox"):
             desired = 26 if self.mode == "fingertip" else 27
             if mode != desired:
-                if not self._is_frame_valid(frame_meta):
+                # Starting a session already acquired its display. A later
+                # board reply may reflect a manual choice on a second client.
+                # Keep that choice until an explicit takeover, including when
+                # the timer ends. Unknown telemetry must never trigger a write.
+                if frame_meta is not None:
+                    with self._state_lock:
+                        if self._is_frame_valid(frame_meta) and type(mode) is int and 0 <= mode <= 32:
+                            self.automatic_enabled = False
                     return
-                if not self._automatic_mode(desired, frame_meta, now):
+                # An injected observation can run without opening a camera.
+                if (getattr(self.controller, "port", None) != "SIMULATION"
+                        or not self._automatic_mode(desired, frame_meta, now)):
                     return
             if not self._is_frame_valid(frame_meta):
                 return

@@ -131,6 +131,20 @@ class TestArcadeWebApi(unittest.TestCase):
         self.assertFalse(hub.automatic_enabled)
 
 
+    def test_cartridge_state_does_not_hide_the_actual_display_mode(self):
+        device = MockOnlineEsp32Controller()
+        command_result = device.command_result
+        session = ArcadeSession(controller=device)
+        session.select_game(33)
+        session.start()
+        session.pause()
+        # A loaded cartridge survives a timer. Its state alone cannot prove
+        # what is actually being rendered, even after a successful control.
+        device.command_result = lambda command: dict(command_result(command), mode=25)
+        for command in (session.resume, session.heartbeat, session.get_frame):
+            with self.subTest(command=command.__name__):
+                self.assertEqual(command()["mode"], 25)
+
     def test_01_hardware_authority_mode(self):
         ctrl = MockOnlineEsp32Controller()
         session = ArcadeSession(controller=ctrl)

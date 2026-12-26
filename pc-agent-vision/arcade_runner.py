@@ -466,7 +466,7 @@ class ArcadeSession:
             res = self._send_esp32_command({"cmd": "arcade", "action": "resume"})
             if res.get("status") == "ok":
                 self._update_status_from_hardware(res.get("arcade", {}))
-                return {"status": "ok", "source": "esp32_hardware", "simulated": False, "game_status": self.status}
+                return {"status": "ok", "source": "esp32_hardware", "simulated": False, "game_status": self.status, "mode": res.get("mode")}
             return {"status": "error", "error": res.get("error", "send_failed"), "simulated": False}
 
         if self.current_cartridge:
@@ -485,7 +485,7 @@ class ArcadeSession:
             res = self._send_esp32_command({"cmd": "arcade", "action": "reset"})
             if res.get("status") == "ok":
                 self._update_status_from_hardware(res.get("arcade", {}))
-                return {"status": "ok", "source": "esp32_hardware", "simulated": False, "game_status": self.status}
+                return {"status": "ok", "source": "esp32_hardware", "simulated": False, "game_status": self.status, "mode": res.get("mode")}
             return {"status": "error", "error": res.get("error", "send_failed"), "simulated": False}
 
         if self.current_cartridge:
@@ -576,7 +576,7 @@ class ArcadeSession:
             self.keys_down=0
             return {"status":"error","error":reply.get("error","input_failed"),"simulated":False}
         self._update_status_from_hardware(reply["arcade"])
-        return {"status":"ok","source":"esp32_hardware","simulated":False,"game_status":self.status}
+        return {"status":"ok","source":"esp32_hardware","simulated":False,"game_status":self.status,"mode":reply.get("mode")}
 
     def read_status(self):
         with self._lock:
@@ -641,7 +641,7 @@ class ArcadeSession:
             res = self._send_esp32_command({"cmd": "arcade", "action": "heartbeat"})
             if res.get("status") == "ok":
                 self._update_status_from_hardware(res.get("arcade", {}))
-                return {"status": "ok", "source": "esp32_hardware", "simulated": False, "game_status": self.status}
+                return {"status": "ok", "source": "esp32_hardware", "simulated": False, "game_status": self.status, "mode": res.get("mode")}
             return {"status": "error", "error": res.get("error", "device_offline"), "simulated": False}
 
         # 模拟模式心跳
@@ -666,7 +666,7 @@ class ArcadeSession:
                 return {"status":"error","error":res.get('error','invalid_frame'),"running":False,"source":"hardware_offline","hex":"","simulated":False}
             self.current_hex=pixels
             return {"running":self.is_running,"status":dict(self.status),"hex":pixels,
-                "source":"hardware_pwm","frame_id":res.get('frame_id',0),"simulated":False}
+                "source":"hardware_pwm","frame_id":res.get('frame_id',0),"simulated":False,"mode":res.get("mode")}
 
     def _get_frame(self) -> Dict[str, Any]:
         """获取当前帧缓冲与 HUD 状态"""
