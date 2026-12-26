@@ -449,9 +449,15 @@ class LibraryPlayback:
     def _watch_end(self):
         worker = self.player.thread
         if worker:
-            threading.Thread(
-                target=self._after_song, args=(worker, self.generation), daemon=True
-            ).start()
+            try:
+                threading.Thread(
+                    target=self._after_song, args=(worker, self.generation), daemon=True
+                ).start()
+            except RuntimeError as exc:
+                # Playback is already committed. Do not report a failed switch
+                # or let a stale watcher advance this generation.
+                with self.state:
+                    self.error = f"Playback monitor unavailable: {exc}"
 
     def _after_song(self, worker, generation):
         worker.join()

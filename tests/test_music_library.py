@@ -301,6 +301,72 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(len(self.device.played), 2)
         self.assertEqual(self.queue.current["id"], songs[1]["id"])
 
+    def test_switch_start_failure_preserves_paused_pcm_and_queue(self):
+        first, other = self.library.tracks[:2]
+        with patch("music_engine.decode_audio", side_effect=[bytes(8 * 32000), bytes(12 * 32000)]):
+            self.queue.play(first["id"], single=True)
+            self.assertTrue(self.device.started.wait(3))
+            self.queue.pause()
+            self.queue.seek(2)
+            old = self.player._full_pcm
+            self.device.started.clear()
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("no worker")):
+                with self.assertRaisesRegex(RuntimeError, "no worker"):
+                    self.queue.play(other["id"], visual="spectrum")
+        self.assertFalse(self.player.running)
+        self.assertTrue(self.player.paused and self.player.visual_fluid)
+        self.assertIs(self.player._full_pcm, old)
+        self.assertEqual((self.player.duration, self.player.position), (8, 2))
+        self.assertEqual(self.queue.current["id"], first["id"])
+        self.assertEqual(self.queue.queue, [first["id"]])
+        self.queue.resume()
+        self.assertTrue(self.device.started.wait(3))
+        self.assertEqual(self.device.played, [8 * 32000, 6 * 32000])
+
+    def test_voice_resume_failure_does_not_roll_back_started_song(self):
+        listener = types.SimpleNamespace(is_listening=True, is_paused=False, music_wake_ready=True)
+        listener.pause = lambda: setattr(listener, "is_paused", True)
+        def resume():
+            if self.player.running:
+                raise RuntimeError("mic unavailable")
+            listener.is_paused = False
+        listener.resume = resume
+        self.device._voice_listener = listener
+        first = self.library.tracks[0]["id"]
+        with patch("music_engine.decode_audio", return_value=bytes(8 * 32000)):
+            self.queue.play(first, single=True)
+        self.assertTrue(self.device.started.wait(3))
+        self.assertEqual(self.queue.current["id"], first)
+        self.assertTrue(self.player.running)
+        self.assertEqual(self.player.error, "mic unavailable")
+        self.queue.stop()
+        self.assertFalse(listener.is_paused)
+
+    def test_analysis_or_monitor_start_failure_keeps_active_track_consistent(self):
+        original = threading.Thread.start
+        first = self.library.tracks[0]["id"]
+        for target in ("analyze", "_after_song"):
+            def start(thread):
+                if thread._target.__name__ == target:
+                    raise RuntimeError("no auxiliary worker")
+                return original(thread)
+            with self.subTest(target=target), patch.object(threading.Thread, "start", start), \
+                    patch("music_engine.decode_audio", return_value=bytes(8 * 32000)):
+                self.device.started.clear()
+                self.queue.play(first, single=True)
+                self.assertEqual(self.queue.current["id"], first)
+                if target == "analyze":
+                    self.player.thread.join(3)
+                    self.assertFalse(self.player.running or self.device.started.is_set())
+                    self.assertTrue(self.player.paused)
+                    self.assertEqual(self.player.position, 0)
+                    self.assertEqual(self.player.error, "no auxiliary worker")
+                else:
+                    self.assertTrue(self.device.started.wait(3))
+                    self.assertTrue(self.player.running)
+                    self.assertIn("no auxiliary worker", self.queue.status()["error"])
+                    self.queue.stop()
+
     def test_failed_seek_keeps_auto_advance_and_current_visual(self):
         self.queue.play(self.library.tracks[0]["id"])
         self.player.visual_fluid = False

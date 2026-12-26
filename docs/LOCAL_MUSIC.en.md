@@ -16,6 +16,8 @@ Text chat checks intent before interrupting playback. `下一首？`, `暂停一
 
 A successful library switch clears the old queue, candidates and decoded audio. If the new directory is invalid or cannot be scanned, the previous library and playback state remain available. Invalid seeks leave automatic advance intact. Resuming after a paused seek to the end uses the clamped position. Both manual and automatic skips retain the current music visualization.
 
+A track change replaces the cached audio only after the playback thread starts. If the analysis thread cannot start, the selected track stays paused at its start or seek position. If the end-of-track monitor cannot start, playback continues and the queue reports an error. Automatic advance is unavailable for that play.
+
 During Wi-Fi music, the complete voice service can monitor the wake word. Acoustic KWS and unprompted ASR must both confirm it before cancelling the song and accepting the next command. Lyrics do not directly enter normal command transcription. Reference-audio processing is not a claim of mature acoustic AEC; false/missed wakes still require listening tests across songs, distances and levels. Disable with `KURISU_MUSIC_WAKE=0`; USB playback does not enable this monitor. `--no-audio` disables automatic voice/TTS but retains web music playback.
 
 `KURISU_MUSIC_DIR` optionally overrides the saved folder. The saved folder is in `KURISU_DATA_DIR/music-library.json`; tag cache is in `KURISU_CACHE_DIR/music-library-tags.json`, checked against size and modification time. Personal music paths, songs, generated audio and runtime files do not belong in Git.

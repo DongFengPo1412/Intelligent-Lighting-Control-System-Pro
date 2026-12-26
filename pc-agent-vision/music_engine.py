@@ -257,41 +257,56 @@ class MusicPlayer:
         # Keep its resume data and cancellation flag intact on transport failure.
         if not self.controller.set_mode(30 if fluid else 15):
             raise ConnectionError("Board rejected music mode")
-        self._full_pcm = pcm
-        self.cancel = threading.Event()
-        self._explicit_stop = False
-        self.paused = False
-        self.error = None
-        self.features = {}
-        self.duration = len(pcm) / 32000
-        start_offset = min(self.duration, max(0.0, float(start_offset)))
-        self._start_offset = start_offset
-        self._position = start_offset
+        duration = len(pcm) / 32000
+        start_offset = min(duration, max(0.0, float(start_offset)))
         start_sample = min(len(pcm) // 2, max(0, int(round(start_offset * 16000))))
-        if hasattr(self.controller, "playback_started_at"):
-            self.controller.playback_started_at = None
-        self.analysis_stats = dict(frames=0, skipped_frames=0, max_dispatch_lag_ms=0)
-        self.visual_fluid = fluid
-        self.running = True
         listener = getattr(self.controller, "_voice_listener", None)
-        if listener and listener.is_listening and hasattr(listener, "prepare_music"):
-            listener.prepare_music()
         resume_listener = None
-        if listener and listener.is_listening and not listener.is_paused:
-            listener.pause()
-            resume_listener = listener
-        self.thread = threading.Thread(
-            target=self._run, args=(pcm, resume_listener, start_sample), daemon=True
-        )
+        ready = threading.Event()
+        cancel = threading.Event()
+
+        def play_when_ready():
+            ready.wait()
+            self._run(pcm, resume_listener, start_sample)
+
+        # Keep the previous PCM, position, visual and cancelled worker together
+        # until a replacement thread actually exists.
+        worker = threading.Thread(target=play_when_ready, daemon=True)
         try:
-            self.thread.start()
-            if resume_listener and getattr(listener, "music_wake_ready", False):
-                listener.resume()
+            if listener and listener.is_listening:
+                if hasattr(listener, "prepare_music"):
+                    listener.prepare_music()
+                if not listener.is_paused:
+                    resume_listener = listener
+                    listener.pause()
+            worker.start()
         except Exception:
-            self.running = False
+            self.controller._music_wake_active = False
             if resume_listener and resume_listener.is_listening:
                 resume_listener.resume()
             raise
+
+        self.thread = worker
+        self._full_pcm = pcm
+        self.cancel = cancel
+        self._explicit_stop = self.paused = False
+        self.error = None
+        self.features = {}
+        self.duration = duration
+        self._start_offset = self._position = start_offset
+        self.analysis_stats = dict(frames=0, skipped_frames=0, max_dispatch_lag_ms=0)
+        self.visual_fluid = fluid
+        self.running = True
+        try:
+            if hasattr(self.controller, "playback_started_at"):
+                self.controller.playback_started_at = None
+            if resume_listener and getattr(listener, "music_wake_ready", False):
+                listener.resume()
+        except Exception as exc:
+            # The library must still publish the track this worker will play.
+            self.error = str(exc)
+        finally:
+            ready.set()
 
     def pause(self):
         with self.operations:
@@ -426,9 +441,11 @@ class MusicPlayer:
             except Exception as exc:
                 self.error = str(exc)
 
-        worker = threading.Thread(target=analyze, daemon=True)
-        worker.start()
+        worker = None
         try:
+            analysis = threading.Thread(target=analyze, daemon=True)
+            analysis.start()
+            worker = analysis
             # Music masters are much louder than the accepted speech/chime
             # baseline. Keep speaker headroom without weakening MIR features.
             rem_pcm = pcm[start_sample * 2 :] if start_sample > 0 else pcm
@@ -448,7 +465,8 @@ class MusicPlayer:
             self.error = str(exc)
         finally:
             analysis_stop.set()
-            worker.join(timeout=3)
+            if worker is not None:
+                worker.join(timeout=3)
             quiet = dict(
                 energy=0,
                 flux=0,
@@ -464,7 +482,10 @@ class MusicPlayer:
             except Exception as exc:
                 if not self.cancel.is_set():
                     self.error = str(exc)
-            self._position = self.position if self.cancel.is_set() else self.duration
+            if worker is None:
+                self.paused = True
+            else:
+                self._position = self.position if self.cancel.is_set() else self.duration
             if self.cancel.is_set() and not self._explicit_stop and 0.0 < self._position < self.duration:
                 self.paused = True
             self.features = quiet
