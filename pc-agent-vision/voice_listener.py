@@ -140,7 +140,7 @@ class VoiceListener:
             return
         if self.asr_backend != 'whisper':
             raise ValueError('KURISU_ASR_BACKEND must be whisper or sensevoice')
-        torch_lib = r'C:\Users\Liu\anaconda3\envs\ai_cv_env\Lib\site-packages\torch\lib'
+        torch_lib = os.path.join(os.path.dirname(torch.__file__), 'lib')
         if os.path.exists(torch_lib):
             if hasattr(os, 'add_dll_directory'):
                 try:

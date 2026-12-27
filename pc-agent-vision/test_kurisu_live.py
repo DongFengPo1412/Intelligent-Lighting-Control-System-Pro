@@ -16,11 +16,9 @@ if hasattr(sys.stdout, 'reconfigure'):
 
 # Ensure GPT-SoVITS path
 repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-gpt_sovits_dir = os.path.join(repo_root, "models", "GPT-SoVITS")
-sys.path.insert(0, gpt_sovits_dir)
-sys.path.insert(0, os.path.join(gpt_sovits_dir, "GPT_SoVITS"))
-
-from TTS_infer_pack.TTS import TTS_Config, TTS
+from sovits_paths import configure_pronunciation, load_sovits
+models = os.path.join(repo_root, "models")
+TTS_Config, TTS = load_sovits(models)
 
 t0 = time.time()
 print("[1] 正在初始化牧濑红莉栖纯正 GPT-SoVITS 模型...")
@@ -35,6 +33,7 @@ custom_config = {
         'cnhuhbert_base_path': os.path.join(repo_root, 'models', 'pretrained_models', 'chinese-hubert-base'),
     }
 }
+configure_pronunciation(models, custom_config["custom"]["bert_base_path"])
 cfg = TTS_Config(custom_config)
 tts = TTS(cfg)
 print(f"[1] 模型就绪! 耗时: {time.time()-t0:.2f}s")

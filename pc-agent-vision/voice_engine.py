@@ -33,12 +33,10 @@ except Exception:
 
 # 引入 GPT-SoVITS 环境
 repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-gpt_sovits_dir = os.path.join(repo_root, "models", "GPT-SoVITS")
-sys.path.insert(0, gpt_sovits_dir)
-sys.path.insert(0, os.path.join(gpt_sovits_dir, "GPT_SoVITS"))
+from sovits_paths import configure_pronunciation, load_sovits
 
 try:
-    from TTS_infer_pack.TTS import TTS_Config, TTS
+    TTS_Config, TTS = load_sovits(Path(repo_root) / "models")
     _HAS_GPT_SOVITS = True
 except Exception as e:
     print(f"[VoiceEngine 致命警报] 无法导入 GPT-SoVITS 依赖: {e}")
@@ -111,6 +109,7 @@ class VoiceEngine:
                     'cnhuhbert_base_path': self.cnhuhbert_base_path,
                 }
             }
+            configure_pronunciation(Path(repo_root) / "models", self.bert_base_path)
             cfg = TTS_Config(custom_config)
             self.tts = TTS(cfg)
             encoder_device = os.environ.get('KURISU_TTS_BERT_DEVICE', 'inherit')

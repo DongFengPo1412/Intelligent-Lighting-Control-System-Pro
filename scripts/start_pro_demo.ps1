@@ -36,7 +36,7 @@ try {
     Write-Host "=== Kurisu Pro One-Click Demo Launcher ===" -ForegroundColor Cyan
     Write-Host "Repo: $RepoRoot"
 
-    $aiCvPython = "C:\Users\Liu\anaconda3\envs\ai_cv_env\python.exe"
+    $aiCvPython = Join-Path $env:USERPROFILE "anaconda3\envs\ai_cv_env\python.exe"
     $pythonExe = if ($env:KURISU_PYTHON -and (Test-Path $env:KURISU_PYTHON)) {
         $env:KURISU_PYTHON
     } elseif ($env:CONDA_PREFIX -and (Test-Path (Join-Path $env:CONDA_PREFIX "python.exe"))) {
