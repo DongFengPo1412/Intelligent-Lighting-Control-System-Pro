@@ -9,6 +9,7 @@ import math
 import os
 import sys
 import time
+from uuid import uuid4
 
 from camera_adapter import CameraAdapter
 from canvas_stream import (
@@ -160,11 +161,37 @@ def run_interactive(transport: JetsonUartTransport):
                 # Direct raw pass-through
                 reply = transport.send_line(line, wait_reply=True)
                 print(f"[REPLY] {reply}")
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, EOFError):
             print("\nExiting...")
             break
         except Exception as e:
             print(f"[ERROR] {e}")
+
+
+def _open_session(transport, mode=None, *, diagnostic=False):
+    sid = uuid4().hex
+    request = json.loads(CommandBuilder.session_start(session_id=sid, mode_name=mode))
+    if diagnostic:
+        request["require_idle"] = True
+    reply = transport.send_line(json.dumps(request), wait_reply=True)
+    if (reply and reply.get("status") == "ok" and reply.get("active") is True
+            and reply.get("session_id") == sid):
+        if reply.get("mode_overridden"):
+            logger.warning("Manual display control remains active")
+        elif mode and reply.get("mode_executed") is not True:
+            _close_session(transport, sid)
+            return None
+        return sid
+    logger.error("Session not confirmed: %s", reply)
+    return None
+
+
+def _close_session(transport, sid):
+    result = transport.send_line(CommandBuilder.session(action="stop", session_id=sid), wait_reply=True)
+    if not result or result.get("status") != "ok" or result.get("active") is not False:
+        logger.error("Session stop not confirmed: %s", result)
+        return False
+    return True
 
 
 def run_canvas_demo(transport: JetsonUartTransport, pattern: str = "wave", protocol: str = "binary", fps: int = 12):
@@ -176,12 +203,9 @@ def run_canvas_demo(transport: JetsonUartTransport, pattern: str = "wave", proto
     matrix_sim = MatrixRainAnimation() if pattern == "matrix" else None
     fire_sim = FireSimulation() if pattern == "fire" else None
 
-    # Explicit session start with initial_seq=0
-    sess_reply = transport.send_line(
-        CommandBuilder.session(action="start", session_id="jetson_canvas", mode_name="canvas", initial_seq=0),
-        wait_reply=True
-    )
-    logger.info(f"Session started: {sess_reply}")
+    sid = _open_session(transport, "canvas")
+    if not sid:
+        return False
 
     start_time = time.time()
     last_heartbeat_time = time.time()
@@ -192,7 +216,10 @@ def run_canvas_demo(transport: JetsonUartTransport, pattern: str = "wave", proto
         while True:
             now = time.time()
             if now - last_heartbeat_time >= 3.0:
-                transport.send_line(CommandBuilder.session(action="heartbeat", session_id="jetson_canvas"))
+                ack = transport.send_line(CommandBuilder.session(action="heartbeat", session_id=sid), wait_reply=True)
+                if not ack or ack.get("status") != "ok" or ack.get("active") is not True:
+                    logger.error("Session heartbeat not confirmed")
+                    return False
                 last_heartbeat_time = now
 
             t_now = now - start_time
@@ -221,6 +248,7 @@ def run_canvas_demo(transport: JetsonUartTransport, pattern: str = "wave", proto
                         )
             else:
                 logger.warning("Frame delivery/commit failed")
+            if ok and frames_sent % 30 == 0:
                 elapsed = time.time() - start_time
                 actual_fps = frames_sent / max(0.001, elapsed)
                 logger.info(f"Canvas stream active: {frames_sent} frames sent ({actual_fps:.1f} FPS)")
@@ -233,8 +261,8 @@ def run_canvas_demo(transport: JetsonUartTransport, pattern: str = "wave", proto
         logger.info("\nCanvas demo stopped by user.")
     finally:
         logger.info("Stopping canvas session...")
-        transport.send_line(CommandBuilder.session(action="stop", session_id="jetson_canvas"), wait_reply=True)
-        streamer.clear()
+        stopped = _close_session(transport, sid)
+    return stopped
 
 
 def run_vision_demo(transport: JetsonUartTransport, config: dict, simulate: bool = False):
@@ -242,17 +270,20 @@ def run_vision_demo(transport: JetsonUartTransport, config: dict, simulate: bool
     camera = CameraAdapter(config.get("camera", {}), simulate=simulate)
     if not camera.open():
         logger.error("Failed to initialize camera adapter!")
-        return
+        camera.release()
+        return False
 
     mapper = VisionMapper(transport, config)
     logger.info("Starting Vision Demo. Press Ctrl+C to stop.")
 
-    # Start vision session
-    sess_reply = transport.send_line(
-        CommandBuilder.session(action="start", session_id="jetson_cam", mode_name="fingertip", initial_seq=0),
-        wait_reply=True,
-    )
-    logger.info(f"Vision session started: {sess_reply}")
+    try:
+        sid = _open_session(transport, "fingertip")
+    except BaseException:
+        camera.release()
+        raise
+    if not sid:
+        camera.release()
+        return False
 
     t0 = time.time()
     last_heartbeat_time = time.time()
@@ -260,7 +291,10 @@ def run_vision_demo(transport: JetsonUartTransport, config: dict, simulate: bool
         while True:
             now_wall = time.time()
             if now_wall - last_heartbeat_time >= 3.0:
-                transport.send_line(CommandBuilder.session(action="heartbeat", session_id="jetson_cam"))
+                ack = transport.send_line(CommandBuilder.session(action="heartbeat", session_id=sid), wait_reply=True)
+                if not ack or ack.get("status") != "ok" or ack.get("active") is not True:
+                    logger.error("Session heartbeat not confirmed")
+                    return False
                 last_heartbeat_time = now_wall
 
             ret, frame = camera.read_frame()
@@ -289,14 +323,33 @@ def run_vision_demo(transport: JetsonUartTransport, config: dict, simulate: bool
         logger.info("\nVision demo stopped by user.")
     finally:
         logger.info("Cleaning up vision session: releasing inputs and stopping session...")
-        mapper.handle_hand_frame(visible=False)
-        transport.send_line(CommandBuilder.release_input())
-        transport.send_line(CommandBuilder.session(action="stop", session_id="jetson_cam"), wait_reply=True)
-        camera.release()
+        try:
+            stopped = _close_session(transport, sid)
+        finally:
+            camera.release()
+    return stopped
 
 
 def run_self_tests(transport: JetsonUartTransport) -> bool:
-    """Executes automated diagnostic tests against the ESP32."""
+    """Own the diagnostic session and never reset someone else's frame sequence."""
+    if getattr(transport, "simulate", False) is True:
+        logger.error("Simulated UART has no device acknowledgements. Run unittest for offline checks.")
+        return False
+    status = transport.send_line(CommandBuilder.get_status(), wait_reply=True)
+    if not status or status.get("session_active") is not False:
+        logger.error("Cannot confirm idle UART session. Stop the active client or check firmware.")
+        return False
+    sid = _open_session(transport, diagnostic=True)
+    if not sid:
+        return False
+    try:
+        passed = _check_device(transport)
+    finally:
+        stopped = _close_session(transport, sid)
+    return passed and stopped
+
+
+def _check_device(transport):
     print("=" * 60)
     print("  Running ESP32-S3 Jetson UART Protocol Verification")
     print("=" * 60)
@@ -334,7 +387,11 @@ def run_self_tests(transport: JetsonUartTransport) -> bool:
 
     # 4. Mode switch
     r_mode = transport.send_line(CommandBuilder.mode(17), wait_reply=True)
-    check("Mode Switch (Mode 17 Kurisu)", r_mode is not None and r_mode.get("status") == "ok")
+    readback = transport.send_line(CommandBuilder.get_status(), wait_reply=True)
+    check("Mode Switch (Mode 17 Kurisu)",
+          bool(r_mode and r_mode.get("status") == "ok" and r_mode.get("executed") is True
+               and not r_mode.get("mode_overridden") and readback and readback.get("mode") == 17),
+          "manual override" if r_mode and r_mode.get("mode_overridden") else "")
 
     # 5. Brightness
     r_bri = transport.send_line(CommandBuilder.brightness(20), wait_reply=True)
@@ -423,11 +480,20 @@ def main():
 
     try:
         if args.command == "interactive" or not args.command:
-            run_interactive(transport)
+            stream = CanvasStreamer(transport)
+            if not stream.start(session_id=uuid4().hex):
+                sys.exit(1)
+            try:
+                run_interactive(transport)
+            finally:
+                if not stream.stop():
+                    sys.exit(1)
         elif args.command == "canvas":
-            run_canvas_demo(transport, pattern=args.pattern, protocol=args.protocol, fps=args.fps)
+            if not run_canvas_demo(transport, pattern=args.pattern, protocol=args.protocol, fps=args.fps):
+                sys.exit(1)
         elif args.command == "vision":
-            run_vision_demo(transport, config, simulate=args.simulate)
+            if not run_vision_demo(transport, config, simulate=args.simulate):
+                sys.exit(1)
         elif args.command == "test":
             ok = run_self_tests(transport)
             sys.exit(0 if ok else 1)

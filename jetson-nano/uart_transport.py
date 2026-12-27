@@ -33,7 +33,7 @@ class JetsonUartTransport:
 
         self.ser = None
         self.is_connected = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._running = False
         self._reader_thread = None
 
@@ -45,6 +45,8 @@ class JetsonUartTransport:
 
     def connect(self) -> bool:
         """Opens the serial port."""
+        if self.is_connected:
+            return True
         if self.simulate:
             logger.info("[UART] Running in SIMULATION mode (no physical serial port).")
             self.is_connected = True
@@ -62,6 +64,7 @@ class JetsonUartTransport:
                 parity=serial.PARITY_NONE,
                 stopbits=serial.STOPBITS_ONE,
                 timeout=self.timeout,
+                write_timeout=self.timeout,
                 xonxoff=False,
                 rtscts=False,
                 dsrdtr=False,
@@ -69,7 +72,7 @@ class JetsonUartTransport:
             self.is_connected = True
             self._running = True
             self._reader_thread = threading.Thread(
-                target=self._reader_loop, daemon=True, name="JetsonUartReader"
+                target=self._reader_loop, args=(self.ser,), daemon=True, name="JetsonUartReader"
             )
             self._reader_thread.start()
             logger.info(f"[UART] Connected to {self.port} at {self.baudrate} baud.")
@@ -81,190 +84,126 @@ class JetsonUartTransport:
 
     def close(self):
         """Closes the serial connection."""
-        self._running = False
-        if self.ser and self.ser.is_open:
-            try:
-                self.ser.close()
-            except Exception:
-                pass
-        self.is_connected = False
         with self._lock:
+            self._running = False
+            self.is_connected = False
             for ev in self._request_events.values():
                 ev.set()
             self._request_events.clear()
             self._pending_requests.clear()
-        logger.info("[UART] Connection closed.")
+            if self.ser and self.ser.is_open:
+                try:
+                    self.ser.close()
+                except Exception as exc:
+                    logger.warning("UART close failed: %s", exc)
 
     def _next_req_id(self) -> str:
         with self._lock:
             self._req_counter += 1
             return f"j_{int(time.time()*1000)%1000000}_{self._req_counter}"
 
+    def _exchange(self, payload, key, timeout, simulated):
+        with self._lock:
+            if not self.is_connected or not payload:
+                return None
+            if self.simulate:
+                return dict(status="ok", simulated=True, **simulated)
+            if key is not None:
+                if key in self._request_events:
+                    raise ValueError("Duplicate pending UART request")
+                waiter = threading.Event()
+                self._request_events[key] = waiter
+            try:
+                if self.ser.write(payload) != len(payload):
+                    raise OSError("Short UART write")
+                self.ser.flush()
+            except Exception as exc:
+                logger.error("UART write failed: %s", exc)
+                self.close()
+                return None
+        if key is None:
+            return {"status": "ok"}
+        try:
+            signaled = waiter.wait(timeout)
+        finally:
+            with self._lock:
+                reply = None
+                if self._request_events.get(key) is waiter:
+                    self._request_events.pop(key)
+                    reply = self._pending_requests.pop(key, None)
+        return reply if signaled else None
+
     def send_line(self, line: str, wait_reply: bool = False, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
-        """Sends a JSON line (automatically appends \n). If wait_reply is True, blocks until reply matches req_id."""
-        if not self.is_connected:
-            return None
-
         line = line.strip()
-        req_id = None
-        ev = None
-
+        key = None
         if wait_reply:
             try:
                 data = json.loads(line)
-                req_id = data.get("req_id")
-                if not req_id:
-                    req_id = self._next_req_id()
-                    data["req_id"] = req_id
-                    line = json.dumps(data)
-                ev = threading.Event()
-                with self._lock:
-                    self._request_events[req_id] = ev
-            except Exception:
-                pass
-
-        if self.simulate:
-            logger.debug(f"[SIM TX] {line}")
-            if wait_reply and req_id:
-                return {"status": "ok", "simulated": True, "req_id": req_id}
-            return {"status": "ok"}
-
-        raw = (line + "\n").encode("utf-8")
-        try:
-            with self._lock:
-                self.ser.write(raw)
-                self.ser.flush()
-        except Exception as e:
-            logger.error(f"[UART] TX error: {e}")
-            self.is_connected = False
-            return None
-
-        if wait_reply and ev:
-            signaled = ev.wait(timeout)
-            with self._lock:
-                self._request_events.pop(req_id, None)
-                reply = self._pending_requests.pop(req_id, None)
-            if not signaled or reply is None:
-                logger.warning(f"[UART] Request {req_id} timed out after {timeout}s")
-                return None
-            return reply
-
-        return {"status": "ok"}
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                key = data.get("req_id") or self._next_req_id()
+                data["req_id"] = key
+                line = json.dumps(data)
+        simulated = {"req_id": key}
+        if self.simulate and wait_reply and isinstance(data, dict) and data.get("cmd") == "session":
+            simulated.update(session_id=data.get("session_id"), active=data.get("action") != "stop",
+                             mode_executed="mode" in data)
+        return self._exchange((line + "\n").encode("utf-8"), key, timeout, simulated)
 
     def send_raw(self, raw_bytes: bytes) -> bool:
-        """Sends raw bytes (e.g. Binary Canvas Frame) directly without newline."""
-        if not self.is_connected or not raw_bytes:
-            return False
-
-        if self.simulate:
-            logger.debug(f"[SIM RAW TX] {len(raw_bytes)} bytes")
-            return True
-
-        try:
-            with self._lock:
-                self.ser.write(raw_bytes)
-                self.ser.flush()
-            return True
-        except Exception as e:
-            logger.error(f"[UART] Raw TX error: {e}")
-            self.is_connected = False
-            return False
+        return self._exchange(raw_bytes, None, 0, {}) is not None
 
     def send_raw_with_ack(
         self, raw_bytes: bytes, expected_frame_seq: int, timeout: float = 1.0
     ) -> Optional[Dict[str, Any]]:
-        """Sends raw binary frame and blocks until ESP32 acknowledges matching frame_id and commit status."""
-        if not self.is_connected or not raw_bytes:
-            return None
+        return self._exchange(raw_bytes, f"bin_{expected_frame_seq}", timeout, {
+            "type": "bin_frame", "frame_id": expected_frame_seq,
+            "committed": True, "received_bytes": max(0, len(raw_bytes) - 16),
+        })
 
-        key = f"bin_{expected_frame_seq}"
-        ev = threading.Event()
-        with self._lock:
-            self._request_events[key] = ev
-
-        if self.simulate:
-            logger.debug(f"[SIM RAW TX+ACK] {len(raw_bytes)} bytes, seq={expected_frame_seq}")
-            with self._lock:
-                self._request_events.pop(key, None)
-            return {
-                "status": "ok",
-                "type": "bin_frame",
-                "frame_id": expected_frame_seq,
-                "committed": True,
-                "received_bytes": max(0, len(raw_bytes) - 16),
-                "simulated": True,
-            }
-
+    def _reader_loop(self, port=None):
+        port = port or self.ser
         try:
+            self._receive(port)
+        except Exception as exc:
+            if self._running:
+                logger.warning("UART RX error: %s", exc)
+        finally:
             with self._lock:
-                self.ser.write(raw_bytes)
-                self.ser.flush()
-        except Exception as e:
-            logger.error(f"[UART] Raw TX error: {e}")
-            with self._lock:
-                self._request_events.pop(key, None)
-            self.is_connected = False
-            return None
+                if port is self.ser:
+                    self.close()
 
-        signaled = ev.wait(timeout)
-        with self._lock:
-            self._request_events.pop(key, None)
-            reply = self._pending_requests.pop(key, None)
-
-        if not signaled or reply is None:
-            logger.warning(
-                f"[UART] Binary frame {expected_frame_seq} timed out waiting for ACK after {timeout}s"
-            )
-            return None
-
-        return reply
-
-    def _reader_loop(self):
+    def _receive(self, port):
         """Background thread reading lines from ESP32."""
         buffer = bytearray()
-        while self._running and self.ser and self.ser.is_open:
-            try:
-                chunk = self.ser.read(self.ser.in_waiting or 1)
-                if not chunk:
-                    continue
-                for b in chunk:
-                    if b in (ord("\n"), ord("\r")):
-                        if len(buffer) > 0:
-                            line_str = buffer.decode("utf-8", errors="replace").strip()
-                            buffer.clear()
-                            if line_str:
-                                self._dispatch_line(line_str)
-                    else:
-                        buffer.append(b)
-                        if len(buffer) > 4096:
-                            buffer.clear()
-            except Exception as e:
-                if self._running:
-                    logger.warning(f"[UART] RX exception: {e}")
-                break
+        while self._running and port is self.ser and port and port.is_open:
+            chunk = port.read(port.in_waiting or 1)
+            if port is not self.ser:
+                return
+            for byte in chunk:
+                if byte in (10, 13):
+                    if buffer:
+                        self._dispatch_line(buffer.decode("utf-8", errors="replace").strip())
+                        buffer.clear()
+                elif len(buffer) < 4096:
+                    buffer.append(byte)
+                else:
+                    buffer.clear()
 
     def _dispatch_line(self, line: str):
         logger.debug(f"[UART RX] {line}")
         try:
             parsed = json.loads(line)
             if isinstance(parsed, dict):
-                req_id = parsed.get("req_id")
-                if req_id and req_id in self._request_events:
-                    with self._lock:
-                        self._pending_requests[req_id] = parsed
-                        ev = self._request_events.get(req_id)
-                        if ev:
-                            ev.set()
-
-                # Match binary frame ACKs: type == "bin_frame" and "frame_id"
+                key = parsed.get("req_id")
                 if parsed.get("type") == "bin_frame" and "frame_id" in parsed:
-                    bin_key = f"bin_{parsed.get('frame_id')}"
-                    if bin_key in self._request_events:
-                        with self._lock:
-                            self._pending_requests[bin_key] = parsed
-                            ev = self._request_events.get(bin_key)
-                            if ev:
-                                ev.set()
+                    key = f"bin_{parsed['frame_id']}"
+                with self._lock:
+                    waiter = self._request_events.get(key)
+                    if waiter:
+                        self._pending_requests[key] = parsed
+                        waiter.set()
 
                 if self.on_frame_received:
                     self.on_frame_received(parsed)
@@ -274,5 +213,3 @@ class JetsonUartTransport:
 
 # Friendly alias for handoff docs and concise scripts
 UartTransport = JetsonUartTransport
-
-

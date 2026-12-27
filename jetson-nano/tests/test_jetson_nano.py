@@ -112,6 +112,74 @@ class TestVisionMapper(unittest.TestCase):
         self.assertEqual(self.mapper.last_arcade_keys, 0)
 
 
+class TestBoundaries(unittest.TestCase):
+    def test_discrete_key_loss_and_repress(self):
+        from unittest.mock import Mock
+        tx = Mock()
+        m = VisionMapper(tx, {"gesture_mappings": {"fist": {"action": "arcade_key", "key": "a"}}})
+        m.handle_gesture("fist")
+        m.handle_hand_frame(False, mode="arcade")
+        self.assertEqual(m.last_arcade_keys, 0)
+        self.assertEqual(json.loads(tx.send_line.call_args[0][0])["cmd"], "release_input")
+        m.handle_gesture("fist")
+        self.assertNotEqual(m.last_arcade_keys, 0)
+        m.handle_hand_frame(True, mode="sandbox")
+        self.assertEqual(m.last_arcade_keys, 0)
+
+    def test_chunks_cover_every_byte(self):
+        from canvas_stream import CanvasStreamer
+        from unittest.mock import Mock
+        tx = Mock()
+        tx.send_line.return_value = {"status": "ok", "committed": True}
+        source = [(i, 255-i, 35) for i in range(256)]
+        st = CanvasStreamer(tx)
+        for count in range(2, 17):
+            tx.reset_mock()
+            self.assertTrue(st.send_chunked_frame(source, count))
+            parts = [json.loads(call[0][0]) for call in tx.send_line.call_args_list]
+            self.assertEqual(len(parts), count)
+            received = bytearray()
+            for index, part in enumerate(parts):
+                self.assertEqual(part["offset"], len(received))
+                self.assertEqual(part["commit"], index == count - 1)
+                received.extend(bytes.fromhex(part["hex"]))
+            self.assertEqual(bytes(received), b"".join(map(bytes, source)))
+        for n in (0, 1, -1, 17, 2.5):
+            with self.assertRaises(ValueError):
+                st.send_chunked_frame(source, n)
+
+    def test_demos_require_start_confirmation(self):
+        import main
+        from unittest.mock import Mock, patch
+        for reply in (None, {"status": "error"}, {"status": "ok", "active": True}):
+            transport = Mock()
+            transport.send_line.return_value = reply
+            self.assertFalse(main.run_canvas_demo(transport))
+            transport.send_raw_with_ack.assert_not_called()
+            with patch.object(main, "CameraAdapter") as camera:
+                self.assertFalse(main.run_vision_demo(transport, {}, True))
+                camera.return_value.read_frame.assert_not_called()
+                camera.return_value.release.assert_called_once()
+
+    def test_uart_cleanup(self):
+        from unittest.mock import Mock
+        tr = JetsonUartTransport(simulate=True)
+        tr.connect()
+        for _ in range(3000):
+            tr.send_line('{"cmd":"ping"}', wait_reply=True)
+        self.assertFalse(tr._request_events)
+        tr.simulate = False
+        tr.ser = Mock()
+        tr.ser.write.return_value = 1
+        self.assertIsNone(tr.send_line('{"cmd":"ping"}', wait_reply=True))
+        self.assertFalse(tr._request_events)
+        self.assertFalse(tr.is_connected)
+        tr.is_connected = tr._running = True
+        tr.ser.read.side_effect = OSError("disconnected")
+        tr._reader_loop()
+        self.assertFalse(tr._running or tr.is_connected)
+
+
 class TestCanvasStreamerAck(unittest.TestCase):
     def test_uart_transport_alias(self):
         from uart_transport import UartTransport, JetsonUartTransport
@@ -264,7 +332,7 @@ class TestCanvasStreamerAck(unittest.TestCase):
             def send_line(self, cmd, wait_reply=True, timeout=1.0):
                 nonlocal call_count
                 if '"cmd": "session"' in cmd and '"action": "start"' in cmd:
-                    return {"status": "ok", "active": True}
+                    return {"status": "ok", "active": True, "session_id": json.loads(cmd)["session_id"]}
                 if '"action": "heartbeat"' in cmd or '"action": "ping"' in cmd:
                     call_count += 1
                     return {"status": "error", "error": "session_expired", "active": False}

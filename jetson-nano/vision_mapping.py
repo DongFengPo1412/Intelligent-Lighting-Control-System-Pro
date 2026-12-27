@@ -33,6 +33,8 @@ class VisionMapper:
             return
 
         action = rule.get("action")
+        if action != "arcade_key":
+            self._release_keys()
         if action == "mode":
             mode_val = rule.get("value", 1)
             logger.info(f"[VisionMapper] Gesture '{gesture_name}' -> Set Mode {mode_val}")
@@ -52,6 +54,12 @@ class VisionMapper:
             self.last_arcade_keys = mask
             self.transport.send_line(CommandBuilder.arcade_input(mask, pressed))
 
+    def _release_keys(self):
+        if self.last_arcade_keys:
+            self.last_arcade_keys = 0
+            self.transport.send_line(CommandBuilder.arcade_input(0, 0))
+            self.transport.send_line(CommandBuilder.release_input())
+
     def handle_hand_frame(
         self,
         visible: bool,
@@ -65,6 +73,8 @@ class VisionMapper:
         If hand disappears, immediately sends key release to avoid stuck game inputs.
         """
         if visible:
+            if mode != "arcade":
+                self._release_keys()
             self.last_hand_visible = True
             if mode == "fingertip":
                 self.transport.send_line(CommandBuilder.track(x, y, visible=True, conf=1.0))
@@ -91,14 +101,14 @@ class VisionMapper:
                 self.transport.send_line(CommandBuilder.arcade_input(down, pressed))
         else:
             # Hand disappeared!
-            if self.last_hand_visible:
+            if self.last_hand_visible or self.last_arcade_keys:
                 logger.info("[VisionMapper] Hand lost: releasing all inputs and fingertip focus.")
                 self.last_hand_visible = False
                 if mode == "fingertip":
                     self.transport.send_line(CommandBuilder.track(0.5, 0.5, visible=False, conf=0.0))
                 elif mode == "sandbox":
                     self.transport.send_line(CommandBuilder.hand(0.5, 0.5, 0.0, pinch=False, visible=False))
-                elif mode == "arcade":
+                if self.last_arcade_keys:
                     self.last_arcade_keys = 0
                     self.transport.send_line(CommandBuilder.arcade_input(0, 0))
                 # Global safety release

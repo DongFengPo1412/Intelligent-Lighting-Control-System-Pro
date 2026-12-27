@@ -1,13 +1,6 @@
-# Jetson Nano 与 ESP32-S3 全视觉互通开发指引
+# Jetson Nano 与 ESP32-S3 串口交互
 
-本工程为运行在 **Jetson Nano (Linux Ubuntu 18.04 / 20.04)** 上的独立 Python 交互套件。  
-通过 GPIO 硬件串口（UART1）与 ESP32-S3 灯板主控进行全双工通信，支持：
-1. **基础控制**：灯效模式切换、亮度调节、板载指示灯、状态查询。
-2. **手势与指尖追踪**：实时指尖归一化坐标、可见性、置信度，驱动模式 26 指尖光点跟随。
-3. **捏合与 3D 交互**：相对深度 `z`、捏合手势 `pinch`，驱动模式 27 光球抓取与波纹渲染。
-4. **桌宠与表情联动**：人脸存在、视线偏角、疲劳检测、微笑放烟花联动模式 17 牧濑红莉栖桌宠。
-5. **街机体感游戏**：手势控制正式 100 合 1 街机（#033 贪吃蛇、#041 俄罗斯方块等），具备**离手自动释键**安全机制。
-6. **16×16 通用像素画布**：组员在 Jetson Linux 上用 Python 生成的任意新灯效动画，直接通过串口推送到模式 29 显示，**无需重新烧录 ESP32**！
+本目录提供 Python 串口客户端、16×16 画布发送器和手势映射接口。串口使用与当前客户端配套的 ESP32-S3 固件。`vision --simulate` 生成模拟指尖轨迹。真实相机入口提供采集与模型接入位置，接入自己的检测器后可将手势、深度或人脸信号传给 `VisionMapper`。
 
 ---
 
@@ -43,9 +36,9 @@ sudo systemctl disable nvgetty
 修改完成后请**注销并重新登录**（或重启 Jetson）。
 
 ### 2. Python 依赖
-仅依赖标准库及 `pyserial`（若需要运行摄像头，安装 `opencv-python`）：
+从压缩包所在位置运行 `unzip jetson-nano.zip`，进入 `jetson-nano` 目录。真实串口需要 pyserial。使用摄像头时还需要适用于该平台的 OpenCV。
 ```bash
-pip3 install pyserial
+python3 -m pip install pyserial
 # 可选（如果有物理摄像头）：
 # sudo apt-get install python3-opencv
 ```
@@ -54,7 +47,7 @@ pip3 install pyserial
 
 ## 三、 使用模式
 
-所有功能均通过统一命令行入口 `main.py` 调用。
+全局参数放在子命令之前，例如 `python3 main.py --port /dev/ttyTHS1 interactive`。交互控制台与演示在会话获确认后运行。退出时只结束本次会话。带编号的停止和心跳须与活动编号一致，旧客户端省略编号的命令保留原语义。
 
 ### 1. 交互式调试控制台 (Interactive)
 ```bash
@@ -75,7 +68,7 @@ python3 main.py interactive
 ### 2. 动态像素动画演示 (Canvas Demo)
 在 Jetson 上实时生成 16×16 动画并推送到 ESP32（模式 29）：
 ```bash
-# 运行高帧率平滑色彩波浪动画 (默认二进制协议，约 12-15 FPS)
+# 运行波浪动画，默认按 12 FPS 调度二进制帧
 python3 main.py canvas --pattern wave --protocol binary
 
 # 运行经典绿黑代码雨 (Matrix Rain)
@@ -88,9 +81,9 @@ python3 main.py canvas --pattern fire --protocol binary
 python3 main.py canvas --pattern ball --protocol binary
 ```
 
-### 3. 视觉识别与手势交互 (Vision Demo)
+### 3. 模拟指尖轨迹 (Vision Demo)
 ```bash
-# 启动视觉识别演示 (若无物理摄像头，加上 --simulate 即可体验平滑模拟体感)
+# 模拟摄像头输入，保留真实串口
 python3 main.py vision --simulate
 ```
 
@@ -98,7 +91,10 @@ python3 main.py vision --simulate
 ```bash
 python3 main.py test
 ```
-自动逐项验证：PingPong、Status、Capabilities、Mode 17 切换、指尖追踪、手势捏合、桌宠上下文、按键安全释放、单像素点亮、两分块 CRC 校验重组、高速二进制整帧提交等 12 项指标。
+自检先查询 `session_active`，只在空闲时新建诊断会话，完成后关闭。它会发送实际模式、亮度、视觉和画布命令。模式 17 要求执行回执和读回一致，人工优先时报告该项未通过。旧固件若未返回会话状态，请先核对版本。
+
+`python3 -m unittest discover -s tests -v` 在本机测试协议和客户端逻辑。`--simulate-uart` 仅供检查命令流程，不能提供板端回执。`--simulate-uart test` 会明确退出。画布按 768 字节发送，JSON 分块接受 2 至 16 块，默认 2 块。`committed` 表示已提交，`displayed` 才表示回执确认显示。
+
 
 ---
 
@@ -110,7 +106,7 @@ python3 main.py test
 打开 [`vision_mapping.py`](vision_mapping.py)，在 `handle_hand_frame` 或 `handle_gesture` 中接入你的模型推理输出：
 ```python
 # 示例：检测到右手食指在 (x, y)
-mapper.handle_hand_frame(visible=True, x=norm_x, y=norm_y, pinch=is_pinched, mode="fingertip")
+mapper.handle_hand_frame(visible=True, x=0.5, y=0.5, mode="fingertip")
 
 # 示例：手移出画面或丢失，只需传入 visible=False，系统会自动触发按键安全释放：
 mapper.handle_hand_frame(visible=False, mode="arcade")
@@ -123,12 +119,15 @@ from canvas_stream import CanvasStreamer
 from uart_transport import JetsonUartTransport
 
 transport = JetsonUartTransport(port="/dev/ttyTHS1")
-transport.connect()
 streamer = CanvasStreamer(transport)
-
-# colors 为长度 256 的列表，每个元素为 (R, G, B) 元组 (0-255)
-colors = [(255, 0, 0)] * 256  # 全红
-streamer.send_binary_frame(colors, auto_mode=True)
+try:
+    if not streamer.start(mode_name="canvas"):
+        raise RuntimeError("Canvas session not confirmed")
+    if not streamer.send_binary_frame([(255, 0, 0)] * 256):
+        raise RuntimeError("Canvas frame not committed")
+    print("Displayed:", streamer.is_displayed)
+finally:
+    if streamer.session_id:
+        streamer.stop()
+    transport.close()
 ```
-无论是文字跑马灯、天气图表、雷达扫描还是音频频谱，全部在 Python 侧计算完成并直接在 ESP32 上显示，**彻底摆脱嵌入式 C++ 重新编译与烧录**！
-

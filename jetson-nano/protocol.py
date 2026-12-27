@@ -130,13 +130,15 @@ class CommandBuilder:
     @staticmethod
     def session(
         action: str = "start",
-        session_id: str = "jetson_sess",
+        session_id: Optional[str] = None,
         mode_name: Optional[str] = None,
         initial_seq: int = 0,
         take_control: bool = False,
         req_id: Optional[str] = None,
     ) -> str:
-        cmd = {"cmd": "session", "action": action, "session_id": session_id}
+        cmd = {"cmd": "session", "action": action}
+        if session_id is not None:
+            cmd["session_id"] = session_id
         if action in ("start", "resume"):
             cmd["initial_seq"] = int(initial_seq)
             if take_control:

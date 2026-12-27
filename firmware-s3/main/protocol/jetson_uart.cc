@@ -253,9 +253,7 @@ void JetsonUart::ClearSession() {
 }
 
 void JetsonUart::StartSession(const char* session_id, uint16_t initial_seq) {
-    if (session_id && session_id[0] != '\0') {
-        SetSession(session_id);
-    }
+    SetSession(session_id);
     session_state_ = SessionState::ACTIVE;
     session_start_ms_ = get_current_millis();
     last_session_ping_ms_ = session_start_ms_;
@@ -353,6 +351,21 @@ void JetsonUart::ProcessBinaryFrame(const canvas::BinaryHeader& header, const ui
     cJSON_Delete(resp);
 }
 
+// Use the same set of directly selectable modes as the display manager.
+static int DirectMode(const cJSON* value, bool allow_name) {
+    if (cJSON_IsNumber(value) && value->valuedouble == value->valueint &&
+        IsDirectDisplayMode(value->valueint)) {
+        return value->valueint;
+    }
+    if (!allow_name || !cJSON_IsString(value)) return -1;
+    const char* name = value->valuestring;
+    if (!strcasecmp(name, "fingertip") || !strcasecmp(name, "track")) return 26;
+    if (!strcasecmp(name, "sandbox") || !strcasecmp(name, "hand")) return 27;
+    if (!strcasecmp(name, "canvas") || !strcasecmp(name, "pixel")) return 29;
+    if (!strcasecmp(name, "pet") || !strcasecmp(name, "kurisu")) return 17;
+    return -1;
+}
+
 void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_reply_size) {
     if (!line || !out_reply || out_reply_size == 0) return;
     out_reply[0] = '\0';
@@ -418,6 +431,7 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
             cJSON_AddNumberToObject(resp, "arcade_active", arcade::ArcadeManager::GetInstance().IsActive() ? 1 : 0);
             cJSON_AddNumberToObject(resp, "arcade_game_id", arcade::ArcadeManager::GetInstance().GetCurrentGameId());
             cJSON_AddBoolToObject(resp, "canvas_active", dm.GetMode() == DisplayMode::PIXEL_CANVAS);
+            cJSON_AddBoolToObject(resp, "session_active", ju.IsSessionActive());
             cJSON_AddNumberToObject(resp, "held_keys", ju.held_keys_);
             cJSON_AddNumberToObject(resp, "canvas_frames", canvas::CanvasAssembler::GetInstance().GetCommittedFrames());
             if (ju.session_id_[0] != '\0') {
@@ -503,48 +517,40 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
             const char* sid = (sid_item && cJSON_IsString(sid_item)) ? sid_item->valuestring : "";
 
             cJSON* resp = cJSON_CreateObject();
-            if (!strcasecmp(act, "start") || !strcasecmp(act, "resume")) {
-                uint16_t initial_seq = 0;
-                cJSON* seq_item = cJSON_GetObjectItemCaseSensitive(root, "initial_seq");
-                if (!seq_item) seq_item = cJSON_GetObjectItemCaseSensitive(root, "seq");
-                if (seq_item && cJSON_IsNumber(seq_item)) {
-                    initial_seq = (uint16_t)seq_item->valueint;
-                }
-                GetInstance().StartSession(sid, initial_seq);
-
+            const bool starting = !strcasecmp(act, "start") || !strcasecmp(act, "resume");
+            const cJSON* mode_item = cJSON_GetObjectItemCaseSensitive(root, "mode");
+            const int mode = DirectMode(mode_item, true);
+            cJSON* seq_item = cJSON_GetObjectItemCaseSensitive(root, "initial_seq");
+            if (!seq_item) seq_item = cJSON_GetObjectItemCaseSensitive(root, "seq");
+            const bool bad_seq = seq_item && (!cJSON_IsNumber(seq_item) ||
+                seq_item->valuedouble != seq_item->valueint ||
+                seq_item->valueint < 0 || seq_item->valueint > 65535);
+            // Older commands can omit a target. An explicit ID must match.
+            if (sid_item && (!*sid || strlen(sid) >= sizeof(GetInstance().session_id_) ||
+                             (!starting && strcmp(sid, GetInstance().GetSessionId())))) {
+                cJSON_AddStringToObject(resp, "status", "error");
+                cJSON_AddStringToObject(resp, "error", "invalid_session_id");
+            } else if (starting && ((mode_item && mode < 0) || bad_seq)) {
+                cJSON_AddStringToObject(resp, "status", "error");
+                cJSON_AddStringToObject(resp, "error", bad_seq ? "invalid_sequence" : "invalid_mode");
+                cJSON_AddBoolToObject(resp, "mode_executed", false);
+            } else if (starting && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "require_idle")) &&
+                       GetInstance().IsSessionActive()) {
+                cJSON_AddStringToObject(resp, "status", "error");
+                cJSON_AddStringToObject(resp, "error", "session_busy");
+            } else if (starting) {
+                GetInstance().StartSession(sid, seq_item ? static_cast<uint16_t>(seq_item->valueint) : 0);
                 DisplayManager& dm = DisplayManager::GetInstance();
-                bool manual_active = dm.IsManualOverrideActive();
-                // Human user control priority: Jetson UART cannot unilaterally clear manual override.
-                // If human user set manual mode on App/Web, manual_override remains protected.
-                cJSON* mode_item = cJSON_GetObjectItemCaseSensitive(root, "mode");
-                bool mode_executed = false;
-                if (mode_item) {
-                    if (manual_active) {
-                        mode_executed = false;
-                    } else {
-                        mode_executed = true;
-                        if (cJSON_IsNumber(mode_item)) {
-                            dm.SetMode((uint8_t)mode_item->valueint);
-                        } else if (cJSON_IsString(mode_item)) {
-                            const char* m = mode_item->valuestring;
-                            if (!strcasecmp(m, "fingertip") || !strcasecmp(m, "track")) {
-                                dm.SetMode(26);
-                            } else if (!strcasecmp(m, "sandbox") || !strcasecmp(m, "hand")) {
-                                dm.SetMode(27);
-                            } else if (!strcasecmp(m, "canvas") || !strcasecmp(m, "pixel")) {
-                                dm.SetMode(29);
-                            } else if (!strcasecmp(m, "pet") || !strcasecmp(m, "kurisu")) {
-                                dm.SetMode(17);
-                            }
-                        }
-                    }
-                }
+                const bool manual_active = dm.IsManualOverrideActive();
+                if (mode_item && !manual_active) dm.SetMode(mode);
                 cJSON_AddStringToObject(resp, "status", "ok");
                 cJSON_AddBoolToObject(resp, "active", true);
                 cJSON_AddStringToObject(resp, "session_id", GetInstance().session_id_);
-                cJSON_AddBoolToObject(resp, "mode_overridden", dm.IsManualOverrideActive());
+                cJSON_AddBoolToObject(resp, "mode_overridden", manual_active);
                 if (mode_item) {
-                    cJSON_AddBoolToObject(resp, "mode_executed", mode_executed);
+                    const int current = static_cast<int>(dm.GetMode());
+                    cJSON_AddNumberToObject(resp, "current_mode", current);
+                    cJSON_AddBoolToObject(resp, "mode_executed", !manual_active && current == mode);
                 }
             } else if (!strcasecmp(act, "stop")) {
                 GetInstance().StopSession();
@@ -579,12 +585,12 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
             cJSON* val_item = cJSON_GetObjectItemCaseSensitive(root, "val");
             if (!val_item) val_item = cJSON_GetObjectItemCaseSensitive(root, "mode");
             cJSON* resp = cJSON_CreateObject();
-            if (!val_item || !cJSON_IsNumber(val_item)) {
+            const int m = DirectMode(val_item, false);
+            if (m < 0) {
                 cJSON_AddStringToObject(resp, "status", "error");
-                cJSON_AddStringToObject(resp, "error", "missing_mode");
+                cJSON_AddStringToObject(resp, "error", val_item ? "invalid_mode" : "missing_mode");
                 cJSON_AddBoolToObject(resp, "executed", false);
             } else {
-                int m = val_item->valueint;
                 DisplayManager& dm = DisplayManager::GetInstance();
                 bool overridden = dm.IsManualOverrideActive();
                 if (overridden) {
@@ -597,9 +603,10 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
                     dm.SetMode(m);
                     // Crucial: Jetson autonomous mode change does NOT trigger manual override
                     cJSON_AddStringToObject(resp, "status", "ok");
-                    cJSON_AddBoolToObject(resp, "executed", true);
+                    const int current = static_cast<int>(dm.GetMode());
+                    cJSON_AddBoolToObject(resp, "executed", current == m);
                     cJSON_AddBoolToObject(resp, "mode_overridden", false);
-                    cJSON_AddNumberToObject(resp, "mode", m);
+                    cJSON_AddNumberToObject(resp, "mode", current);
                 }
             }
             append_req_id(resp);

@@ -1,7 +1,6 @@
-# Intelligent Lighting Control System Pro — Jetson Nano 组员交接指南 (v2.3.1)
+# Jetson Nano 组员交接指南
 
-本指南专门面向负责 **Jetson Nano Linux 视觉计算上位机** 开发的组员。  
-ESP32-S3 端底层固件已完成编译、验证与功能冻结。您只需要基于我们提供的独立轻量开发包 `jetson-nano.zip`，即可在 Linux 环境下完成全速 16×16 全彩画面推流与 AI 视觉模型对接，**无需编译或烧录 ESP32**。
+本文沿用 v2.3.1 的接线和分工。以下命令对应当前 [客户端](../jetson-nano/README_ZH.md) 和配套固件，使用 [交付包](../jetson-nano.zip) 时从空目录解压。旧固件若未返回 `session_active`，设备自检将无法确认空闲状态。
 
 ---
 
@@ -29,12 +28,11 @@ Jetson Nano J41 40-Pin 接线端子采用 3.3V TTL 电平，请使用 3 根母�
 jetson-nano/
 ├── config.json              # 默认配置文件（串口波特率、摄像头参数、手势映射）
 ├── protocol.py              # 通信协议序列化库（含二进制包打包与 CRC16）
-├── uart_transport.py        # 健壮的后台异步串口通信驱动（自动线程、ACK匹配）
-├── canvas_stream.py         # 16×16 全彩画布推流器（支持单包 768 字节满速推流）
+├── uart_transport.py        # 串口读线程及 ACK 匹配
+├── canvas_stream.py         # 16×16 全彩画布推流器（支持 768 字节 RGB 负载）
 ├── camera_adapter.py        # 摄像头接入适配层（支持 CSI / USB 摄像头）
-├── vision_mapping.py        # 视觉坐标/手势事件映射器（内置防抖、边沿触发与释键看门狗）
+├── vision_mapping.py        # 视觉坐标/手势事件映射器（按键边沿检测与离手释放）
 ├── main.py                  # 统一命令行交互与演示入口
-├── requirements.txt         # 核心 Python 依赖 (pyserial)
 ├── README_ZH.md             # 快速参考说明
 └── tests/
     └── test_jetson_nano.py  # 客户端自测试套件
@@ -43,7 +41,7 @@ jetson-nano/
 ### 快速初始化环境：
 ```bash
 # 1. 解压交付包
-unzip jetson-nano.zip -d jetson-nano
+unzip jetson-nano.zip
 cd jetson-nano
 
 # 2. 创建 Python 虚拟环境
@@ -51,7 +49,7 @@ python3 -m venv venv
 source venv/bin/activate
 
 # 3. 安装依赖
-pip3 install -r requirements.txt
+python3 -m pip install pyserial
 ```
 
 ---
@@ -62,11 +60,11 @@ pip3 install -r requirements.txt
 ```bash
 python3 -m unittest discover -s tests -v
 ```
-若全部显示 `OK`，说明本地协议库与算法发生器完全正常。
+此步骤检查本地客户端。串口空闲时可执行 `python3 main.py --port /dev/ttyTHS1 test` 核对 12 项设备响应。全局参数放在子命令之前。
 
 ### 2. 交互式命令行控制台
 ```bash
-python3 main.py interactive --port /dev/ttyTHS1
+python3 main.py --port /dev/ttyTHS1 interactive
 ```
 进入控制台后可直接输入指令：
 - `ping`：验证双向串口连通性（返回 `{"status":"ok","pong":true}`）。
@@ -77,38 +75,24 @@ python3 main.py interactive --port /dev/ttyTHS1
 ### 3. 运行 16×16 全彩自由画布推流演示
 ```bash
 # 运行极速二进制色彩波纹动画 (12 FPS)
-python3 main.py canvas --pattern wave --protocol binary --fps 12 --port /dev/ttyTHS1
+python3 main.py --port /dev/ttyTHS1 canvas --pattern wave --protocol binary --fps 12
 
 # 运行黑客帝国数字雨动画
-python3 main.py canvas --pattern matrix --protocol binary --fps 12 --port /dev/ttyTHS1
+python3 main.py --port /dev/ttyTHS1 canvas --pattern matrix --protocol binary --fps 12
 
 # 运行壁炉火焰模拟
-python3 main.py canvas --pattern fire --protocol binary --fps 12 --port /dev/ttyTHS1
+python3 main.py --port /dev/ttyTHS1 canvas --pattern fire --protocol binary --fps 12
 ```
 
 ---
 
 ## 四、组员 AI 视觉算法模型接入位置
 
-在 `main.py` 的 `run_vision_demo` 函数中，我们已经封装好了会话维持、心跳守护与看门狗：
+`python3 main.py vision --simulate` 生成指尖轨迹，仍通过实际串口发送。`run_vision_demo` 的相机分支预留了推理位置。将自身模型的归一化坐标交给现有 `mapper`，在离手时传入 `visible=False`。
 
 ```python
-# main.py (第 260 行左右)
-while True:
-    ret, frame = camera.read_frame()
-    if not ret:
-        time.sleep(0.03)
-        continue
-
-    # ==============================================================
-    # 组员接入真实 AI 模型区域 (MediaPipe / TensorRT / YOLO / OpenCV)
-    # ==============================================================
-    # 示例: 
-    # 1. landmarks = my_hand_detector.process(frame)
-    # 2. x, y = landmarks.wrist.x, landmarks.wrist.y
-    # 3. is_pinch = landmarks.is_pinching()
-    # 4. 直接调用我们提供的映射器即可驱动 ESP32:
-    mapper.handle_hand_frame(visible=True, x=x, y=y, pinch=is_pinch, mode="fingertip")
+# 在已获得检测结果的循环中调用
+mapper.handle_hand_frame(visible=visible, x=x, y=y, pinch=is_pinch, mode="fingertip")
 ```
 
 ---
@@ -120,5 +104,5 @@ while True:
 | `PermissionError: [Errno 13] Permission denied: '/dev/ttyTHS1'` | Linux 用户未加入 `dialout` 用户组 | 执行 `sudo usermod -aG dialout $USER` 并注销重登。 |
 | 发送指令后超时无响应 (`timeout`) | 1. 杜邦线未接对；<br>2. 双方未共地；<br>3. 端口占用。 | 检查 Pin 8 (TX) 接 ESP32 GPIO 8 (RX)，Pin 10 (RX) 接 ESP32 GPIO 9 (TX)，并确保 GND 紧密相连。 |
 | 动画正常推送但屏幕显示用户模式 (`displayed: false`) | 手机 App 或 PC 端正在手动操作控制灯板 | 手机 App 释放控制或切回普通灯效后，Jetson 画面将自动恢复呈现。 |
-| 运行程序报错 `Failed to open hardware camera` | 未插入摄像头或相机索引错误 | 若无实体摄像头需体验功能，请在命令行追加 `--simulate` 参数。 |
+| 运行程序报错 `Failed to open hardware camera` | 未插入摄像头或相机索引错误 | 若无实体摄像头需体验功能，请使用 `python3 main.py vision --simulate`。 |
 

@@ -69,7 +69,9 @@ class CanvasStreamer:
             if hasattr(self.transport, "connect"):
                 self.transport.connect()
 
-        self.reset_sequence(initial_seq)
+        if not session_id or heartbeat_interval <= 0 or timeout <= 0:
+            raise ValueError("Expected a named session and positive heartbeat timings")
+        self._cancel_heartbeat()
         cmd = CommandBuilder.session_start(
             session_id=session_id,
             initial_seq=initial_seq,
@@ -77,25 +79,22 @@ class CanvasStreamer:
             take_control=take_control,
         )
         reply = self.transport.send_line(cmd, wait_reply=True, timeout=timeout)
-        if not reply or reply.get("status") != "ok" or not reply.get("active"):
+        if (not reply or reply.get("status") != "ok" or reply.get("active") is not True
+                or reply.get("session_id") != session_id):
             logger.error(f"[CanvasStreamer] Session start failed. Reply: {reply}")
             self.session_active = False
             return False
 
+        self.reset_sequence(initial_seq)
         self.session_id = session_id
         self.session_active = True
         self.heartbeat_alive = True
         self.last_heartbeat_time = time.time()
 
-        # Stop any existing heartbeat thread
-        self._stop_heartbeat.set()
-        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
-            self._heartbeat_thread.join(timeout=1.0)
-
-        self._stop_heartbeat.clear()
+        self._stop_heartbeat = threading.Event()
         self._heartbeat_thread = threading.Thread(
             target=self._heartbeat_worker,
-            args=(heartbeat_interval, timeout),
+            args=(heartbeat_interval, timeout, self._stop_heartbeat, session_id),
             daemon=True,
             name="CanvasHeartbeatWorker",
         )
@@ -103,34 +102,35 @@ class CanvasStreamer:
         logger.info(f"[CanvasStreamer] Session '{session_id}' started (seq={initial_seq}). Heartbeat active.")
         return True
 
-    def _heartbeat_worker(self, interval: float, timeout: float):
-        consecutive_failures = 0
-        while not self._stop_heartbeat.wait(interval):
-            if not self.session_active:
-                break
+    def _cancel_heartbeat(self):
+        self._stop_heartbeat.set()
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(timeout=1.0)
+        self._heartbeat_thread = None
+        self.heartbeat_alive = False
+        self.session_active = False
+
+    def _heartbeat_worker(self, interval, timeout, cancelled, session_id):
+        failures = 0
+        while not cancelled.wait(interval):
             try:
-                cmd = CommandBuilder.session_ping()
+                cmd = CommandBuilder.session(action="ping", session_id=session_id)
                 reply = self.transport.send_line(cmd, wait_reply=True, timeout=timeout)
-                if reply and reply.get("status") == "ok" and reply.get("active", True):
-                    self.heartbeat_alive = True
-                    self.last_heartbeat_time = time.time()
-                    consecutive_failures = 0
-                else:
-                    consecutive_failures += 1
-                    self.heartbeat_alive = False
-                    logger.warning(f"[CanvasStreamer] Heartbeat ping unacknowledged ({consecutive_failures}/3): {reply}")
-                    if consecutive_failures >= 3:
-                        logger.error("[CanvasStreamer] 3 consecutive heartbeat ping failures! Deactivating session.")
-                        self.session_active = False
-                        break
-            except Exception as e:
-                consecutive_failures += 1
+            except Exception as exc:
+                logger.warning("Heartbeat failed: %s", exc)
+                reply = None
+            if cancelled.is_set():
+                return
+            if reply and reply.get("status") == "ok" and reply.get("active") is True:
+                self.heartbeat_alive = True
+                self.last_heartbeat_time = time.time()
+                failures = 0
+            else:
                 self.heartbeat_alive = False
-                logger.warning(f"[CanvasStreamer] Heartbeat ping exception ({consecutive_failures}/3): {e}")
-                if consecutive_failures >= 3:
-                    logger.error("[CanvasStreamer] 3 consecutive heartbeat exceptions! Deactivating session.")
+                failures += 1
+                if failures >= 3:
                     self.session_active = False
-                    break
+                    return
 
     def release_keys(self, timeout: float = 1.0) -> bool:
         """Explicitly releases any held arcade inputs."""
@@ -143,23 +143,19 @@ class CanvasStreamer:
 
     def stop(self, timeout: float = 1.0) -> bool:
         """Stops the session, releases arcade keys, and terminates heartbeat thread."""
-        self._stop_heartbeat.set()
-        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
-            self._heartbeat_thread.join(timeout=1.0)
-        self._heartbeat_thread = None
-
-        # Auto-release any arcade keys on stop
-        try:
-            cmd_rel = CommandBuilder.arcade_input(down=0, pressed=0)
-            self.transport.send_line(cmd_rel, wait_reply=False)
-        except Exception:
-            pass
-
-        self.session_active = False
-        cmd = CommandBuilder.session_stop()
+        if not self.session_active and not self.session_id:
+            return False
+        self._cancel_heartbeat()
+        # A named stop releases keys in the firmware after checking ownership.
+        if not self.session_id:
+            self.release_keys(timeout)
+        cmd = CommandBuilder.session(action="stop", session_id=self.session_id or None)
         reply = self.transport.send_line(cmd, wait_reply=True, timeout=timeout)
-        logger.info("[CanvasStreamer] Session stopped.")
-        return reply is not None and reply.get("status") == "ok"
+        ok = bool(reply and reply.get("status") == "ok" and
+                  (reply.get("active") is False or reply.get("session_state") == "stopped"))
+        if ok:
+            self.session_id = ""
+        return ok
 
     def send_pixel(self, x: int, y: int, r: int, g: int, b: int, auto_mode: bool = True) -> bool:
         cmd = CommandBuilder.pixel(x, y, r, g, b, auto_mode=auto_mode)
@@ -239,6 +235,8 @@ class CanvasStreamer:
         self, colors: List[ColorRGB], chunk_count: int = 2, auto_mode: bool = True, require_displayed: bool = False
     ) -> bool:
         """Sends full 16x16 frame as chunked JSON lines (portable text protocol)."""
+        if type(chunk_count) is not int or not 2 <= chunk_count <= 16:
+            raise ValueError("Expected 2 to 16 canvas chunks")
         if len(colors) != 256:
             raise ValueError(f"Expected exactly 256 pixels, got {len(colors)}")
 
@@ -250,13 +248,14 @@ class CanvasStreamer:
             raw_payload[idx + 1] = max(0, min(255, int(g)))
             raw_payload[idx + 2] = max(0, min(255, int(b)))
 
-        chunk_size = 768 // chunk_count
+        chunk_size, remainder = divmod(len(raw_payload), chunk_count)
         all_ok = True
         last_reply = None
 
         for chunk_idx in range(chunk_count):
-            offset = chunk_idx * chunk_size
-            chunk_bytes = raw_payload[offset : offset + chunk_size]
+            offset = chunk_idx * chunk_size + min(chunk_idx, remainder)
+            end = offset + chunk_size + int(chunk_idx < remainder)
+            chunk_bytes = raw_payload[offset:end]
             commit = (chunk_idx == chunk_count - 1)
 
             cmd = CommandBuilder.canvas_chunk(
