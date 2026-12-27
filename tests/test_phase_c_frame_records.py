@@ -6,10 +6,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from audit_arcade_quality import read_native_frames
+from audit_arcade_quality import read_native_frames, compare_path
 
 
 class FrameRecords(unittest.TestCase):
+    def test_missing_final_checkpoint_does_not_hide_a_difference(self):
+        row = dict(checkpoint_mismatches="0", cpp_terminal="3", python_terminal="3",
+                   cpp_score="75", python_score="78", cpp_lives="0", python_lives="0",
+                   terminal_step_delta="-12")
+        self.assertEqual(compare_path(row), ["score", "steps"])
+        row.update(cpp_score="78", terminal_step_delta="0")
+        self.assertEqual(compare_path(row), [])
+        row.update(cpp_terminal="1", cpp_lives="1", checkpoint_mismatches="1")
+        self.assertEqual(compare_path(row), ["checkpoints", "terminal", "lives"])
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

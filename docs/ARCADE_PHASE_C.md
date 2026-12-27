@@ -21,18 +21,23 @@
 
 ## 复现
 
-生成物必须写到任务缓存/工件目录，不要使用源代码目录存放日志、图片或构建输出。
+以下命令适用于当前源码。历史表格对应文首提交。请从仓库根目录执行，指定全新的仓库外目录 `$work`，并设置 `IDF_PATH`、`JAVA_HOME` 和项目的 Python 依赖。主机脚本使用 ESP-IDF 的 cJSON 和本机 C++ 编译器。Python 报告使用 Pillow 与 Windows 微软雅黑字体。将运行数据和缓存放在任务目录。
 
 ```powershell
-python -B -m unittest discover -s tests
-python -B scripts/test_phase_a_native.py --help
-# 使用现有ESP-IDF、JDK、固定org.json jar，--work-dir/--capture-dir指向任务目录
-# 另传 --phase-c-cases tests/fixtures/phase_c_input_paths.json
-# --phase-c-observations 指向audit生成的all_100_observation_paths.json
-python -B scripts/audit_arcade_quality.py --output-dir <artifacts>/visual-audit --cpp-captures <cache>/cpp-captures --native-log <cache>/native.log --native-comparison <cache>/native/phase-c-comparison.csv
+$work = Join-Path $env:TEMP ("phase-c-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $work | Out-Null
+$env:KURISU_DATA_DIR = "$work/data"
+$env:KURISU_CACHE_DIR = "$work/cache"
+$env:KURISU_TEST_TMP = "$work/tmp"
+$cases = "tests/fixtures/phase_c_input_paths.json"
+python -B scripts/test_phase_a_native.py --work-dir "$work/first" --capture-dir "$work/capture1" --phase-c-cases $cases > "$work/first.log"
+python -B scripts/audit_arcade_quality.py --output-dir "$work/input" --cpp-captures "$work/capture1" --native-log "$work/first.log"
+python -B scripts/test_phase_a_native.py --work-dir "$work/replay" --capture-dir "$work/capture2" --phase-c-cases $cases --phase-c-observations "$work/input/all_100_observation_paths.json" > "$work/replay.log"
+python -B scripts/audit_arcade_quality.py --output-dir "$work/report" --cpp-captures "$work/capture2" --native-log "$work/replay.log" --native-comparison "$work/replay/phase-c-comparison.csv"
 ```
 
-初次生成图集可先不传原生脚本的observations，再用图集产生的100款输入路径重跑原生脚本；audit消费的是测试原始日志与比较CSV。Python环境使用现有ai_cv_env，设置PYTHONDONTWRITEBYTECODE、KURISU_TEST_TMP/KURISU_DATA_DIR/KURISU_CACHE_DIR至隔离任务目录。
+首轮先生成 100 款游戏的输入记录。第二轮原生程序保存输入副本、比较 CSV 和两份文件的 SHA-256。保留三个同名前缀的文件，报告会核对摘要。缺少文件时从原生回放步骤重新执行。`REPLAY_DIFFERENCES` 列出检查点、末状态、分数、生命值或步数的差异。`CAPTURE_TERMINAL_AGREEMENT` 单独描述采图结果。两端随机序列可能不同，差异需要逐项解释。
+
 
 ## 构建和实机边界
 

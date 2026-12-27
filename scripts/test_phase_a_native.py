@@ -71,10 +71,18 @@ def main():
         if captures==ROOT or ROOT in captures.parents:raise ValueError('Capture outside repository')
         render_env['PHASE_C_CAPTURE']=str(captures)
     if args.phase_c_observations:
-        replay_env['PHASE_C_OBSERVATIONS']=str(Path(args.phase_c_observations).resolve())
-        replay_env['PHASE_C_COMPARISON']=str(work/'phase-c-comparison.csv')
+        comparison = work / 'phase-c-comparison.csv'
+        snapshot = comparison.with_suffix('.observations.json')
+        original = Path(args.phase_c_observations).resolve()
+        if original != snapshot:
+            shutil.copyfile(original, snapshot)
+        replay_env['PHASE_C_OBSERVATIONS'] = str(snapshot)
+        replay_env['PHASE_C_COMPARISON'] = str(comparison)
     if args.phase_c_cases:replay_env['PHASE_C_REPLAY']=str(Path(args.phase_c_cases).resolve())
     run([executable,work/'nvs-host.txt'],work,replay_env)
+    if args.phase_c_observations:
+        hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (comparison, snapshot)}
+        comparison.with_suffix('.sha256.json').write_text(json.dumps(hashes), encoding='utf-8')
     run([executable,'reopen',work/'nvs-host.txt'],work)
     if args.capture_dir:run([executable,'capture',work/'visual-nvs-host.txt'],work,render_env)
     java = Path(args.java_home)/'bin'

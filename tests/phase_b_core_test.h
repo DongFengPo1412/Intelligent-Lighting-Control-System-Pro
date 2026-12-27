@@ -128,9 +128,23 @@ static void test_phase_b_foundations() {
     bus.Configure(false,50);assert(!bus.Emit(arcade::Sound::Beat,17));assert(!bus.Pop(event));
     bus.Configure(true,0);assert(!bus.Emit(arcade::Sound::Beat,17));assert(!bus.Pop(event));
     arcade::SoundBus stress(stress_clock);std::atomic<bool> finished{false};
-    std::thread producer([&]{for(int i=0;i<10000;++i){stress_now.fetch_add(60);stress.Emit(arcade::Sound::Hit,92);}finished=true;});
+    unsigned accepted = 0;
+    std::thread producer([&]{
+        for (int i=0; i<10000; ++i) {
+            stress_now.fetch_add(60);
+            if (stress.Emit(arcade::Sound::Hit,92)) ++accepted;
+        }
+        finished = true;
+    });
     while(!finished){arcade::SoundEvent e;if(stress.Pop(e))assert(e.kind==arcade::Sound::Hit && e.game==92);}
-    producer.join();assert(stress.queued>0);
+    producer.join();
+    // Nonblocking producers can legitimately lose every contested attempt.
+    // An accepted event can also be counted as dropped when it expires.
+    assert(stress.queued == accepted && stress.dropped >= 10000 - accepted);
+    stress.Invalidate();
+    assert(stress.Emit(arcade::Sound::Hit,92));
+    arcade::SoundEvent recovered;
+    assert(stress.Pop(recovered) && recovered.kind==arcade::Sound::Hit && recovered.game==92);
     AudioPriorityGate gate;assert(gate.GameAllowed(0));gate.External(100);assert(!gate.GameAllowed(599));assert(gate.GameAllowed(600));
     gate.Capture(true);assert(!gate.GameAllowed(99999));gate.Capture(false);assert(gate.GameAllowed(99999));
     gate.External(0xffffff00u);assert(!gate.GameAllowed(0xffffff10u));assert(gate.GameAllowed(244));
