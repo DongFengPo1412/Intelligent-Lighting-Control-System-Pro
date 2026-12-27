@@ -506,9 +506,9 @@ def evaluate_t02(
     all_cases = load_cases(cases_path)
 
     if artifacts_dir is None:
-        artifacts_dir = Path(r"C:\Users\Liu\.codex\artifacts\20261026-stage1")
+        artifacts_dir = Path.home() / ".codex" / "artifacts" / "20261026-stage1"
     if cache_dir is None:
-        cache_dir = Path(r"C:\Users\Liu\.codex\cache\tasks\20261026-stage1")
+        cache_dir = Path.home() / ".codex" / "cache" / "tasks" / "20261026-stage1"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
 

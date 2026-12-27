@@ -16,9 +16,7 @@ def _init_catalog():
     global _CATALOG_CACHE, _NAME_TO_ID
     if _CATALOG_CACHE:
         return
-    manifest_path = Path(__file__).parent.parent / "games_100_manifest.json"
-    if not manifest_path.exists():
-        manifest_path = Path(r"C:\workspace\Intelligent-Lighting-Control-System-Pro\games_100_manifest.json")
+    manifest_path = Path(__file__).resolve().parents[1] / "games_100_manifest.json"
     if manifest_path.exists():
         try:
             items = json.loads(manifest_path.read_text(encoding="utf-8"))

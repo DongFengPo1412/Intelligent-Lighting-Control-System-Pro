@@ -38,9 +38,9 @@ def main():
         compiler = shutil.which('cl.exe', path=env.get('Path', env.get('PATH', '')))
         if not compiler:
             raise RuntimeError('Visual Studio C++ compiler not found')
-        command = [compiler, '/nologo', '/std:c++17', '/EHsc', '/utf-8', '/D_USE_MATH_DEFINES', f'/I{work}', *sources, f'/Fe{exe}']
+        command = [compiler, '/nologo', '/std:c++17', '/EHsc', '/utf-8', '/D_USE_MATH_DEFINES', '/DESP_PLATFORM', f'/I{work}', *sources, f'/Fe{exe}']
     else:
-        command = [os.environ.get('CXX', 'c++'), '-std=c++17', f'-I{work}', *sources, '-o', exe]
+        command = [os.environ.get('CXX', 'c++'), '-std=c++17', '-DESP_PLATFORM', f'-I{work}', *sources, '-o', exe]
     subprocess.run([str(x) for x in command], cwd=work, env=env, check=True)
     subprocess.run([str(exe)], cwd=work, env=env, check=True)
 

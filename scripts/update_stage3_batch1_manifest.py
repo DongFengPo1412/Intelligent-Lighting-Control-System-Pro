@@ -2,6 +2,9 @@
 import json
 import csv
 import shutil
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
 
 # Target batch 1 definition:
 BATCH1 = {
@@ -78,7 +81,7 @@ BATCH1 = {
 }
 
 # 1. Update games_100_manifest.json
-manifest_path = "games_100_manifest.json"
+manifest_path = ROOT / "games_100_manifest.json"
 with open(manifest_path, "r", encoding="utf-8") as f:
     manifest = json.load(f)
 
@@ -99,7 +102,7 @@ with open(manifest_path, "w", encoding="utf-8") as f:
 print("Updated games_100_manifest.json")
 
 # 2. Update game_acceptance.csv
-csv_path = "game_acceptance.csv"
+csv_path = ROOT / "game_acceptance.csv"
 rows = []
 with open(csv_path, "r", encoding="utf-8-sig") as f:
     reader = csv.DictReader(f)
@@ -131,7 +134,8 @@ with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
 print("Updated game_acceptance.csv with actual schema")
 
 # Also copy to artifacts directory
-artifact_dir = r"C:\Users\Liu\.gemini\antigravity\brain\f13ccd7a-e2ef-4c97-b8ea-33b030eefcae"
+artifact_dir = Path.home() / ".codex" / "artifacts" / "stage3-batch1"
+artifact_dir.mkdir(parents=True, exist_ok=True)
 shutil.copy(manifest_path, f"{artifact_dir}/games_100_manifest.json")
 shutil.copy(csv_path, f"{artifact_dir}/game_acceptance.csv")
 print("Synced to artifact directory.")

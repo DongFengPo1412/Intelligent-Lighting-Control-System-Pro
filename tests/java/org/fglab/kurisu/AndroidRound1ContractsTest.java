@@ -219,7 +219,10 @@ public final class AndroidRound1ContractsTest {
         check(!cam.running && "stopped:2".equals(cam.lastEvent), "matching epoch+session stop shuts down cleanly");
 
         // 5. R1-05 On-demand OS CAMERA permission contract & MainActivity.onCreate inspection
-        Path mainActivityPath = Paths.get("C:\\workspace\\Intelligent-Lighting-Control-System-Pro\\android-app\\src\\org\\fglab\\kurisu\\MainActivity.java");
+        Path mainActivityPath = Paths.get("android-app", "src", "org", "fglab", "kurisu", "MainActivity.java");
+        if (!Files.isRegularFile(mainActivityPath)) {
+            mainActivityPath = Paths.get("..").resolve(mainActivityPath);
+        }
         String mainSrc = new String(Files.readAllBytes(mainActivityPath), StandardCharsets.UTF_8);
         int onCreateStart = mainSrc.indexOf("protected void onCreate(");
         int registerStart = mainSrc.indexOf("private void registerNetworkCallback(");
@@ -307,11 +310,7 @@ public final class AndroidRound1ContractsTest {
                 "denying OS permission reports honest denied status");
 
         // 5. F14: UI theme preference (non-sensitive) survives WebStorage.deleteAllData, offline recovery & restart
-        java.nio.file.Path f14MainPath = java.nio.file.Paths.get("android-app", "src", "org", "fglab", "kurisu", "MainActivity.java");
-        if (!java.nio.file.Files.exists(f14MainPath)) {
-            f14MainPath = java.nio.file.Paths.get("..", "android-app", "src", "org", "fglab", "kurisu", "MainActivity.java");
-        }
-        String f14MainSrc = java.nio.file.Files.readString(f14MainPath);
+        String f14MainSrc = mainSrc;
         check(f14MainSrc.contains("WebStorage.getInstance().deleteAllData()"), "F14 check requires WebStorage cleanup path");
         check(f14MainSrc.contains("getThemePreference") && f14MainSrc.contains("setThemePreference"),
                 "MainActivity must expose non-sensitive theme preference bridge methods");

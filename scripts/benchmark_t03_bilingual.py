@@ -385,12 +385,13 @@ def _check_prose_cleanliness(zh: str, ja: str) -> Tuple[bool, Optional[str]]:
 
 
 def evaluate_t03(live_mode: bool = False) -> Dict[str, Any]:
-    artifacts_dir = Path(r"C:\Users\Liu\.codex\artifacts\20261026-stage1")
-    cache_dir = Path(r"C:\Users\Liu\.codex\cache\tasks\20261026-stage1")
+    artifacts_dir = Path.home() / ".codex" / "artifacts" / "20261026-stage1"
+    cache_dir = Path.home() / ".codex" / "cache" / "tasks" / "20261026-stage1"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    personal_db = Path(r"C:\Users\Liu\AppData\Local\KurisuPro\memory.sqlite3")
+    from pro_paths import data_dir
+    personal_db = data_dir() / "memory.sqlite3"
     personal_sha_before = sha256_if_exists(personal_db)
 
     cfg = get_unified_llm_config()
