@@ -1055,7 +1055,57 @@ async function runTests() {
     assert.deepStrictEqual(env.visionCalls().filter(x => !x.enabled).map(x => x.session_id), ['pc-1', 'pc-2']);
     assert.strictEqual(env.elements.visionBadge.textContent, '未启用');
   }
-  console.log("ALL 28 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
+  console.log("Test 29: Rejected selection cannot discard a successful PC session or adopt another page's ID...");
+  for (const scenario of ['reject-first', 'reject-last', 'success', 'other-page', 'retry', 'server-reject']) {
+    const first = deferred(), second = deferred();
+    let active = null, failed = false;
+    const session = (id, mode) => ({ ...phoneSession(id), source: 'camera', mode });
+    const env = gameEnvironment(null, {
+      cameraSource: 'pc',
+      fetchHook: async (url, opts, body) => {
+        if (url === '/api/pro/status') return ok({ vision: active || { running: false }, music: {} });
+        if (url === '/api/arcade') { await second.promise; return ok(liveGame(33, 0)); }
+        if (url !== '/api/pro/vision') return;
+        if (body.enabled) {
+          if (body.mode === 'sandbox' && scenario === 'server-reject')
+            return { ok: false, status: 400, json: async () => ({ error: 'refused' }) };
+          const reply = active = session(body.mode, body.mode);
+          if (body.mode === 'fingertip') await first.promise;
+          return ok(reply);
+        }
+        if (scenario === 'retry' && !failed) { failed = true; throw Error('unknown stop result'); }
+        if (body.session_id === active?.session_id) active = null;
+        return ok(active || { running: false });
+      },
+    });
+    const change = name => {
+      env.elements.visionMode.value = name;
+      return env.eventListeners['visionMode:change']();
+    };
+    await tick();
+    await env.eventListeners['visionStart:click']();
+    const earlier = change('fingertip');
+    await tick();
+    const later = change(['success', 'server-reject'].includes(scenario) ? 'sandbox' : 'gesture_game');
+    await tick();
+    if (scenario === 'reject-last') { first.resolve(); await earlier; }
+    second.resolve();
+    await later;
+    first.resolve();
+    await earlier;
+    const expected = scenario === 'success' ? 'sandbox' : 'fingertip';
+    assert.strictEqual(env.elements.visionMode.value, expected, scenario);
+    if (scenario === 'other-page') active = session('new-pc', 'pet');
+    await env.eventListeners['refreshStatus:click']();
+    await env.eventListeners['visionStop:click']();
+    if (scenario === 'retry') assert.strictEqual(env.elements.visionBadge.textContent, '停止未确认');
+    await env.eventListeners['visionStop:click']();
+    const stops = env.visionCalls().filter(x => !x.enabled);
+    assert.ok(stops.length && stops.every(x => x.session_id === expected), scenario);
+    assert.strictEqual(active?.session_id, scenario === 'other-page' ? 'new-pc' : undefined);
+    assert.strictEqual(env.elements.visionBadge.textContent, active ? '运行中' : '未启用');
+  }
+  console.log("ALL 29 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
 }
 
 module.exports = { createEnvironment };
