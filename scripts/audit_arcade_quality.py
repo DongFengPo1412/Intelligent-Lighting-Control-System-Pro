@@ -14,6 +14,22 @@ ROOT=Path(__file__).resolve().parents[1];DT=16667/1000000
 
 def read(path):
     b=path.read_bytes();return b.decode('utf-16') if b.startswith((b'\xff\xfe',b'\xfe\xff')) else b.decode('utf-8',errors='replace')
+def read_native_frames(folder):
+    """Each capture row must describe a distinct, complete 16 x 16 RGB frame."""
+    frames = {}
+    with (folder / 'frames.csv').open(encoding='utf-8-sig', newline='') as stream:
+        for row in csv.DictReader(stream):
+            gid, phase = int(row['id']), row['phase']
+            if (gid, phase) in frames:
+                raise ValueError(f"Duplicate native frame: {gid}/{phase}")
+            if row['file'] != f'{gid:03d}_{phase}.rgb' or not re.fullmatch(r'[a-z0-9]+', phase):
+                raise ValueError(f"Unexpected native frame name: {row['file']}")
+            rgb = (folder / row['file']).read_bytes()
+            if len(rgb) != 768 or sum(v != 0 for v in rgb) != int(row['nonzero_channels']):
+                raise ValueError(f"Native frame does not match its record: {row['file']}")
+            frames[gid, phase] = row
+    return frames
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output-dir',required=True);p.add_argument('--cpp-captures',required=True);p.add_argument('--native-log',required=True);p.add_argument('--native-comparison',required=True);a=p.parse_args();out=Path(a.output_dir).resolve();cpp=Path(a.cpp_captures).resolve()
     if out==ROOT or ROOT in out.parents:raise ValueError('Use a task artifact directory outside repository')
@@ -43,7 +59,7 @@ def main():
             raise ValueError(f"Missing {rounds} native replay rounds. Include --phase-c-cases tests/fixtures/phase_c_input_paths.json")
     out.mkdir(parents=True,exist_ok=True);images=out/'frames';images.mkdir(exist_ok=True);raw=out/'rgb';raw.mkdir(exist_ok=True)
     prior={int(r['target_id']):r for r in csv.DictReader((ROOT/'game_acceptance.csv').open(encoding='utf-8-sig'))}
-    native={(int(r['id']),r['phase']):r for r in csv.DictReader((cpp/'frames.csv').open())};frames=[];records=[]
+    native=read_native_frames(cpp);frames=[];records=[]
     def plan(id):
         found=[c for root in roots for c in root['cases'] if c['id']==id and c['difficulty']==1]
         return next((c for c in found if c.get('outcome','win')=='win'),found[0] if found else None)
@@ -56,6 +72,7 @@ def main():
     verified_wins=b3wins|b2wins|newwins|{17,55,85,92,95}
     font=ImageFont.truetype('C:/Windows/Fonts/msyh.ttc',12);small=ImageFont.truetype('C:/Windows/Fonts/msyh.ttc',10)
     observations=[]
+    play_phase={}
     for entry in registry:
         id=entry['id'];meta=manifest[id-1];g=ArcadeSession().cartridges[id];g.set_difficulty(1)
         if id==100:g.set_replay_seed(0x100fa)
@@ -69,7 +86,7 @@ def main():
                 status=g.get_status();checks.append([input_step,status["state"],status["score"],status["lives"],status["progress"]])
         def snap(phase,source):
             b=bytes(g.render());assert len(b)==768;shots[phase]=(b,dict(state=g.state,score=g.get_status()['score'],progress=g.get_status()['progress'],source=source))
-        snap('title','Reset');g.start();snap('play','Start')
+        snap('title','Reset');g.start();snap('start','Start')
         for tick in range(12):
             g.update(DT,0,0)
             if tick%2==0:snap(f'anim{tick//2}','idle_real_updates')
@@ -99,7 +116,10 @@ def main():
         for (gid,phase),st in native.items():
             if gid!=id:continue
             b=(cpp/st['file']).read_bytes();assert len(b)==768;(raw/f'cpp_{id:03}_{phase}.rgb').write_bytes(b);Image.frombytes('RGB',(16,16),b).save(images/f'cpp_{id:03}_{phase}.png');frames.append(dict(id=id,backend='C++',phase=phase,state=int(st['state']),score=int(st['score']),progress=int(st['progress']),source=st['source'],nonzero=sum(v>0 for v in b),mean_channel=sum(b)/768,max_channel=max(b),sha256=hashlib.sha256(b).hexdigest()))
-        cppsource=(ROOT/meta['firmware_source']).read_text(encoding='utf-8');pysource=(ROOT/meta['simulator_source']).read_text(encoding='utf-8');specific=bool(re.search(r'SoundEvent\s*\(|Sounds\(\)\.Emit\s*\(',cppsource));cppresult=native.get((id,'result'));pyresult=shots.get('result');states_match=bool(cppresult and pyresult and int(cppresult['state'])==pyresult[1]['state']);three=all((id,s) in native and s in shots for s in ('title','play','result'))
+        # The opening frame is a fallback only when there is no later playable sample.
+        for backend, has_play in (('cpp', (id, 'play') in native), ('py', 'play' in shots)):
+            play_phase[backend, id] = 'play' if has_play else 'start'
+        cppsource=(ROOT/meta['firmware_source']).read_text(encoding='utf-8');pysource=(ROOT/meta['simulator_source']).read_text(encoding='utf-8');specific=bool(re.search(r'SoundEvent\s*\(|Sounds\(\)\.Emit\s*\(',cppsource));cppresult=native.get((id,'result'));pyresult=shots.get('result');states_match=bool(cppresult and pyresult and int(cppresult['state'])==pyresult[1]['state']);three=all((id,s) in native and s in shots for s in ('title','start','result'))
         records.append(dict(id=f'{id:03}',name=meta['name'],REGISTERED='YES',HOST_BUILD='PASSED',CORE_RULES='INPUT_PATH_VERIFIED' if id in verified_wins else 'SOURCE_SCREENED_ONLY',FULL_ROUND='CPP_PY_WIN_PATH_PASSED' if id in verified_wins else 'CPP_PY_LOSS_ONLY' if id in losses else 'NOT_CERTIFIED',DIFFICULTY='THREE_TIERS_INPUT_VERIFIED' if id in three_tier_wins else 'SUPPORTED_NOT_FULLY_CERTIFIED' if g.difficulty_supported else 'NOT_SUPPORTED',VISUAL='ACTUAL_CPP_PY_THREE_STATES' if three else 'INCOMPLETE_STATE_CAPTURE',PYTHON_BACKEND=('NATIVE_DLL' if not g._fallback_mode else 'DEGRADED_PLACEHOLDER_UNCERTIFIED') if id==1 else 'PYTHON_CARTRIDGE',CONTROL_TYPE=g.control_type,CONTROL_MATCH='YES' if int(native[(id,'title')]['control_type'])==g.control_type else 'MISMATCH',MOBILE_INPUT='MAPPING_SOURCE_PRESENT; BROWSER_CHECK_SEPARATE; PHONE_NOT_TESTED',SFX='CARTRIDGE_EVENTS_PRESENT; LISTENING_PENDING' if specific else 'GENERIC_MANAGER_EVENTS_ONLY; REVIEW_PENDING',SCORING='CROSS_LANGUAGE_INPUT_CHECKPOINTS' if id in verified_wins|losses else 'NOT_CERTIFIED',HIGH_SCORE='RAM_CACHE_NVS_HOST_ADAPTER_PASSED; PHYSICAL_POWER_CYCLE_PENDING',HARDWARE='NOT_TESTED',PRODUCT_QUALITY='NOT_CERTIFIED',OBSERVED_TERMINAL_AGREEMENT=str(states_match),ADAPTATION=meta['core_mechanic'],firmware_sha256=hashlib.sha256(cppsource.encode()).hexdigest(),python_sha256=hashlib.sha256(pysource.encode()).hexdigest()))
     for record in records:
         observed=comparison[int(record['id'])]
@@ -113,7 +133,7 @@ def main():
         for n,r in enumerate(records[page*50:page*50+50]):
             id=int(r['id']);x=10+(n%5)*158;y=38+(n//5)*135;draw.text((x,y),f'{id:03} '+r['name'][:10],font=small,fill=(220,230,245))
             for row,backend in enumerate(('cpp','py')):
-                for col,stage in enumerate(('title','play','result')):
+                for col,stage in enumerate(('title',play_phase[backend, id],'result')):
                     f=images/f'{backend}_{id:03}_{stage}.png'
                     if f.exists():atlas.paste(Image.open(f).resize((48,48),Image.Resampling.NEAREST),(x+col*50,y+18+row*50))
                     else:draw.text((x+col*50,y+30+row*50),'pending',font=small,fill='orange')
@@ -122,7 +142,7 @@ def main():
     for r in records:
         id=int(r['id']);cells=[]
         for backend in ('cpp','py'):
-            parts=''.join(f'<figure><img src="frames/{backend}_{id:03}_{stage}.png"><figcaption>{backend} {stage}</figcaption></figure>' for stage in ('title','play','result'))
+            parts=''.join(f'<figure><img src="frames/{backend}_{id:03}_{stage}.png"><figcaption>{backend} {stage}</figcaption></figure>' for stage in ('title',play_phase[backend, id],'result'))
             anim=[]
             for i in range(6):
                 f=images/f'{backend}_{id:03}_anim{i}.png'

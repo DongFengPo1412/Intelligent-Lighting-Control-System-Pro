@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <set>
+#include <stdexcept>
 namespace arcade {
 struct PhaseCProbe {
     static void CheckPelletReachability(const Game034Pacman &g) {
@@ -126,6 +127,7 @@ static void capture_phase_c() {
     auto out = std::filesystem::path(folder);
     std::filesystem::create_directories(out);
     std::ofstream csv(out / "frames.csv");
+    csv.exceptions(std::ios::failbit | std::ios::badbit);
     csv << "id,phase,state,score,progress,file,source,nonzero_channels,control_type\n";
     auto base = std::filesystem::path(__FILE__).parent_path() / "fixtures";
     auto load = [&](const char *name) {
@@ -162,7 +164,10 @@ static void capture_phase_c() {
         if (id == 100)
             static_cast<arcade::Game100MemoryMatch *>(g)->SetReplaySeed(0x100fa);
         g->Init();
+        std::set<std::string> phases;
         auto save = [&](const char *phase, const char *source) {
+            if (!phases.insert(phase).second)
+                throw std::logic_error("Duplicate Phase C frame for the same game");
             std::vector<uint8_t> buf(800, 0xa5);
             g->Render(buf.data() + 16);
             for (int i = 0; i < 16; ++i)
@@ -170,7 +175,9 @@ static void capture_phase_c() {
             char name[40];
             std::snprintf(name, sizeof(name), "%03d_%s.rgb", id, phase);
             std::ofstream f(out / name, std::ios::binary);
+            f.exceptions(std::ios::failbit | std::ios::badbit);
             f.write(reinterpret_cast<char *>(buf.data() + 16), 768);
+            f.close();
             auto s = g->GetStatus();
             int nonzero = 0;
             for (int i = 16; i < 784; ++i)
@@ -181,7 +188,7 @@ static void capture_phase_c() {
         };
         save("title", "Reset");
         g->Start();
-        save("play", "Start");
+        save("start", "Start");
         for (int frame = 0; frame < 12; ++frame) {
             g->Update(16667.f / 1000000.f, 0, 0);
             if (frame % 2 == 0) {
@@ -242,6 +249,7 @@ static void capture_phase_c() {
         if (id == 100)
             static_cast<arcade::Game100MemoryMatch *>(g)->UseRandomSeeds();
     }
+    csv.close();
     cJSON_Delete(b3);
     cJSON_Delete(b2);
     cJSON_Delete(extra);
