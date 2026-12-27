@@ -122,6 +122,8 @@ python -m pip install --target pc-agent-vision/.runtime_deps -r pc-agent-vision/
 
 TTS actually searches `models/GPT-SoVITS`, `models/pretrained_models/chinese-roberta-wwm-ext-large`, `chinese-hubert-base`, and `models/kurisu_tts/{kurisu-e15.ckpt,kurisu_e4_s972.pth,prompt_shy.wav}`. The separate root `GPT_SoVITS` directory is not an automatic substitute. Match source assets and dependencies; absent checkpoints do not constitute reproduced synthesis.
 
+The host adapter [sovits_paths.py](../pc-agent-vision/sovits_paths.py) resolves speaker and pronunciation resources from the external checkout. The import and G2PW loading checks used GPT-SoVITS revision `1b47ca0` without local source patches. Under `models/GPT-SoVITS/GPT_SoVITS/`, keep `eres2net/`, `pretrained_models/sv/pretrained_eres2netv2w24s4ep4.ckpt` and `text/G2PWModel/`. The default BERT directory is the one listed above.
+
 <a id="operation"></a>
 
 ## Launch and feature operation

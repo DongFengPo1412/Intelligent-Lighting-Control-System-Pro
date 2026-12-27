@@ -122,6 +122,8 @@ python -m pip install --target pc-agent-vision/.runtime_deps -r pc-agent-vision/
 
 TTS实际查找`models/GPT-SoVITS`、`models/pretrained_models/chinese-roberta-wwm-ext-large`、`chinese-hubert-base`及`models/kurisu_tts/{kurisu-e15.ckpt,kurisu_e4_s972.pth,prompt_shy.wav}`。源码根部另一个`GPT_SoVITS`目录不能自动代替这些路径。按模型来源确认资源和依赖；没有权重时不要声称已复现合成。
 
+宿主通过 [sovits_paths.py](../pc-agent-vision/sovits_paths.py) 定位说话人和读音资源。模块导入与 G2PW 加载使用未经本地修改的 GPT-SoVITS `1b47ca0` 验证。请在 `models/GPT-SoVITS/GPT_SoVITS/` 下保留 `eres2net/`、`pretrained_models/sv/pretrained_eres2netv2w24s4ep4.ckpt` 和 `text/G2PWModel/`。BERT 默认使用上文列出的目录。
+
 <a id="operation"></a>
 
 ## 启动与分功能操作

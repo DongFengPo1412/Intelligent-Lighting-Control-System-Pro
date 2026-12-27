@@ -122,6 +122,8 @@ python -m pip install --target pc-agent-vision/.runtime_deps -r pc-agent-vision/
 
 TTSは`models/GPT-SoVITS`、`models/pretrained_models/chinese-roberta-wwm-ext-large`、`chinese-hubert-base`、`models/kurisu_tts/{kurisu-e15.ckpt,kurisu_e4_s972.pth,prompt_shy.wav}`を使います。ルートの別`GPT_SoVITS`では自動代替できません。出典と依存を合わせ、重み不在で合成再現済みとはしません。
 
+ホスト側の [sovits_paths.py](../pc-agent-vision/sovits_paths.py) が話者モデルと発音処理用のファイルを参照します。モジュールのインポートとG2PWの読み込みは、ローカルで変更を加えていない GPT-SoVITS `1b47ca0` で確認しました。`models/GPT-SoVITS/GPT_SoVITS/` 配下に `eres2net/`、`pretrained_models/sv/pretrained_eres2netv2w24s4ep4.ckpt`、`text/G2PWModel/` を配置してください。BERTの既定の参照先は上記のディレクトリです。
+
 <a id="operation"></a>
 
 ## 起動と機能操作
