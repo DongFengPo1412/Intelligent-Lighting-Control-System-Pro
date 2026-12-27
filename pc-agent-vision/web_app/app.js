@@ -2023,9 +2023,12 @@
   let phoneVisionEpoch = 0;
   // Intent changes before the first await. Capture epochs belong to actual streams.
   let visionOperation = 0;
+  let lastVisionStop = 0;
   let pendingPhoneStart = null;
   // Polling can show a PC session owned by a different page.
   let pageVisionSource = null;
+  // Only a successful start on this page can supply a PC stop target.
+  let pagePcSessionId = null;
   let activeNativeEpoch = 0;
   let activeVisionToken = "";
   let pendingNativeCameraResolver = null;
@@ -2185,6 +2188,40 @@
     }
   }
 
+  async function requestPcStop(sessionId) {
+    const command = { enabled: false, source: "camera" };
+    if (sessionId) command.session_id = sessionId;
+    try {
+      return await api("/api/pro/vision", command);
+    } catch (err) {
+      return { error: err.message || "网络请求失败", networkError: true };
+    }
+  }
+
+  async function requestPcStart(mode, operation) {
+    const res = await api("/api/pro/vision", {
+      enabled: true, source: "camera", mode, camera: Number($("camera").value),
+    });
+    if (res?.running === true && res.source === "camera" && res.session_id && !res.error) {
+      if (operation === visionOperation) {
+        pagePcSessionId = res.session_id;
+      } else if (operation < lastVisionStop) {
+        // The server may have issued a new ID before Stop reached the old one.
+        // Only the matching start reply can authorize cleanup of that new ID.
+        const update = visionOperation === lastVisionStop;
+        if (update) pagePcSessionId = res.session_id;
+        const result = await requestPcStop(res.session_id);
+        if (update && visionOperation === lastVisionStop && pagePcSessionId === res.session_id) {
+          stopPcCameraPreview();
+          cancelCalibration();
+          lastPro = 0;
+          showVisionStopResult(result);
+        }
+      }
+    }
+    return res;
+  }
+
   async function requestPhoneStop(sessionId, token) {
     const command = { enabled: false, source: "remote", session_id: sessionId };
     try {
@@ -2216,10 +2253,7 @@
   async function stopPhoneCamera() {
     const sid = currentVisionSessionId;
     releaseLocalPhoneCapture();
-    if (!sid) {
-      forgetPhoneSession();
-      return { running: false };
-    }
+    if (!sid) return { cancelled: true };
     const epoch = phoneVisionEpoch;
     const result = await requestPhoneStop(sid, activeVisionToken);
     if (epoch === phoneVisionEpoch && sid === currentVisionSessionId && stopped(result)) {
@@ -2267,6 +2301,7 @@
     }
     const sessionEpoch = ++phoneVisionEpoch;
     currentVisionSessionId = sessionId;
+    pagePcSessionId = null;
     pageVisionSource = "remote";
     activeVisionSource = "remote";
     activeVisionMode = mode;
@@ -2600,12 +2635,7 @@ bind("visionStart", async () => {
     await stopPhoneCamera();
     if (operation !== visionOperation) return;
     if (currentVisionSessionId) throw Error("手机视觉停止未确认，请先重试停止");
-    const res = await api("/api/pro/vision", {
-      enabled: true,
-      source: "camera",
-      mode: selectedMode,
-      camera: Number($("camera").value),
-    });
+    const res = await requestPcStart(selectedMode, operation);
     if (operation !== visionOperation) return;
     if (!res || res.error || res.running !== true || res.source !== "camera" || !res.session_id) {
       if (!currentVisionSessionId) activeVisionSource = null;
@@ -2642,12 +2672,7 @@ if ($("visionMode")) {
         if (operation !== visionOperation || !phoneStream) return;
         notice(`已切换手机前置互动方式：${newMode}`);
       } else if (activeVisionSource === "camera" || state.vision?.source === "camera") {
-        const res = await api("/api/pro/vision", {
-          enabled: true,
-          source: "camera",
-          mode: newMode,
-          camera: Number($("camera").value),
-        });
+        const res = await requestPcStart(newMode, operation);
         if (operation !== visionOperation) return;
         if (!res || res.error || res.running !== true || res.source !== "camera" || !res.session_id) {
           throw Error(res?.error || "无法切换电脑摄像头互动方式");
@@ -2671,6 +2696,7 @@ if ($("visionMode")) {
 }
 bind("visionStop", async () => {
   const operation = ++visionOperation;
+  lastVisionStop = operation;
   if (!pendingPhoneStart && !currentVisionSessionId &&
       (pageVisionSource === "remote" || (activeVisionSource === "remote" && state.vision?.running))) {
     // A failed or replaced phone session must never fall back to a global PC stop.
@@ -2678,18 +2704,12 @@ bind("visionStop", async () => {
     notice(state.vision?.running ? "本机未采集，其他视觉会话仍在运行" : "本机没有待停止的手机会话");
     return;
   }
-  const isPhone = Boolean(pendingPhoneStart || currentVisionSessionId || activeVisionSource === "remote");
-  let res;
-  if (isPhone) {
-    res = await stopPhoneCamera();
-  } else {
-    try {
-      res = await api("/api/pro/vision", { enabled: false, source: "camera" });
-    } catch (err) {
-      res = { error: err.message || "网络请求失败", networkError: true };
-    }
-  }
-  if (operation !== visionOperation) return;
+  // A pending phone request is not a handoff. Stop the confirmed PC session first.
+  const pcTarget = pagePcSessionId;
+  const isPhone = currentVisionSessionId || (!pcTarget && (pendingPhoneStart || activeVisionSource === "remote"));
+  const res = isPhone ? await stopPhoneCamera() : await requestPcStop(pcTarget);
+  // A late PC start can already have triggered a more recent, scoped stop.
+  if (operation !== visionOperation || (!isPhone && pcTarget !== pagePcSessionId)) return;
   stopPcCameraPreview();
   cancelCalibration();
   lastPro = 0;
@@ -2698,8 +2718,16 @@ bind("visionStop", async () => {
 });
 
 function showVisionStopResult(res) {
+  if (res?.cancelled) {
+    // No phone session was assigned. Do not report a server-side stop.
+    if (!pagePcSessionId && !state.vision?.running) $("visionBadge").textContent = "未启用";
+    notice("已取消手机摄像头启动请求");
+    return;
+  }
   if (stopped(res)) {
-    if (pageVisionSource === "camera") pageVisionSource = null;
+    if (pageVisionSource === "camera") pageVisionSource = pendingPhoneStart ? "remote" : null;
+    pagePcSessionId = null;
+    activeVisionSource = null;
     state.vision = res;
     $("visionBadge").textContent = "未启用";
     $("visionSummary").textContent = "摄像头未启用";

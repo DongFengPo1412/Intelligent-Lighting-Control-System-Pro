@@ -282,7 +282,7 @@ async function runTests() {
   {
     console.log("Test 5: PC Camera Started -> cameraSource changed to phone -> Stop Button Click...");
     const env = createEnvironment({
-      cameraSource: 'pc',
+      cameraSource: 'pc', nextSessionId: 'pc-5',
     });
 
     const visionStartBtn = env.eventListeners['visionStart:click'];
@@ -310,7 +310,7 @@ async function runTests() {
     assert.strictEqual(stopReqs.length, 1, "Must send exactly 1 stop request for PC camera");
     assert.strictEqual(stopReqs[0].body.enabled, false);
     assert.strictEqual(stopReqs[0].body.source, 'camera', "Must send source: camera");
-    assert.strictEqual(stopReqs[0].body.session_id, undefined, "PC stop must not send remote session_id");
+    assert.strictEqual(stopReqs[0].body.session_id, 'pc-5', "PC stop must target its own session");
 
     assert.strictEqual(env.elements['visionBadge'].textContent, '未启用', "Badge must be updated to '未启用' after backend confirmation");
     console.log("  -> PASS: Changing dropdown to phone did not misroute stop request; PC camera stopped cleanly and badge shows '未启用'.");
@@ -947,7 +947,115 @@ async function runTests() {
   assert.deepStrictEqual(owner.visionCalls().map(x => [x.source, x.enabled]),
     [['camera', true], ['remote', true], ['camera', false]]);
   assert.strictEqual(owner.elements.visionBadge.textContent, '未启用');
-  console.log("ALL 25 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
+  console.log("Test 26: Stop during a phone handoff targets this page's confirmed PC session...");
+  for (const scenario of ['refused', 'preflight', 'retry', 'replaced', 'mode', 'late']) {
+    const gate = deferred();
+    let pcStarts = 0, pcStops = 0;
+    const env = gameEnvironment(null, {
+      cameraSource: 'pc',
+      fetchHook: async (url, opts, body) => {
+        if (url === '/api/arcade') {
+          await gate.promise;
+          return ok(liveGame(41, 1));
+        }
+        if (url !== '/api/pro/vision') return;
+        if (body.enabled && body.source === 'camera')
+          return ok({ ...phoneSession('pc-' + ++pcStarts), source: 'camera' });
+        if (body.enabled) {
+          await gate.promise;
+          if (scenario === 'late') return ok(phoneSession('late'));
+          return { ok: false, status: 400, json: async () => ({ error: 'PC camera active' }) };
+        }
+        if (body.source === 'camera') {
+          pcStops++;
+          if (scenario === 'retry' && pcStops === 1) throw Error('stop reply lost');
+          if (scenario === 'replaced') return ok({ ...phoneSession('other'), source: 'camera' });
+        }
+        return ok({ running: false });
+      },
+    });
+    await env.eventListeners['visionStart:click']();
+    if (scenario === 'mode') {
+      env.elements.visionMode.value = 'fingertip';
+      await env.eventListeners['visionMode:change']();
+    }
+    env.elements.cameraSource.value = 'phone';
+    if (scenario === 'preflight') env.elements.visionMode.value = 'gesture_game';
+    const switching = env.eventListeners['visionStart:click']();
+    await tick();
+    await env.eventListeners['visionStop:click']();
+    assert.strictEqual(pcStops, 1, scenario);
+    gate.resolve();
+    await switching;
+    if (scenario === 'retry') {
+      assert.strictEqual(env.elements.visionBadge.textContent, '停止未确认');
+      await env.eventListeners['visionStop:click']();
+    }
+    const stops = env.visionCalls().filter(x => !x.enabled);
+    const expected = [['camera', 'pc-' + pcStarts]];
+    if (scenario === 'retry') expected.push(expected[0]);
+    if (scenario === 'late') expected.push(['remote', 'late']);
+    assert.deepStrictEqual(stops.map(x => [x.source, x.session_id]), expected, scenario);
+    assert.strictEqual(env.elements.visionBadge.textContent, scenario === 'replaced' ? '运行中' : '未启用');
+    assert.strictEqual(env.intervals[150], undefined);
+  }
+
+  console.log("Test 27: Cancelling a pending phone request cannot claim another page's PC stopped...");
+  {
+    const gate = deferred();
+    const env = gameEnvironment(null, {
+      fetchHook: async url => {
+        if (url === '/api/pro/status') return ok({ vision: { ...phoneSession('other'), source: 'camera' }, music: {} });
+        if (url === '/api/pro/vision') {
+          await gate.promise;
+          return { ok: false, status: 400, json: async () => ({ error: 'PC camera active' }) };
+        }
+      },
+    });
+    await tick();
+    const switching = env.eventListeners['visionStart:click']();
+    await tick();
+    await env.eventListeners['visionStop:click']();
+    assert.notStrictEqual(env.elements.toast.textContent, '摄像头已停止');
+    gate.resolve();
+    await switching;
+    await env.eventListeners['refreshStatus:click']();
+    await env.eventListeners['visionStop:click']();
+    assert.strictEqual(env.visionCalls().length, 1);
+    assert.strictEqual(env.elements.visionBadge.textContent, '运行中');
+  }
+
+  console.log("Test 28: Stop between server-side PC mode change and the start reply cleans up the new ID...");
+  for (const action of ['mode', 'restart']) {
+    const reply = deferred();
+    let active = null;
+    const env = gameEnvironment(null, {
+      cameraSource: 'pc',
+      fetchHook: async (url, opts, body) => {
+        if (url !== '/api/pro/vision') return;
+        if (body.enabled) {
+          const id = active ? 'pc-2' : 'pc-1';
+          active = id;
+          if (id === 'pc-2') await reply.promise;
+          return ok({ ...phoneSession(id), source: 'camera' });
+        }
+        if (body.session_id === active) active = null;
+        return ok({ running: Boolean(active), source: active ? 'camera' : 'none', session_id: active });
+      },
+    });
+    await env.eventListeners['visionStart:click']();
+    env.elements.visionMode.value = 'fingertip';
+    const pending = env.eventListeners[action === 'mode' ? 'visionMode:change' : 'visionStart:click']();
+    await tick();
+    assert.strictEqual(active, 'pc-2');
+    await env.eventListeners['visionStop:click']();
+    reply.resolve();
+    await pending;
+    assert.strictEqual(active, null);
+    assert.deepStrictEqual(env.visionCalls().filter(x => !x.enabled).map(x => x.session_id), ['pc-1', 'pc-2']);
+    assert.strictEqual(env.elements.visionBadge.textContent, '未启用');
+  }
+  console.log("ALL 28 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
 }
 
 module.exports = { createEnvironment };

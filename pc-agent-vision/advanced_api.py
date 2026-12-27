@@ -317,6 +317,10 @@ class ProApi:
                         session_id = data.get("session_id", active_sid)
                         if session_id and not await asyncio.to_thread(self.vision.stop_remote, session_id):
                             session_id = None
+                    elif data.get("session_id") is not None:
+                        session_id = await asyncio.to_thread(
+                            self.vision.stop, camera_session_id=data["session_id"]
+                        )
                     else:
                         session_id = await asyncio.to_thread(self.vision.stop)
                     if policy is not None and session_id:

@@ -108,6 +108,42 @@ class CameraHandoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.hub.active_session_id)
         self.assert_active(await self.request("remote"), "remote")
 
+    async def test_delayed_pc_stop_cannot_interrupt_a_replacement(self):
+        old = await self.request("camera")
+        self.assert_active(old, "camera")
+        sid = old[1]["session_id"]
+        pending, release = asyncio.Event(), asyncio.Event()
+        dispatch = asyncio.to_thread
+
+        async def delay_stop(fn, *args, **kwargs):
+            if fn == self.hub.stop:
+                pending.set()
+                await asyncio.wait_for(release.wait(), 5)
+            return await dispatch(fn, *args, **kwargs)
+
+        with patch.object(asyncio, "to_thread", delay_stop):
+            stop = asyncio.create_task(self.request("camera", False, sid))
+            try:
+                await asyncio.wait_for(pending.wait(), 2)
+                replacement = await self.request("camera", mode="fingertip")
+                self.assert_active(replacement, "camera")
+            finally:
+                release.set()
+            status, reply = await stop
+        self.assertEqual(status, 200)
+        self.assertTrue(reply["running"])
+        self.assert_active(replacement, "camera")
+        self.assertTrue(self.hub.thread.is_alive())
+
+        new_sid = replacement[1]["session_id"]
+        status, reply = await self.request("camera", False, new_sid)
+        self.assertEqual(status, 200)
+        self.assertFalse(reply["running"])
+        self.assertFalse(self.hub.thread.is_alive())
+        phone = await self.request("remote")
+        await self.request("camera", False, new_sid)
+        self.assert_active(phone, "remote")
+
     async def test_stale_phone_stop_preserves_new_camera(self):
         phone = await self.request("remote")
         self.assert_active(phone, "remote")

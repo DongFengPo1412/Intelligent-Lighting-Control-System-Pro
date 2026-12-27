@@ -468,8 +468,13 @@ class MultimodalHub:
             handle.request_close()
         return True
 
-    def stop(self):
+    def stop(self, *, camera_session_id=None):
         with self._state_lock:
+            # A page can lose its PC session while its stop is queued.
+            if camera_session_id is not None and (
+                self.source != "camera" or self.active_session_id != camera_session_id
+            ):
+                return None
             self._camera_generation += 1
             self._stops_in_progress += 1
             self.stop_event.set()
