@@ -8,6 +8,7 @@ import sys
 import os
 import time
 import threading
+from uuid import uuid4
 import numpy as np
 import cv2
 
@@ -53,6 +54,7 @@ class VisionFaceRecognizer:
         if self.recognizer is None:
             return False
             
+        self.trained = False
         self.names.clear()
         face_data = []
         labels = []
@@ -123,6 +125,13 @@ class VisionFaceRecognizer:
         """桌面可视化人脸交互窗口 (按 S 采集, T 重训, Q 退出)"""
         self.train_faces()
         cap = cv2.VideoCapture(self.camera_index)
+        try:
+            self._run_capture(cap)
+        finally:
+            cap.release()
+            cv2.destroyAllWindows()
+
+    def _run_capture(self, cap):
         if not cap.isOpened():
             print(f"[VisionFace] 无法打开摄像头 {self.camera_index}")
             return
@@ -135,10 +144,15 @@ class VisionFaceRecognizer:
         print("按 Q: 退出人脸识别")
         print("================================\n")
 
+        failures = 0
         while True:
             ret, frame = cap.read()
-            if not ret or frame is None:
+            if not ret or frame is None or not frame.size:
+                failures += 1
+                if cv2.waitKey(50) & 0xFF in (ord("q"), 27) or failures >= 5:
+                    break
                 continue
+            failures = 0
 
             frame = cv2.flip(frame, 1)
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -168,23 +182,23 @@ class VisionFaceRecognizer:
             cv2.imshow("Kurisu Lab - Face Recognition", frame)
 
             key = cv2.waitKey(1) & 0xFF
-            if key == ord('q'):
+            if key in (ord('q'), 27):
                 break
             elif key == ord('s') and len(faces) > 0:
                 x, y, w, h = faces[0]
                 face_img = gray[y:y+h, x:x+w]
                 name = input("输入人脸成员代号 (如 ylk / zzc / okabe): ").strip()
-                if name:
+                if name and name not in (".", "..") and os.path.basename(name) == name:
                     user_dir = os.path.join(FACE_DIR, name)
                     os.makedirs(user_dir, exist_ok=True)
-                    save_path = os.path.join(user_dir, f"{int(time.time())}.jpg")
-                    cv2.imwrite(save_path, face_img)
+                    save_path = os.path.join(user_dir, uuid4().hex + ".jpg")
+                    if not cv2.imwrite(save_path, face_img):
+                        print("[VisionFace] 保存失败")
+                        continue
                     print(f"[VisionFace] 已成功保存人脸采样: {save_path}")
             elif key == ord('t'):
                 self.train_faces()
 
-        cap.release()
-        cv2.destroyAllWindows()
 
 if __name__ == "__main__":
     app = VisionFaceRecognizer()
