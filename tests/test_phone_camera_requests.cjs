@@ -60,6 +60,7 @@ function createEnvironment(options = {}) {
   const origin = `${proto}//${host}`;
 
   const mockWindow = {
+    crypto: require("node:crypto").webcrypto,
     addEventListener: (event, fn) => { eventListeners['window:' + event] = fn; },
     removeEventListener: () => {},
     dispatchEvent: () => true,
@@ -76,7 +77,8 @@ function createEnvironment(options = {}) {
     },
     history: { replaceState: () => {}, pushState: () => {} },
     localStorage: { getItem: () => 'test_token', setItem: () => {} },
-    sessionStorage: { getItem: () => 'test_token', setItem: () => {} },
+    sessionStorage: options.sessionStorage || { getItem: () => 'test_token', setItem: () => {} },
+    performance: { getEntriesByType: () => [{ type: options.navigation || "navigate" }] },
     setTimeout: options.setTimeout || ((fn, ms) => 1),
     clearTimeout: () => {},
     setInterval: options.setInterval || ((fn, ms) => 1),
@@ -1105,7 +1107,27 @@ async function runTests() {
     assert.strictEqual(active?.session_id, scenario === 'other-page' ? 'new-pc' : undefined);
     assert.strictEqual(env.elements.visionBadge.textContent, active ? '运行中' : '未启用');
   }
-  console.log("ALL 29 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
+  console.log("Test 30: Reload retains only the originating page's stop intent");
+  {
+    const storage = new Map();
+    const sessionStorage = { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) };
+    const page = createEnvironment({ cameraSource: 'pc', sessionStorage });
+    await page.eventListeners['visionStart:click']();
+    const start = page.capturedRequests.find(r => r.url === '/api/pro/vision').body;
+    const inherited = new Map(storage);
+    const other = createEnvironment({ cameraSource: 'pc', sessionStorage: {
+      getItem: k => inherited.get(k), removeItem: k => inherited.delete(k),
+    } });
+    assert.ok(!inherited.has("kurisu.pc.intent"));
+    await other.eventListeners['visionStop:click']();
+    assert.ok(!other.capturedRequests.some(r => r.url === '/api/pro/vision'));
+    const reload = createEnvironment({ cameraSource: 'pc', sessionStorage, navigation: 'reload' });
+    await reload.eventListeners['visionStop:click']();
+    const stop = reload.capturedRequests.find(r => r.url === '/api/pro/vision').body;
+    assert.strictEqual(stop.pc_page, start.pc_page);
+    assert.ok(stop.pc_order > start.pc_order && stop.session_id);
+  }
+  console.log("ALL 30 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
 }
 
 module.exports = { createEnvironment };

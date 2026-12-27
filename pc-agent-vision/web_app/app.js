@@ -2022,10 +2022,33 @@
   let activeVisionMode = null;
   let phoneVisionEpoch = 0;
   // Intent changes before the first await. Capture epochs belong to actual streams.
-  let visionOperation = 0;
+  // Recover only this tab's own intent after reload. A new tab can inherit
+  // sessionStorage from its opener, so never adopt that copy on navigation.
+  const pcKey = "kurisu.pc.intent";
+  let pcIntent;
+  try {
+    if (window.performance?.getEntriesByType?.("navigation")[0]?.type === "reload") {
+      const saved = JSON.parse(sessionStorage.getItem(pcKey));
+      if (/^[0-9a-f]{32}$/.test(saved?.page) && Number.isSafeInteger(saved.order))
+        pcIntent = saved;
+    } else {
+      sessionStorage.removeItem(pcKey);
+    }
+  } catch (_) { /* Storage may be disabled. */ }
+  function rememberPc(order, active) {
+    if (!pcIntent) {
+      const bytes = new Uint8Array(16);
+      window.crypto.getRandomValues(bytes);
+      pcIntent = { page: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("") };
+    }
+    pcIntent.order = order;
+    pcIntent.active = active;
+    try { sessionStorage.setItem(pcKey, JSON.stringify(pcIntent)); } catch (_) {}
+    return { pc_page: pcIntent.page, pc_order: order };
+  }
+  let visionOperation = pcIntent?.order || 0;
   let lastVisionStop = 0;
   let pendingPhoneStart = null;
-  let pendingPcStart = null;
   // Only a successful start on this page can supply a PC stop target.
   let pagePcSessionId = null;
   // UI selections may be rejected before they create a replacement session.
@@ -2036,11 +2059,15 @@
   let pendingNativeCameraResolver = null;
   let pendingCameraRequestId = "";
   let currentPhoneRotation = 270;
+  let previewGeneration = 0;
+  let previewSession = null;
   let pcPreviewTimer = null;
   let pcPreviewBusy = false;
   let pcPreviewObjectUrl = "";
 
   function stopPcCameraPreview() {
+    ++previewGeneration;
+    previewSession = null;
     if (pcPreviewTimer) {
       clearInterval(pcPreviewTimer);
       pcPreviewTimer = null;
@@ -2058,7 +2085,10 @@
     }
   }
 
-  function startPcCameraPreview(visionToken) {
+  function startPcCameraPreview(visionToken, session = pagePcSessionId) {
+    if (session !== previewSession) stopPcCameraPreview();
+    previewSession = session;
+    const generation = previewGeneration;
     if (visionToken) activeVisionToken = visionToken;
     const wrapper = $("cameraStreamWrapper");
     const img = $("cameraStreamImg");
@@ -2067,7 +2097,7 @@
     if (pcPreviewTimer) return;
 
     const fetchFrame = async () => {
-      if (pcPreviewBusy || !wrapper || wrapper.style.display === "none") return;
+      if (generation !== previewGeneration || pcPreviewBusy || !wrapper || wrapper.style.display === "none") return;
       pcPreviewBusy = true;
       try {
         const tok = getAccessToken() || state.general?.pairing_token || "";
@@ -2086,8 +2116,10 @@
           headers,
           cache: "no-store",
         });
+        if (generation !== previewGeneration) return;
         if (resp.ok) {
           const blob = await resp.blob();
+          if (generation !== previewGeneration) return;
           if (blob && blob.size > 0 && img) {
             const nextUrl = URL.createObjectURL(blob);
             const prevUrl = pcPreviewObjectUrl;
@@ -2103,7 +2135,7 @@
         }
       } catch (_) {
       } finally {
-        pcPreviewBusy = false;
+        if (generation === previewGeneration) pcPreviewBusy = false;
       }
     };
 
@@ -2190,9 +2222,11 @@
     }
   }
 
-  async function requestPcStop(sessionId) {
-    const command = { enabled: false, source: "camera" };
-    if (sessionId) command.session_id = sessionId;
+  async function requestPcStop(sessionId, order) {
+    // A nonempty target also keeps an older server from treating cancellation
+    // of a pending start as a global stop. Late cleanup always uses the exact ID.
+    const command = { enabled: false, source: "camera", session_id: sessionId || "pending" };
+    if (order && pcIntent?.active) Object.assign(command, rememberPc(order, true));
     try {
       return await api("/api/pro/vision", command);
     } catch (err) {
@@ -2201,15 +2235,10 @@
   }
 
   async function requestPcStart(mode, operation) {
-    pendingPcStart = operation;
-    let res;
-    try {
-      res = await api("/api/pro/vision", {
-        enabled: true, source: "camera", mode, camera: Number($("camera").value),
-      });
-    } finally {
-      if (pendingPcStart === operation) pendingPcStart = null;
-    }
+    const res = await api("/api/pro/vision", {
+      enabled: true, source: "camera", mode, camera: Number($("camera").value),
+      ...rememberPc(operation, true),
+    });
     if (res?.running === true && res.source === "camera" && res.session_id && !res.error) {
       if (operation > lastVisionStop && operation > confirmedStart) {
         // Track only this page's successful starts, even if a later selection
@@ -2325,6 +2354,7 @@
     currentVisionSessionId = sessionId;
     confirmedStart = operation;
     pagePcSessionId = null;
+    if (pcIntent) rememberPc(operation, false);
     activeVisionSource = "remote";
     activeVisionMode = mode;
     activeVisionToken = vRes.vision_token || "";
@@ -2711,17 +2741,15 @@ if ($("visionMode")) {
 bind("visionStop", async () => {
   const operation = ++visionOperation;
   lastVisionStop = operation;
-  // Only an in-flight initial PC start can need a stop before its ID arrives.
-  if (!pendingPhoneStart && !currentVisionSessionId && !pagePcSessionId &&
-      (!pendingPcStart || state.vision?.running)) {
+  if (!pendingPhoneStart && !currentVisionSessionId && !pagePcSessionId && !pcIntent?.active) {
     lastPro = 0;
     notice(state.vision?.running ? "本机未采集，其他视觉会话仍在运行" : "本页没有待停止的视觉会话");
     return;
   }
   // A pending phone request is not a handoff. Stop the confirmed PC session first.
   const pcTarget = pagePcSessionId;
-  const isPhone = currentVisionSessionId || (!pcTarget && (pendingPhoneStart || activeVisionSource === "remote"));
-  const res = isPhone ? await stopPhoneCamera() : await requestPcStop(pcTarget);
+  const isPhone = currentVisionSessionId || (!pcTarget && !pcIntent?.active && pendingPhoneStart);
+  const res = isPhone ? await stopPhoneCamera() : await requestPcStop(pcTarget, operation);
   // A late PC start can already have triggered a more recent, scoped stop.
   if (operation !== visionOperation || (!isPhone && pcTarget !== pagePcSessionId)) return;
   stopPcCameraPreview();
@@ -2740,6 +2768,7 @@ function showVisionStopResult(res) {
   }
   if (stopped(res)) {
     pagePcSessionId = null;
+    if (pcIntent) rememberPc(visionOperation, false);
     activeVisionToken = "";
     activeVisionSource = null;
     state.vision = res;
@@ -3028,7 +3057,7 @@ function updateVisionStatus(vision) {
   }
   if (!phoneStream && $("cameraStreamWrapper")) {
     if (vision.running && vision.source !== "remote") {
-      startPcCameraPreview();
+      startPcCameraPreview(null, vision.session_id);
       if ($("cameraDetectionInfo")) {
         const obs = vision.observation || {};
         if (obs.hand) {

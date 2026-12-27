@@ -271,6 +271,15 @@ class ProApi:
                                 status=401,
                             )
 
+                page = None
+                if source == "camera" and ("pc_page" in data or "pc_order" in data):
+                    owner, order = data.get("pc_page"), data.get("pc_order")
+                    if (not isinstance(owner, str) or len(owner) != 32
+                            or any(ch not in "0123456789abcdef" for ch in owner)
+                            or type(order) is not int or not 0 < order < 2**53):
+                        raise ValueError("Invalid camera page or operation")
+                    page = (owner, order)
+
                 if self.controller.port == "SIMULATION" and data.get("enabled"):
                     raise ValueError(
                         "Simulation does not open a camera; use observations"
@@ -299,6 +308,7 @@ class ProApi:
                                 data.get("mode", "pet"),
                                 camera,
                                 ticket=ticket,
+                                **({"page": page} if page else {}),
                             )
                         # Another page may have taken over since the worker returned.
                         with self.vision.started_session(source, session_id) as result:
@@ -317,6 +327,8 @@ class ProApi:
                         session_id = data.get("session_id", active_sid)
                         if session_id and not await asyncio.to_thread(self.vision.stop_remote, session_id):
                             session_id = None
+                    elif page:
+                        session_id = await asyncio.to_thread(self.vision.stop_page, *page)
                     elif data.get("session_id") is not None:
                         session_id = await asyncio.to_thread(
                             self.vision.stop, camera_session_id=data["session_id"]

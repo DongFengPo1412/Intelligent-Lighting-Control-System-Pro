@@ -25,9 +25,9 @@ class CameraOrderTests(unittest.IsolatedAsyncioTestCase):
         self.opened.set()
         self.hub.stop_event.wait(10)
 
-    async def request(self, enabled, mode="pet"):
+    async def request(self, enabled, mode="pet", **extra):
         async def body():
-            return dict(enabled=enabled, mode=mode, source="camera")
+            return dict(enabled=enabled, mode=mode, source="camera", **extra)
 
         return await self.api.handle(SimpleNamespace(
             method="POST", match_info={"action": "vision"}, json=body, app={}
@@ -89,3 +89,29 @@ class CameraOrderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.hub.active_session_id, sid)
             self.assertEqual(self.hub.mode, "pet")
             self.assertTrue(self.hub.thread.is_alive())
+
+    async def test_page_stop_survives_missing_ack_and_rejects_late_requests(self):
+        a, b = "a" * 32, "b" * 32
+        await self.request(True, pc_page=a, pc_order=1)
+        old = self.hub.active_session_id
+        await self.request(True, "sandbox", pc_page=a, pc_order=3)
+        self.assertEqual((await self.request(True, "fingertip", pc_page=a, pc_order=2)).status, 400)
+        self.assertEqual(self.hub.mode, "sandbox")
+        await self.request(False, session_id=old, pc_page=a, pc_order=4)
+        self.assertFalse(self.hub.started)
+        await self.request(True, pc_page=b, pc_order=1)
+        current = self.hub.active_session_id
+        await self.request(False, pc_page=a, pc_order=6)
+        self.assertEqual((await self.request(True, pc_page=a, pc_order=5)).status, 400)
+        self.assertEqual((await self.request(False, pc_page=b)).status, 400)
+        self.assertEqual(self.hub.active_session_id, current)
+        await self.request(False, pc_page=b, pc_order=2)
+        self.assertFalse(self.hub.thread.is_alive())
+
+    async def test_cancel_page_before_first_reply_does_not_stop_another_tab(self):
+        await self.request(True, pc_page="b" * 32, pc_order=1)
+        current = self.hub.active_session_id
+        await self.request(False, session_id="pending", pc_page="a" * 32, pc_order=2)
+        self.assertEqual((await self.request(True, pc_page="a" * 32, pc_order=1)).status, 400)
+        self.assertEqual(current, self.hub.active_session_id)
+        self.assertTrue(self.hub.thread.is_alive())

@@ -1,5 +1,6 @@
 """One camera owner and one arbitration policy for visual interaction modes."""
 
+from collections import OrderedDict
 import threading
 import time
 from contextlib import contextmanager
@@ -121,6 +122,8 @@ class MultimodalHub:
         self.frame_lock = threading.RLock()
         self._state_lock = threading.RLock()
         self._camera_generation = 0
+        self._pc_owner = None
+        self._pc_order = OrderedDict()  # bounded per-tab high water marks, never published
         self._stops_in_progress = 0
         player = getattr(controller, "_music_player", None)
         self.display_lock = getattr(player, "display_lock", None) or getattr(controller, "_sim_lock", None) or threading.RLock()
@@ -323,8 +326,29 @@ class MultimodalHub:
                 raise RuntimeError("Camera is still stopping")
             return self._camera_generation
 
-    def _check_camera_start(self, ticket, camera):
+    def _record_pc_order(self, owner, order):
+        self._pc_order[owner] = order
+        self._pc_order.move_to_end(owner)
+        while len(self._pc_order) > 256:
+            self._pc_order.popitem(last=False)
+
+    def stop_page(self, owner, order):
+        """Cancel this tab's delayed requests even if no start reply arrived."""
         with self._state_lock:
+            if order <= self._pc_order.get(owner, 0):
+                return None
+            self._record_pc_order(owner, order)
+            if self.source != "camera" or owner != self._pc_owner:
+                return None
+            target = self.active_session_id
+        # Recheck the exact session under the stop lock. Never fall back to global stop.
+        if target:
+            return self.stop(camera_session_id=target)
+
+    def _check_camera_start(self, ticket, camera, page=None):
+        with self._state_lock:
+            if page and page[1] <= self._pc_order.get(page[0], 0):
+                raise RuntimeError("Camera request superseded")
             if ticket != self._camera_generation or self._stops_in_progress:
                 raise RuntimeError("Camera start cancelled by stop")
             if self.thread and self.thread.is_alive():
@@ -335,7 +359,7 @@ class MultimodalHub:
                 if camera != self.camera:
                     raise ValueError("Stop the camera before changing its index")
 
-    def start(self, mode="pet", camera=0, *, ticket=None):
+    def start(self, mode="pet", camera=0, *, ticket=None, page=None):
         if camera in ("remote", -1, "phone"):
             return self.start_remote(mode=mode, ticket=ticket)
         if mode not in self.MODES or type(camera) is not int or not 0 <= camera <= 9:
@@ -343,16 +367,19 @@ class MultimodalHub:
         if ticket is None:
             ticket = self.camera_start_ticket()
         with self.display_lock:
-            self._check_camera_start(ticket, camera)
+            self._check_camera_start(ticket, camera, page)
             if self.source == "remote":
                 self.stop_remote()
             self._prepare_mode_and_takeover(mode, target_source="camera", target_camera=camera, target_rotation=0, target_mirrored=True)
             # Stop can run while waiting for the board. Publish the session and
             # launch its worker atomically with respect to stop's thread snapshot.
             with self._state_lock:
-                self._check_camera_start(ticket, camera)
+                self._check_camera_start(ticket, camera, page)
                 self._begin_session(mode)
                 self.active_session_id = f"cam_{self.session_epoch}_{int(time.time())}"
+                self._pc_owner = page[0] if page else None
+                if page:
+                    self._record_pc_order(*page)
                 self.source = "camera"
                 self.input_rotation = 0
                 self.input_mirrored = True
