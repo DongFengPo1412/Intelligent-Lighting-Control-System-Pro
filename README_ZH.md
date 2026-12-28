@@ -61,8 +61,10 @@ PC 可直接选择 0–31 中除 18 和 25 以外的模式。模式 25 需要指
 ## 运行与验证
 
 - 安装控制／Web／视觉依赖：`python -m pip install -r pc-agent-vision/requirements-pro.txt`。ASR、KWS、角色语音和Ollama模型需按[当前部署说明](docs/PRO_FEATURES.md#服务模型与数据)另行准备。
-- 只看模拟控制台：`python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086`，打开 `http://127.0.0.1:8086/`。按[预览步骤](docs/PRO_FEATURES.md#完全离线的预览)设置仓库外缓存。默认只监听本机，`--host` 可显式指定地址。模拟模式不探测或采集设备、不发声，聊天不请求模型或天气服务，重试预热也不会启动模型。
+- 只看模拟控制台：`python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086`，打开 `http://127.0.0.1:8086/`。按[预览步骤](docs/PRO_FEATURES.md#完全离线的预览)设置仓库外缓存。默认只监听本机，`--host` 可显式指定地址。模拟模式不探测或采集设备、不发声，聊天不请求模型或天气服务，重试预热也不会启动模型。模拟模式下或尚未确认常规服务在线时，浏览器听写保持关闭。
 - 真实动画模拟另需构建WASM引擎并设置 `KURISU_RENDERER_WASM`；未配置时只有有限静态样例。完整硬件服务仍用同一入口，启动可能连接设备和发声，本轮没有启动该路径。
+
+模拟时，聊天指令、模式切换和游戏菜单共用一个游戏循环。打开**互动**页即可操作当前游戏。退出后循环停止，查询状态不会重启游戏，重启服务后也不会延续上一局。
 
 静态预览与 WASM 动画帧分别测试。[显示引擎测试](tests/test_display_engines.py) 定义 `ESP_PLATFORM`，使用本地计时器和随机数替代函数。
 
