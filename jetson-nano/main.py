@@ -414,11 +414,10 @@ def _check_device(transport):
     check("Safety Key Release", r_rel is not None and r_rel.get("released") is True)
 
     # 10. Single Pixel Canvas
-    r_px = transport.send_line(CommandBuilder.pixel(8, 8, 255, 0, 0, auto_mode=True), wait_reply=True)
-    check("Canvas Single Pixel", r_px is not None and r_px.get("status") == "ok")
+    streamer = CanvasStreamer(transport)
+    check("Canvas Single Pixel", streamer.send_pixel(8, 8, 255, 0, 0, auto_mode=True))
 
     # 11. Chunked Canvas 2-Chunk Delivery
-    streamer = CanvasStreamer(transport)
     test_colors = [(i, (i * 2) % 256, (i * 3) % 256) for i in range(256)]
     ok_chunk = streamer.send_chunked_frame(test_colors, chunk_count=2, auto_mode=True)
     check("Canvas 2-Chunk Reassembly", ok_chunk)

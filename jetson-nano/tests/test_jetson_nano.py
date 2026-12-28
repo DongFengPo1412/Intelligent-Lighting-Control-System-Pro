@@ -323,6 +323,51 @@ class TestCanvasStreamerAck(unittest.TestCase):
         arcade_released = any('"cmd": "arcade"' in c and '"down": 0' in c for c in sent_commands)
         self.assertTrue(arcade_released)
 
+    def test_write_ack_requires_applied_result(self):
+        from unittest.mock import Mock
+        from canvas_stream import CanvasStreamer
+        link = Mock()
+        stream = CanvasStreamer(link)
+        for write, field in ((lambda: stream.send_pixel(0, 0, 1, 2, 3), "executed"),
+                             (stream.clear, "cleared")):
+            for reply, expected in (({"status": "ok", field: True}, True),
+                                    ({"status": "ok", field: False, "mode_overridden": True}, False),
+                                    ({"status": "ok"}, False), (None, False)):
+                link.send_line.return_value = reply
+                self.assertIs(write(), expected)
+                self.assertIs(stream.is_committed, expected)
+                self.assertIs(stream.is_overridden, bool(reply and reply.get("mode_overridden")))
+                self.assertIs(stream.last_reply, reply)
+
+    def test_automatic_session_ownership(self):
+        from canvas_stream import CanvasStreamer
+
+        class Link:
+            active = None
+
+            def send_line(self, line, **kwargs):
+                req = json.loads(line)
+                sid = req["session_id"]
+                if req["action"] == "start":
+                    self.active = sid
+                if sid != self.active:
+                    return {"status": "error"}
+                if req["action"] == "stop":
+                    self.active = None
+                return {"status": "ok", "active": bool(self.active), "session_id": sid}
+
+        link = Link()
+        first, second = CanvasStreamer(link), CanvasStreamer(link)
+        try:
+            self.assertTrue(first.start() and second.start())
+            self.assertNotEqual(first.session_id, second.session_id)
+            self.assertFalse(first.stop())
+            self.assertEqual(link.active, second.session_id)
+            self.assertTrue(second.stop())
+        finally:
+            first.stop()
+            second.stop()
+
     def test_heartbeat_consecutive_failures_deactivates_session(self):
         import time
         from canvas_stream import CanvasStreamer

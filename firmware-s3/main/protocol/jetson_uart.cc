@@ -1,5 +1,6 @@
 #include "jetson_uart.h"
 #include "command_dispatcher.h"
+#include "interaction_commands.h"
 #include "display_manager.h"
 #include "arcade_manager.h"
 #include "canvas_protocol.h"
@@ -744,6 +745,7 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
                     cJSON_free(rendered);
                 }
                 cJSON_Delete(resp);
+                cJSON_Delete(root);
                 return;
             }
 
@@ -757,13 +759,12 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
             auto* auto_item = cJSON_GetObjectItemCaseSensitive(root, "auto_mode");
             bool auto_mode = auto_item ? cJSON_IsTrue(auto_item) : false;
 
-            bool manual_overridden = DisplayManager::GetInstance().IsManualOverrideActive();
             auto res = canvas::CanvasAssembler::GetInstance().Clear(r, g, b, auto_mode);
 
             cJSON* resp = cJSON_CreateObject();
             cJSON_AddStringToObject(resp, "status", "ok");
             cJSON_AddBoolToObject(resp, "cleared", res.committed);
-            cJSON_AddBoolToObject(resp, "mode_overridden", manual_overridden);
+            cJSON_AddBoolToObject(resp, "mode_overridden", !res.committed);
             append_req_id(resp);
             char* rendered = cJSON_PrintUnformatted(resp);
             if (rendered) {
@@ -788,6 +789,7 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
                     cJSON_free(rendered);
                 }
                 cJSON_Delete(resp);
+                cJSON_Delete(root);
                 return;
             }
 
@@ -908,13 +910,20 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
                 }
 
                 bool ok = false;
-                if (allowed) {
+                bool overridden = false;
+                const bool canvas_write = !strcmp(cmd, "pixel") || !strcmp(cmd, "canvas");
+                if (allowed && canvas_write) {
+                    // Use the override decision made at the write, not a second mode sample.
+                    ok = HandleInteractionCommand(cmd, root, DisplayManager::GetInstance(),
+                                                  DisplayManager::CanvasSource::JETSON, &overridden) == 1;
+                } else if (allowed) {
                     ok = CommandDispatcher::GetInstance().ProcessLine(line, false, true, false);
                 }
 
                 cJSON* resp = cJSON_CreateObject();
                 cJSON_AddStringToObject(resp, "status", ok ? "ok" : "error");
-                cJSON_AddBoolToObject(resp, "executed", ok);
+                cJSON_AddBoolToObject(resp, "executed", ok && !overridden);
+                if (canvas_write) cJSON_AddBoolToObject(resp, "mode_overridden", overridden);
                 if (!allowed) {
                     cJSON_AddStringToObject(resp, "error", "unauthorized_command");
                 } else if (!ok) {

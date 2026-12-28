@@ -113,6 +113,9 @@ mapper.handle_hand_frame(visible=False, mode="arcade")
 ```
 
 ### 2. 编写自己的全新像素动画
+
+`CanvasStreamer.start()` 默认每次生成独立的会话号，迟到的心跳和停止请求不会影响后续会话。显式指定 `session_id` 时，请为不同会话使用不同编号。`send_pixel()` 与 `clear()` 分别检查 `executed` 与 `cleared`。当手动操作优先时，两者均返回 `False`，可通过 `is_overridden` 和 `last_reply` 查看原因。
+
 打开 [`canvas_stream.py`](canvas_stream.py)，使用 `streamer.send_binary_frame(colors)`：
 ```python
 from canvas_stream import CanvasStreamer

@@ -6,7 +6,8 @@ import math
 import random
 import threading
 import time
-from typing import List, Tuple, Union
+from uuid import uuid4
+from typing import List, Optional, Tuple, Union
 
 from protocol import BIN_FULL_FRAME, CommandBuilder, pack_binary_frame
 
@@ -53,7 +54,7 @@ class CanvasStreamer:
 
     def start(
         self,
-        session_id: str = "canvas_stream",
+        session_id: Optional[str] = None,
         initial_seq: int = 0,
         mode_name: str = None,
         take_control: bool = False,
@@ -69,6 +70,8 @@ class CanvasStreamer:
             if hasattr(self.transport, "connect"):
                 self.transport.connect()
 
+        if session_id is None:
+            session_id = uuid4().hex
         if not session_id or heartbeat_interval <= 0 or timeout <= 0:
             raise ValueError("Expected a named session and positive heartbeat timings")
         self._cancel_heartbeat()
@@ -160,7 +163,16 @@ class CanvasStreamer:
     def send_pixel(self, x: int, y: int, r: int, g: int, b: int, auto_mode: bool = True) -> bool:
         cmd = CommandBuilder.pixel(x, y, r, g, b, auto_mode=auto_mode)
         reply = self.transport.send_line(cmd, wait_reply=True)
-        return reply is not None and reply.get("status") == "ok"
+        return self._write_result(reply, "executed")
+
+    def _write_result(self, reply, field: str) -> bool:
+        # Acknowledgement alone does not mean the canvas was changed.
+        self.last_reply = reply
+        self.last_overridden = bool(reply and reply.get("mode_overridden"))
+        self.last_committed = bool(reply and reply.get("status") == "ok"
+                                   and reply.get(field) is True and not self.last_overridden)
+        self.last_displayed = bool(self.last_committed and reply.get("displayed") is True)
+        return self.last_committed
 
     def send_full_frame(
         self,
@@ -292,7 +304,7 @@ class CanvasStreamer:
     def clear(self, r: int = 0, g: int = 0, b: int = 0, auto_mode: bool = False) -> bool:
         cmd = CommandBuilder.clear_canvas(r, g, b, auto_mode=auto_mode)
         reply = self.transport.send_line(cmd, wait_reply=True)
-        return reply is not None and reply.get("status") == "ok"
+        return self._write_result(reply, "cleared")
 
 
 # ============================================================================

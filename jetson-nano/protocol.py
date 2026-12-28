@@ -4,6 +4,7 @@ Supports Protocol v2.3.1 with JSON Lines and High-Efficiency Binary Canvas Frame
 import binascii
 import json
 import struct
+from uuid import uuid4
 from typing import Any, Dict, List, Optional, Tuple
 
 MAGIC = b"\x55\xaa\x43\x46"  # 0x55, 0xAA, 'C', 'F' (Canvas Frame)
@@ -151,7 +152,7 @@ class CommandBuilder:
 
     @staticmethod
     def session_start(
-        session_id: str = "canvas_stream",
+        session_id: Optional[str] = None,
         initial_seq: int = 0,
         mode_name: Optional[str] = None,
         take_control: bool = False,
@@ -159,7 +160,7 @@ class CommandBuilder:
     ) -> str:
         return CommandBuilder.session(
             action="start",
-            session_id=session_id,
+            session_id=uuid4().hex if session_id is None else session_id,
             mode_name=mode_name,
             initial_seq=initial_seq,
             take_control=take_control,

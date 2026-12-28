@@ -16,7 +16,8 @@ bool boolean(cJSON* r,const char* key,bool& out) {
 }
 int digit(char c) { if(c>='0'&&c<='9')return c-'0';if(c>='a'&&c<='f')return c-'a'+10;if(c>='A'&&c<='F')return c-'A'+10;return -1; }
 }
-int HandleInteractionCommand(const char* cmd,cJSON* root,DisplayManager& dm,DisplayManager::CanvasSource source) {
+int HandleInteractionCommand(const char* cmd,cJSON* root,DisplayManager& dm,DisplayManager::CanvasSource source, bool* mode_overridden) {
+    if (mode_overridden) *mode_overridden = false;
     double x=0,y=0,z=0,a=0,b=0,c=0;bool first=false,second=false;
     if(!strcmp(cmd,"frame"))return 1;
     if(!strcmp(cmd,"celebrate")) { dm.Celebrate();return 1; }
@@ -63,6 +64,7 @@ int HandleInteractionCommand(const char* cmd,cJSON* root,DisplayManager& dm,Disp
            !number(root,"g",0,255,b,true)||!number(root,"b",0,255,c,true))return 0;
         bool manual_active = dm.IsManualOverrideActive();
         if (source == DisplayManager::CanvasSource::JETSON && manual_active) {
+            if (mode_overridden) *mode_overridden = true;
             // Under manual override by PC/phone, Jetson pixel writes are suppressed from modifying the active canvas.
             return 1;
         }
@@ -88,6 +90,7 @@ int HandleInteractionCommand(const char* cmd,cJSON* root,DisplayManager& dm,Disp
         }
         bool manual_active = dm.IsManualOverrideActive();
         if (source == DisplayManager::CanvasSource::JETSON && manual_active) {
+            if (mode_overridden) *mode_overridden = true;
             // Under manual override by PC/phone, Jetson canvas frames are suppressed from modifying the active canvas.
             return 1;
         }
