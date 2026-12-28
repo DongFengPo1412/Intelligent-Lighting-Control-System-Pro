@@ -258,6 +258,8 @@
       state.token = s.pairing_token;
       try { pairStorage.setItem("kurisu_access_token", s.pairing_token); } catch (_) { }
     }
+    // A cached board status must never authorize a microphone after disconnect.
+    syncDictation(s);
     s = deviceHealth.observe(s);
     state.online = !!s;
     state.simulated = !!s?.simulated;
@@ -642,43 +644,56 @@
   };
   // Optional browser dictation remains separate from the validated board microphone.
   const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-  let dictation;
-  if (
-    Speech &&
-    window.isSecureContext &&
-    !navigator.userAgent.includes("AmadeusAndroid")
-  ) {
-    $("browserMic").hidden = false;
-    $("browserMic").onclick = () => {
-      if (dictation) {
-        dictation.stop();
-        return;
-      }
-      dictation = new Speech();
-      dictation.lang = "zh-CN";
-      dictation.interimResults = false;
-      dictation.onresult = (e) => {
+  let dictation = null;
+  let dictationAllowed = false;
+  function syncDictation(service) {
+    const button = $("browserMic");
+    dictationAllowed = Speech && window.isSecureContext && !nativeMode &&
+      !navigator.userAgent.includes("AmadeusAndroid") && !document.hidden &&
+      service?.status === "online" && service.simulated === false;
+    button.hidden = button.disabled = !dictationAllowed;
+    if (!dictationAllowed && dictation) {
+      const previous = dictation;
+      dictation = null;
+      button.setAttribute("aria-pressed", "false");
+      $("chatStatus").textContent = "";
+      try { previous.abort(); } catch (_) { /* Already ended. */ }
+    }
+  }
+  $("browserMic").onclick = () => {
+    const button = $("browserMic");
+    if (!dictationAllowed || document.hidden) return;
+    if (dictation) {
+      dictation.stop();
+      return;
+    }
+    try {
+      const current = new Speech();
+      dictation = current;
+      current.lang = "zh-CN";
+      current.interimResults = false;
+      current.onresult = (e) => {
+        if (dictation !== current) return;
         $("chatInput").value = e.results[0][0].transcript;
         $("chatStatus").textContent = "语音已填入，点击发送才会执行。";
       };
-      dictation.onerror = (e) => {
+      current.onerror = (e) => {
+        if (dictation !== current) return;
         $("chatStatus").textContent = "浏览器语音输入不可用：" + e.error;
       };
-      dictation.onend = () => {
+      current.onend = () => {
+        if (dictation !== current) return;
         dictation = null;
-        $("browserMic").setAttribute("aria-pressed", "false");
+        button.setAttribute("aria-pressed", "false");
       };
-      try {
-        dictation.start();
-        $("browserMic").setAttribute("aria-pressed", "true");
-        $("chatStatus").textContent =
-          "浏览器语音输入中；识别服务由浏览器提供。";
-      } catch (error) {
-        dictation = null;
-        notice(error.message);
-      }
-    };
-  }
+      current.start();
+      button.setAttribute("aria-pressed", "true");
+      $("chatStatus").textContent = "浏览器语音输入中；识别服务由浏览器提供。";
+    } catch (error) {
+      dictation = null;
+      notice(error.message);
+    }
+  };
   function openSocket() {
     if (location.protocol === "file:" || state.socket) return;
     const ws = new WebSocket(
@@ -1994,10 +2009,27 @@
   // Disposable 4 Hz preview: prioritize commands over full-frame telemetry.
   let arcadeFrameBusy = false;
   setInterval(async () => {
-    if (!arcadeFrameBusy && !document.hidden && state.page === "interaction" && state.arcadeActive && $("marioCanvas") && $("marioContainer")?.style.display !== "none") {
+    if (!arcadeFrameBusy && !document.hidden && state.page === "interaction" &&
+        (state.arcadeActive || state.simulated) && !state.arcadeStopping && $("marioCanvas")) {
       try {
         arcadeFrameBusy = true;
         const res = await api("/api/arcade/frame", undefined, "GET", 1500);
+        // Chat and mode commands can start a simulation without clicking a tile.
+        // Adopt the running cartridge without reselecting or restarting it.
+        if (state.simulated && res?.simulated && state.page === "interaction") {
+          const gid = res.status?.game_id;
+          if (!res.running) {
+            if (state.arcadeActive && state.arcadeSimulated) detachGamepad();
+            return;
+          }
+          if ((!state.arcadeActive || state.arcadeGid !== gid) &&
+              ArcadeTransport.registeredIds.includes(gid)) {
+            arcadeTransport.detach();
+            arcadeTransport.blocked = false;
+            resetArcadeButtons.forEach(reset => reset());
+            showArcadeGame(gid, { ...res, game_status: res.status });
+          }
+        }
         if (res && res.hex) {
           if ($("marioCanvas")) {
             drawMarioFrame($("marioCanvas"), res.hex);
@@ -3163,6 +3195,7 @@ async function suspendPhoneVision() {
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    syncDictation(null);
     suspendPhoneVision();
     if (state.arcadeActive) releaseArcadeControls();
     clearInterval(arcadeHeartbeatTimer);
@@ -3182,7 +3215,7 @@ window.addEventListener("pagehide", () => {
   clearTimeout(pollTimer);
   state.socket?.close();
   cancelCalibration();
-  dictation?.abort();
+  syncDictation(null);
 });
 function applyTheme(theme) {
   const norm = theme === "day" ? "day" : "night";

@@ -320,7 +320,9 @@ class ArcadeSession:
         self.keys_down = 0
         self.keys_pressed = 0
         self.current_hex = ""
-        self.simulated_mode = False
+        self._loop = None
+        self._closed = False
+        self.simulated_mode = getattr(controller, "port", None) == "SIMULATION"
         self.status = {
             "game_id": 0,
             "game_name": "None",
@@ -331,8 +333,8 @@ class ArcadeSession:
             "state": STATE_TITLE,
             "state_name": "TITLE",
             "progress": 0,
-            "source": "uninitialized",
-            "simulated": False,
+            "source": "simulator" if self.simulated_mode else "uninitialized",
+            "simulated": self.simulated_mode,
         }
 
     def is_hardware_available(self) -> bool:
@@ -370,6 +372,8 @@ class ArcadeSession:
     @synchronized
     def select_game(self, game_id: int, force_simulation: bool = False) -> Dict[str, Any]:
         """选择卡带：向 ESP32 下发正式指令或在显式离线模拟时切换本地卡带"""
+        if self._closed:
+            return {"status": "error", "error": "session_closed"}
         valid_ids = self.cartridges
         if type(game_id) is not int or game_id not in valid_ids:
             return {"status": "error", "error": "invalid_game_id", "message": f"不支持的街机编号: {game_id}"}
@@ -389,9 +393,10 @@ class ArcadeSession:
             self.current_cartridge._sound_sink=lambda kind,detail:self.sound_events.append((kind,detail)) if self.sound_enabled and self.sound_volume else None
             self.current_cartridge.init()
             self._refresh_simulator_status()
-            self.is_running = True
+            self._activate_simulator()
             return {"status": "ok", "source": "simulator", "simulated": True, "game_status": self.status}
 
+        self._cancel_loop()
         # 硬件模式：检查硬件是否就绪，离线时坚决诚实报错，严禁冒充成功
         if not self.is_hardware_available():
             self.is_running = False
@@ -438,6 +443,7 @@ class ArcadeSession:
         if self.current_cartridge:
             self.current_cartridge.start()
             self._refresh_simulator_status()
+            self._activate_simulator()
             return {"status": "ok", "source": "simulator", "simulated": True, "game_status": self.status}
         return {"status": "error", "error": "no_cartridge_selected"}
 
@@ -499,8 +505,7 @@ class ArcadeSession:
         self.is_running = False
         self.keys_down = 0
         self.keys_pressed = 0
-        if self.task and not self.task.done():
-            self.task.get_loop().call_soon_threadsafe(self.task.cancel)
+        self._cancel_loop()
 
         if not self.simulated_mode:
             if not self.is_hardware_available():
@@ -512,10 +517,10 @@ class ArcadeSession:
             return {"status":"ok","source":"esp32_hardware","simulated":False,"game_status":self.status}
 
         if self.current_cartridge:
-            self.current_cartridge.pause()
-        self.status["state"] = STATE_TITLE
-        self.status["state_name"] = "TITLE"
-        return {"status": "ok", "source": "simulator", "simulated": True}
+            self._clock.reset()
+            self.current_cartridge.reset()
+            self._refresh_simulator_status()
+        return {"status": "ok", "source": "simulator", "simulated": True, "game_status": dict(self.status)}
 
     @synchronized
     def key(self, key_name: str, is_down: bool) -> Dict[str, Any]:
@@ -523,6 +528,8 @@ class ArcadeSession:
         if not mask:
             return {"status": "error", "error": "invalid_key", "key": key_name}
 
+        if self.simulated_mode and not self.is_running:
+            return {"status": "error", "error": "game_stopped"}
         if is_down:
             if not (self.keys_down & mask):
                 self.keys_pressed |= mask
@@ -559,6 +566,8 @@ class ArcadeSession:
     def input_state(self, down, pressed):
         if any(type(v) is not int or not 0 <= v <= 255 for v in (down,pressed)):
             return {"status":"error","error":"invalid_input"}
+        if self.simulated_mode and not self.is_running:
+            return {"status": "error", "error": "game_stopped"}
         self.keys_down, self.keys_pressed = down, pressed
         if self.simulated_mode:
             if not self.current_cartridge:
@@ -769,8 +778,10 @@ class ArcadeSession:
         return names.get(gid, f"游戏 #{gid:03d}")
 
     @synchronized
-    def _simulator_step(self,dt):
-        if not self.simulated_mode or not self.current_cartridge:
+    def _simulator_step(self, dt, owner=None):
+        if owner is not None and owner is not self.task:
+            return None
+        if not self.is_running or not self.simulated_mode or not self.current_cartridge:
             return None
         def step(fixed_dt):
             self.current_cartridge.update(fixed_dt,self.keys_down,self.keys_pressed)
@@ -780,27 +791,73 @@ class ArcadeSession:
         self._refresh_simulator_status()
         return {"type":"arcade_frame","hex":self.current_hex,"status":dict(self.status),"simulated":True}
 
+    def _activate_simulator(self):
+        self.is_running = True
+        # Selection and start also run in controller/chat worker threads.
+        # Standalone sessions have no web loop and are stepped by their caller.
+        if self._loop is not None and (self.task is None or self.task.done()):
+            self._loop.call_soon_threadsafe(self._ensure_loop)
+
+    @synchronized
+    def _ensure_loop(self):
+        if self._closed or not self.simulated_mode or not self.is_running:
+            return
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self.run_loop())
+
+    def _cancel_loop(self):
+        task, self.task = self.task, None
+        if task is not None and not task.done():
+            task.get_loop().call_soon_threadsafe(task.cancel)
+
+    @synchronized
+    def _close(self):
+        self._closed = True
+        self.is_running = False
+        self._loop = self.broadcast_fn = None
+        self.current_cartridge = None
+        task = self.task
+        self._cancel_loop()
+        return task
+
     async def run_loop(self):
-        """Explicit simulator only; serialize physics with input/switch/snapshot calls."""
-        self.is_running=True
+        """Only the current task can advance or broadcast this session."""
+        owner = asyncio.current_task()
         last_time=time.monotonic()
-        while self.is_running:
+        while self.is_running and self.task is owner:
             now=time.monotonic();dt=now-last_time;last_time=now
-            frame=await asyncio.to_thread(self._simulator_step,dt)
-            if frame and self.broadcast_fn:
-                result=self.broadcast_fn(frame)
+            frame=await asyncio.to_thread(self._simulator_step,dt,owner)
+            broadcast = self.broadcast_fn
+            if frame and self.task is owner and broadcast:
+                result = broadcast(frame)
                 if inspect.isawaitable(result):
                     await result
             await asyncio.sleep(.033)
 
 
 _session: Optional[ArcadeSession] = None
+_session_lock = threading.Lock()
 
 
 def get_arcade_session(controller=None, broadcast_fn=None) -> ArcadeSession:
     global _session
-    if _session is None:
-        _session = ArcadeSession(controller, broadcast_fn)
-    elif controller and _session.controller != controller:
-        _session.controller = controller
-    return _session
+    with _session_lock:
+        if _session is None or (controller is not None and _session.controller is not controller):
+            _session = ArcadeSession(controller, broadcast_fn)
+        return _session
+
+
+def bind_web_arcade(controller, broadcast_fn):
+    session = get_arcade_session(controller, broadcast_fn)
+    session._loop = asyncio.get_running_loop()
+    return session
+
+
+async def release_web_arcade(session):
+    global _session
+    task = await asyncio.to_thread(session._close)
+    if task is not None:
+        await asyncio.gather(task, return_exceptions=True)
+    with _session_lock:
+        if _session is session:
+            _session = None

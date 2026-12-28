@@ -735,8 +735,6 @@ async def handle_game(request: web.Request):
         arcade=get_arcade_session(controller,broadcast_ws)
         if hasattr(controller,'_arbiter'):controller._arbiter.claim_user()
         result=await asyncio.to_thread(arcade.legacy_control,gid,action,key,down)
-        if arcade.simulated_mode and (not arcade.task or arcade.task.done()):
-            arcade.task=asyncio.create_task(arcade.run_loop())
         return web.json_response(result,status=200 if result.get('status')=='ok' else 409)
     except (ValueError,TypeError) as e:
         return web.json_response({'status':'error','error':str(e)},status=400)
@@ -772,14 +770,10 @@ async def handle_arcade(request: web.Request):
             if res.get("status") != "ok":
                 status_code = 400 if res.get("error") == "invalid_game_id" else 503
                 return web.json_response(res, status=status_code)
-            if arcade.simulated_mode and (not arcade.task or arcade.task.done()):
-                arcade.task = asyncio.create_task(arcade.run_loop())
             return web.json_response(res)
 
         elif action == "start":
             res = await asyncio.to_thread(arcade.start, force_simulation=force_sim)
-            if arcade.simulated_mode and (not arcade.task or arcade.task.done()):
-                arcade.task = asyncio.create_task(arcade.run_loop())
             return web.json_response(res)
         elif action == "pause":
             return web.json_response(await asyncio.to_thread(arcade.pause))
@@ -909,6 +903,7 @@ async def handle_status(request: web.Request):
 
     return web.json_response({
         "status": "online",
+        "simulated": False,
         "host_ip": local_ip,
         "lan_url": f"http://{local_ip}:{WEB_PORT}",
         "pairing_token": policy.token if is_trusted_client else None,
@@ -1188,6 +1183,8 @@ async def on_startup(app: web.Application):
     server_loop = asyncio.get_running_loop()
     agent = pro_api = None
     try:
+        from arcade_runner import bind_web_arcade
+        app["cleanup_state"]["arcade"] = bind_web_arcade(controller, broadcast_ws)
         await _start_services(app)
     except BaseException:
         # aiohttp may skip cleanup handlers when startup fails.
@@ -1502,6 +1499,10 @@ async def on_cleanup(app: web.Application):
     chat_stopped = (len(pending_jobs) == 0)
     cleanup_state['chat_stopped'] = chat_stopped
     cleanup_state['pending_chat_jobs'] = pending_jobs
+    arcade = cleanup_state.pop("arcade", None)
+    if arcade is not None:
+        from arcade_runner import release_web_arcade
+        await release_web_arcade(arcade)
     if not chat_stopped:
         print(f"[WebServer] 聊天交互工作仍在排队或执行中 (未完成工作记录数: {len(pending_jobs)})")
 
