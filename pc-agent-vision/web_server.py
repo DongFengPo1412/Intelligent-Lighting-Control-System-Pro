@@ -322,6 +322,22 @@ def get_active_chat_jobs() -> List[ChatJob]:
         return list(jobs.values())
 
 
+def _live_service_threads(api, voice_listener):
+    """Use the same worker set for shutdown and restart eligibility."""
+    candidates = [getattr(voice_listener, name, None) for name in (
+        '_process_thread', '_worker_thread', '_watchdog_thread',
+        '_teardown_thread', '_barge_thread',
+    )]
+    for name in ('vision', 'music'):
+        worker = getattr(getattr(api, name, None), 'thread', None)
+        if isinstance(worker, threading.Thread):
+            candidates.append(worker)
+    scan = getattr(api, "_scan_worker", None)
+    if isinstance(scan, threading.Thread):
+        candidates.append(scan)
+    return [t for t in candidates if t is not None and t.is_alive()]
+
+
 def check_reinit_allowed():
     """检查是否允许重新初始化服务（存在旧任务或旧线程时严禁盲目清空覆盖）"""
     lock = globals().get('chat_job_lock')
@@ -341,18 +357,9 @@ def check_reinit_allowed():
         live_tasks = [t for t in active_chat_tasks if not t.done()]
         if live_tasks:
             raise RuntimeError(f"Cannot re-initialize application: previous chat tasks are still running ({live_tasks})")
-    cur_listener = globals().get('listener')
-    if cur_listener and hasattr(cur_listener, 'has_live_threads') and cur_listener.has_live_threads():
-        live_threads = [
-            th.name for th in (
-                getattr(cur_listener, '_process_thread', None),
-                getattr(cur_listener, '_worker_thread', None),
-                getattr(cur_listener, '_watchdog_thread', None),
-                getattr(cur_listener, '_teardown_thread', None)
-            ) if th and th.is_alive()
-        ]
-        if live_threads:
-            raise RuntimeError(f"Cannot re-initialize application: previous listener threads are still alive ({live_threads})")
+    live = _live_service_threads(globals().get('pro_api'), globals().get('listener'))
+    if live:
+        raise RuntimeError(f"Cannot re-initialize application: active workers {[t.name for t in live]}")
 
     # 检查存活的预热工作线程与延后清理线程
     for th in threading.enumerate():
@@ -1442,6 +1449,7 @@ async def on_cleanup(app: web.Application):
         }
 
     # 1. 停止后台周期任务、视觉采集与音乐播放，禁止接收新交互 (在所属事件循环关闭前完成异步收尾)
+    stop_failure = None
     if pro_api:
         try:
             if hasattr(pro_api, 'stop_tasks'):
@@ -1451,6 +1459,8 @@ async def on_cleanup(app: web.Application):
             cleanup_state['pro_api_tasks_stopped'] = True
             cleanup_state['pro_api_cleaned'] = True
         except Exception as ex:
+            stop_failure = str(ex)
+            cleanup_state['task_stop_error'] = stop_failure
             print(f"[WebServer] pro_api 任务停止异常: {ex}")
 
     if app.get('discovery'):
@@ -1461,7 +1471,6 @@ async def on_cleanup(app: web.Application):
 
     # 2. 在事件循环仍运行时，停止监听并等待正在执行的交互
     listener_stopped = True
-    active_listener_threads = []
     if listener:
         # 在线程池中执行 stop，避免阻塞 asyncio 事件循环导致工作线程死锁
         stop_ok = await asyncio.to_thread(listener.stop, 2.0)
@@ -1469,14 +1478,6 @@ async def on_cleanup(app: web.Application):
         if not stop_ok or has_live:
             listener_stopped = False
             pending = list(getattr(listener, 'stop_pending_threads', []))
-            active_listener_threads = [
-                th for th in (
-                    getattr(listener, '_process_thread', None),
-                    getattr(listener, '_worker_thread', None),
-                    getattr(listener, '_watchdog_thread', None),
-                    getattr(listener, '_teardown_thread', None),
-                ) if th and th.is_alive()
-            ]
             print(f"[WebServer] 监听器停止未完成 (超时挂起或有存活工作/收尾线程: {pending})")
 
     cleanup_state['listener_stopped'] = listener_stopped
@@ -1498,7 +1499,8 @@ async def on_cleanup(app: web.Application):
         print(f"[WebServer] 聊天交互工作仍在排队或执行中 (未完成工作记录数: {len(pending_jobs)})")
 
     # 汇总所有未退出的活跃交互与监听工作
-    all_interactions_stopped = listener_stopped and chat_stopped
+    active_workers = _live_service_threads(pro_api, listener)
+    all_interactions_stopped = listener_stopped and chat_stopped and not active_workers
 
     # 3. 确认所有使用者（监听器与底层聊天工作）退出后，再关闭记忆数据库和控制器；超时则保留资源、报告未完成
     target_ctrl = controller
@@ -1565,7 +1567,7 @@ async def on_cleanup(app: web.Application):
         warmup_ok = app.get('warmup_state', {}).get('exit_complete')
         no_errors = len(cleanup_state.get('close_errors', {})) == 0
         cleanup_state['exit_complete'] = bool(
-            (warmup_ok is not False)
+            (warmup_ok is not False) and stop_failure is None
             and no_errors
             and cleanup_state.get('memory_closed', False)
             and cleanup_state.get('controller_closed', False)
@@ -1576,14 +1578,14 @@ async def on_cleanup(app: web.Application):
         cleanup_state['controller_closed'] = False
         cleanup_state['memory_closed'] = False
         cleanup_state['deferred_cleaned'] = False
-        cleanup_state['unresponsive_threads'] = list(active_listener_threads)
+        cleanup_state['unresponsive_threads'] = list(active_workers)
         cleanup_state['pending_chat_jobs'] = list(pending_jobs)
         cleanup_state['retained_resources']['controller'] = target_ctrl
         cleanup_state['retained_resources']['memory'] = target_memory
         cleanup_state['deferred_cleanup_scheduled'] = True
-        print(f"[WebServer] 交互或监听退出未完成，保持控制器与记忆库引用，安排安全延后清理 (保护监听线程数: {len(active_listener_threads)}, 保护聊天工作数: {len(pending_jobs)})")
+        print(f"[WebServer] 交互或监听退出未完成，保持控制器与记忆库引用，安排安全延后清理 (保护工作线程数: {len(active_workers)}, 保护聊天工作数: {len(pending_jobs)})")
 
-        target_listener_threads = list(active_listener_threads)
+        target_workers = list(active_workers)
         target_chat_jobs = list(pending_jobs)
 
         def _safe_deferred_cleanup():
@@ -1591,8 +1593,8 @@ async def on_cleanup(app: web.Application):
             max_wait_total = float(os.environ.get('KURISU_DEFERRED_CLEANUP_TIMEOUT', '3.0'))
             deadline = time.monotonic() + max_wait_total
 
-            # 1. 等待未退出的监听器专用线程 (真正随任务退出而终止的独立 OS 线程)
-            for th in target_listener_threads:
+            # 1. 等待未退出的采集、播放与监听线程 (真正随任务退出而终止的独立 OS 线程)
+            for th in target_workers:
                 if th and th.is_alive():
                     remaining = max(0.0, deadline - time.monotonic())
                     if remaining > 0.0:
@@ -1606,7 +1608,10 @@ async def on_cleanup(app: web.Application):
                         job.wait(timeout=remaining)
 
             # 到期后重新检查完成状态
-            still_alive_threads = [th for th in target_listener_threads if th and th.is_alive()]
+            still_alive_threads = _live_service_threads(target_api, target_listener)
+            for worker in target_workers:
+                if worker.is_alive() and worker not in still_alive_threads:
+                    still_alive_threads.append(worker)
             still_pending_jobs = [j for j in target_chat_jobs if not j.is_done()]
             if still_alive_threads or still_pending_jobs:
                 # 超时仍有任务未完成：继续保留资源并报告未完成，禁止关闭控制器与记忆库、禁止标记清理完成
@@ -1617,22 +1622,47 @@ async def on_cleanup(app: web.Application):
                 cleanup_state['unresponsive_threads'] = still_alive_threads
                 cleanup_state['pending_chat_jobs'] = still_pending_jobs
                 print(f"[WebServer] 延后清理截止时间到达，仍有任务存活 (线程: {[th.name for th in still_alive_threads]}, 聊天工作: {still_pending_jobs})，继续保留控制器与记忆库，禁止关闭，标记退出未完成")
+                # Keep the bounded shutdown deadline. Resource users that
+                # return later still need an owner after the event loop exits.
+                def wait_for_release():
+                    for job in still_pending_jobs:
+                        job.wait()
+                    remaining = still_alive_threads
+                    while remaining:
+                        for worker in remaining:
+                            worker.join()
+                        remaining = _live_service_threads(target_api, target_listener)
+                    _finish_cleanup()
+
+                late = threading.Thread(target=wait_for_release, daemon=True,
+                                        name="webserver_deferred_cleanup_late")
+                cleanup_state["late_cleanup_thread"] = late
+                late.start()
             else:
-                # 所有线程与聊天工作均已安全完成：此时方可关闭记忆数据库与控制器
-                _close_shared_resources()
-                cleanup_state['deferred_cleaned'] = True
-                warmup_ok = app.get('warmup_state', {}).get('exit_complete', True)
-                no_errors = len(cleanup_state.get('close_errors', {})) == 0
-                cleanup_state['exit_complete'] = bool(
-                    (warmup_ok is not False)
-                    and no_errors
-                    and cleanup_state.get('memory_closed', False)
-                    and cleanup_state.get('controller_closed', False)
-                )
-                if cleanup_state['exit_complete']:
-                    print("[WebServer] 活跃工作/收尾任务已全部完成，延后关闭记忆库与 controller 完成。")
-                else:
-                    print(f"[WebServer] 延后关闭存在异常，标记 exit_complete=False: {cleanup_state.get('close_errors')}")
+                _finish_cleanup()
+
+        def _finish_cleanup():
+            # Only the final waiter closes the shared resources.
+            cleanup_state['listener_stopped'] = True
+            cleanup_state['chat_stopped'] = True
+            cleanup_state['pro_api_tasks_stopped'] = True
+            cleanup_state['pro_api_cleaned'] = True
+            cleanup_state['unresponsive_threads'] = []
+            cleanup_state['pending_chat_jobs'] = []
+            _close_shared_resources()
+            cleanup_state['deferred_cleaned'] = True
+            warmup_ok = app.get('warmup_state', {}).get('exit_complete', True)
+            no_errors = len(cleanup_state.get('close_errors', {})) == 0
+            cleanup_state['exit_complete'] = bool(
+                (warmup_ok is not False)
+                and no_errors
+                and cleanup_state.get('memory_closed', False)
+                and cleanup_state.get('controller_closed', False)
+            )
+            if cleanup_state['exit_complete']:
+                print("[WebServer] 活跃工作/收尾任务已全部完成，延后关闭记忆库与 controller 完成。")
+            else:
+                print(f"[WebServer] 延后关闭存在异常，标记 exit_complete=False: {cleanup_state.get('close_errors')}")
 
         deferred_th = threading.Thread(target=_safe_deferred_cleanup, daemon=True, name="webserver_deferred_cleanup")
         deferred_th.start()

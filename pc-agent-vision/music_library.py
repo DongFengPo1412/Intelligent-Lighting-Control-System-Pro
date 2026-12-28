@@ -137,7 +137,7 @@ class MusicLibrary:
         finally:
             pending.unlink(missing_ok=True)
 
-    def scan(self, *, new_root=None):
+    def scan(self, *, new_root=None, cancelled=None):
         with self.lock:
             if self.scanning:
                 raise ValueError("曲库正在扫描，请稍后再试。")
@@ -156,10 +156,14 @@ class MusicLibrary:
 
             # Do not follow directory links or junctions into another library.
             for directory, dirs, names in os.walk(folder, followlinks=False, onerror=check_root):
+                if cancelled is not None and cancelled.is_set():
+                    return
                 dirs[:] = [
                     d for d in dirs if safe_directory(Path(directory) / d, folder)
                 ]
                 for name in names:
+                    if cancelled is not None and cancelled.is_set():
+                        return
                     path = Path(directory) / name
                     if path.suffix.lower() not in EXTENSIONS:
                         continue
@@ -208,6 +212,8 @@ class MusicLibrary:
                 key=lambda t: (normalized(t["artist"]), normalized(t["title"]), t["id"])
             )
             with self.lock:
+                if cancelled is not None and cancelled.is_set():
+                    return
                 # Publish only a fully scanned, successfully persisted catalog.
                 if new_root is not None:
                     self._save_root(root)

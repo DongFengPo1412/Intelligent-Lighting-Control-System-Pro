@@ -149,3 +149,77 @@ class CameraOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(expired, [current])
         self.assertFalse(self.hub.started)
         self.assertFalse(self.hub.status()["awaiting_first_frame"])
+
+    async def test_cleanup_still_stops_playback_and_scan_after_camera_error(self):
+        from unittest.mock import Mock
+        self.api.life_task = None
+        self.api.playback = Mock()
+        scan = self.api.scan_task = asyncio.create_task(asyncio.sleep(60))
+        with patch.object(self.hub, "stop", side_effect=RuntimeError("camera busy")):
+            with self.assertRaisesRegex(RuntimeError, "camera busy"):
+                await self.api.stop_tasks()
+        self.api.playback.stop.assert_called_once_with(False)
+        self.assertTrue(scan.cancelled())
+        self.assertIsNone(self.api.scan_task)
+
+    async def test_active_library_scan_is_signalled_and_joined(self):
+        from unittest.mock import Mock
+        started = threading.Event()
+
+        def scan(*, cancelled):
+            started.set()
+            cancelled.wait(5)
+
+        self.api.library = SimpleNamespace(root="test", scan=scan)
+        self.api.playback = Mock()
+        self.api.scan_task = None
+        with patch.object(self.api, "_life_clock", new=lambda: asyncio.sleep(0)):
+            self.api.start()
+            self.assertTrue(started.wait(1))
+            await self.api.stop_tasks()
+        self.assertTrue(self.api._stop_scan.is_set())
+        self.assertFalse(self.api._scan_worker.is_alive())
+
+    async def test_shutdown_holds_resources_until_all_device_threads_exit(self):
+        import web_server as server
+        from unittest.mock import Mock
+        import os
+
+        for kind in ("vision", "music", "barge"):
+            with self.subTest(kind=kind):
+                release = threading.Event()
+                worker = threading.Thread(target=release.wait, args=(8,), daemon=True)
+                controller, memory = Mock(), Mock(closed=False)
+                memory.close.side_effect = lambda: setattr(memory, "closed", True)
+                listener = SimpleNamespace(stop=lambda _: kind != "barge",
+                                           has_live_threads=lambda: kind == "barge",
+                                           _barge_thread=worker if kind == "barge" else None)
+                api = object.__new__(ProApi)
+                api.agent = SimpleNamespace(memory=memory)
+                api.vision, api.music, api.playback = Mock(), Mock(), Mock()
+                api.life_task = api.scan_task = None
+                if kind != "barge":
+                    getattr(api, kind).thread = worker
+                state = {"retained_resources": {}}
+                app = {"cleanup_state": state, "warmup_state": {"abort_event": threading.Event(), "thread": None}}
+                with patch.multiple(server, listener=listener, pro_api=api, agent=api.agent,
+                                    controller=controller, shutting_down=False), \
+                        patch.object(server, "release_light_controller"), \
+                        patch.dict(os.environ, KURISU_DEFERRED_CLEANUP_TIMEOUT="0.03"):
+                    worker.start()
+                    try:
+                        await server.on_cleanup(app)
+                        await asyncio.to_thread(state["deferred_cleanup_thread"].join, 1)
+                        self.assertFalse(state["exit_complete"])
+                        memory.close.assert_not_called()
+                        controller.close.assert_not_called()
+                        with self.assertRaises(RuntimeError):
+                            server.check_reinit_allowed()
+                    finally:
+                        release.set()
+                        worker.join(1)
+                        if "late_cleanup_thread" in state:
+                            state["late_cleanup_thread"].join(1)
+                    self.assertTrue(state["exit_complete"])
+                    memory.close.assert_called_once()
+                    controller.close.assert_called_once()

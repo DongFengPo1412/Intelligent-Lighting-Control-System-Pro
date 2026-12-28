@@ -5,6 +5,7 @@ import json
 import math
 import os
 import time
+import threading
 import uuid
 from pathlib import Path
 from aiohttp import web
@@ -69,7 +70,14 @@ class ProApi:
     def start(self):
         self.life_task = asyncio.create_task(self._life_clock())
         if self.library.root and self.controller.port != "SIMULATION":
-            self.scan_task = asyncio.create_task(asyncio.to_thread(self.library.scan))
+            self._stop_scan = threading.Event()
+            # Track the actual worker: cancelling an asyncio wrapper cannot
+            # interrupt a blocked filesystem read.
+            self._scan_worker = threading.Thread(
+                target=self.library.scan, kwargs={"cancelled": self._stop_scan},
+                name="music_library_scan", daemon=True,
+            )
+            self._scan_worker.start()
 
     def music_status(self):
         result = self.playback.status()
@@ -532,17 +540,33 @@ class ProApi:
             self.life_task.cancel()
             await asyncio.gather(self.life_task, return_exceptions=True)
             self.life_task = None
-        await asyncio.to_thread(self.vision.stop)
-        try:
-            await asyncio.to_thread(self.playback.stop, False)
-        except ConnectionError as exc:
-            # A missing board ACK must not prevent local shutdown.
-            print(f"[Music] {exc}")
-        if self.scan_task:
-            if not self.scan_task.done():
-                self.scan_task.cancel()
-            await asyncio.gather(self.scan_task, return_exceptions=True)
+        worker = getattr(self, "_scan_worker", None)
+        if worker is not None:
+            self._stop_scan.set()
+        scan = self.scan_task
+        if scan is not None:
+            scan.cancel()
+
+        # Signal both consumers before waiting for either one's join timeout.
+        vision, playback = await asyncio.gather(
+            asyncio.to_thread(self.vision.stop),
+            asyncio.to_thread(self.playback.stop, False),
+            return_exceptions=True,
+        )
+        if scan is not None:
+            await asyncio.gather(scan, return_exceptions=True)
             self.scan_task = None
+        if worker is not None and worker.is_alive():
+            await asyncio.to_thread(worker.join, 1.0)
+            if worker.is_alive():
+                raise RuntimeError("Music library scan has not stopped")
+        if isinstance(playback, ConnectionError):
+            # A missing board ACK must not prevent local shutdown.
+            print(f"[Music] {playback}")
+            playback = None
+        for failure in (vision, playback):
+            if isinstance(failure, BaseException):
+                raise failure
 
     def close_resources(self):
         """确认使用者退出后，释放记忆数据库等底层共享持久化资源"""
