@@ -133,13 +133,22 @@ class Game026SpaceInvaders(BaseCartridge):
         if self._state == STATE_PAUSED:
             self._state = STATE_PLAYING
 
+    def _free_slot(self):
+        # The firmware shares the first four slots between both sides.
+        for slot, bullet in enumerate(self.bullets):
+            if not bullet.active:
+                return slot
+        return len(self.bullets) if len(self.bullets) < 4 else None
+
     def _fire_player_bullet(self):
-        for b in self.bullets:
-            if b.active and b.vy < 0:
-                return
-        self.bullets.append(Bullet(self.player_x, 13.0, -18.0))
+        slot = self._free_slot()
+        if slot is not None:
+            self.bullets[slot:slot + 1] = [Bullet(self.player_x, 13.0, -18.0)]
 
     def _spawn_alien_bomb(self):
+        slot = self._free_slot()
+        if slot is None:
+            return
         cols = []
         for c in range(4):
             for r in range(2, -1, -1):
@@ -155,7 +164,7 @@ class Game026SpaceInvaders(BaseCartridge):
                 row = r
                 break
         if row != -1:
-            self.bullets.append(Bullet(float(self.fleet_x + c * 3 + 1), float(self.fleet_y + row * 2 + 1), 9.0))
+            self.bullets[slot:slot + 1] = [Bullet(float(self.fleet_x + c * 3 + 1), float(self.fleet_y + row * 2 + 1), 9.0)]
 
     def update(self, dt: float, keys_down: int, keys_pressed: int):
         if dt > 0.05:
@@ -264,7 +273,6 @@ class Game026SpaceInvaders(BaseCartridge):
                     if b.y < 0.0 or b.y > 15.5:
                         b.active = False
 
-            self.bullets = [b for b in self.bullets if b.active]
 
     def render(self) -> bytearray:
         fb = bytearray(16 * 16 * 3)

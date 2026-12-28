@@ -156,7 +156,11 @@ void Game034Pacman::MoveGhost(PacGhost& g, float dt) {
     int cur_gx = (int)roundf(g.x);
     int cur_gy = (int)roundf(g.y);
 
-    if (fabsf(g.x - (float)cur_gx) < move_step && fabsf(g.y - (float)cur_gy) < move_step) {
+    // Turn at a crossed center, never at the center just left. Keep the
+    // unused part of this tick for movement in the new direction.
+    const float ahead = (cur_gx - g.x) * g.dir_x + (cur_gy - g.y) * g.dir_y;
+    if (ahead >= 0.0f && ahead < move_step) {
+        move_step -= ahead;
         g.x = (float)cur_gx;
         g.y = (float)cur_gy;
 
@@ -189,8 +193,8 @@ void Game034Pacman::MoveGhost(PacGhost& g, float dt) {
     g.y += (float)g.dir_y * move_step;
 
     if (cur_gy == 7) {
-        if (g.x < -0.5f) g.x = 15.5f;
-        else if (g.x > 15.5f) g.x = -0.5f;
+        if (g.x < -0.5f) g.x += 16.0f;
+        else if (g.x > 15.5f) g.x -= 16.0f;
     }
 }
 

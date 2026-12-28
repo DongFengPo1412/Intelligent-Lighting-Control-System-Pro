@@ -131,7 +131,7 @@ class TestArcadeTargetBatch1(unittest.TestCase):
 
         # Fire player bullet
         g.update(0.016, KEY_A, KEY_A)
-        self.assertTrue(any(b.vy < 0 for b in g.bullets))
+        self.assertTrue(any(b.active and b.vy < 0 for b in g.bullets))
 
     def test_07_pacman_maze_and_dot_consumption(self):
         g = Game034Pacman()

@@ -121,6 +121,8 @@ class Game034Pacman(BaseCartridge):
             Ghost(8.0, 7.0, 255, 105, 180, 3.8),
             Ghost(7.0, 8.0, 0, 255, 255, 3.6),
         ]
+        self.ghosts[1].dir_x = -1
+        self.ghosts[2].dir_x, self.ghosts[2].dir_y = 0, 1
         self.frightened_timer = 0.0
 
     def reset(self):
@@ -182,7 +184,10 @@ class Game034Pacman(BaseCartridge):
         cur_gx = int(round(g.x))
         cur_gy = int(round(g.y))
 
-        if abs(g.x - cur_gx) < move_step and abs(g.y - cur_gy) < move_step:
+        # Only turn at a center ahead of us, consuming the distance to it.
+        ahead = (cur_gx - g.x) * g.dir_x + (cur_gy - g.y) * g.dir_y
+        if 0 <= ahead < move_step:
+            move_step -= ahead
             g.x = float(cur_gx)
             g.y = float(cur_gy)
             dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -202,9 +207,9 @@ class Game034Pacman(BaseCartridge):
 
         if cur_gy == 7:
             if g.x < -0.5:
-                g.x = 15.5
+                g.x += 16.0
             elif g.x > 15.5:
-                g.x = -0.5
+                g.x -= 16.0
 
     def update(self, dt: float, keys_down: int, keys_pressed: int):
         if dt > 0.05:

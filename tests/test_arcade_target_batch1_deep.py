@@ -234,7 +234,7 @@ class TestArcadeBatch1Deep(unittest.TestCase):
             if g.state != STATE_PLAYING:
                 break
             key, fire = 0, 0
-            threats = [b for b in g.bullets if b.vy > 0 and b.y > 7.5 and abs(b.x - g.player_x) < 2.0]
+            threats = [b for b in g.bullets if b.active and b.vy > 0 and b.y > 7.5 and abs(b.x - g.player_x) < 2.0]
             if threats:
                 t = min(threats, key=lambda b: abs(b.x - g.player_x))
                 go_right = t.x <= g.player_x
