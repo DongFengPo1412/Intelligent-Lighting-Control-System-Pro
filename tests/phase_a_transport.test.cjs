@@ -5,6 +5,81 @@ const {ArcadeTransport,nativeExchange}=require("../pc-agent-vision/web_app/arcad
 const ok={status:"ok",game_status:{active:true,game_id:1,state:1}};
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 
+test("preview input belongs to the current selection and service",async () => {
+  const {createEnvironment}=require("./test_phone_camera_requests.cjs");
+  const ok=body=>({ok:true,status:200,json:async()=>body});
+  const timers=new Map(), commands=[];
+  const button=page=>({dataset:{page},classList:{toggle(){}},setAttribute(){},removeAttribute(){}});
+  const games=button("interaction"), overview=button("overview");
+  let service="one", simulated=true, selection=1, gid=33, online=true, hold;
+  const env=createEnvironment({
+    hash:"#interaction", groups:{"[data-page]":[games,overview]},
+    setInterval:(fn,ms)=>{timers.set(ms,fn);return ms;}, clearInterval:ms=>timers.delete(ms),
+    fetchHook:async(url,opts,body)=>{
+      if(url==="/api/status"){
+        if(!online) throw Error("offline");
+        return ok({status:"online",is_connected:true,simulated,arcade_service:service});
+      }
+      const game={service_id:service,selection,game_id:gid,state:1,simulated};
+      if(url==="/api/arcade/frame"){
+        const frame=ok({running:!!gid,status:game,simulated,hex:""});
+        if(hold)await hold;
+        return frame;
+      }
+      if(url==="/api/arcade"){
+        commands.push(body);
+        return ok({status:"ok",game_status:game,simulated});
+      }
+      if(url==="/api/pro/status")return ok({vision:{running:false},music:{}});
+      if(url==="/api/pro/frame")return ok({mode:1,pixels:"000000".repeat(256)});
+    }
+  });
+  const ui=env.elements;
+  const refresh=()=>env.eventListeners["refreshStatus:click"]();
+  const frame=()=>timers.get(250)();
+  const press=async()=>{
+    commands.length=0;
+    for(const event of ["keydown","keyup"])
+      env.eventListeners["window:"+event]({key:"ArrowLeft",preventDefault(){}});
+    await turn();
+    return commands.filter(c=>c.action==="input").map(c=>c.down);
+  };
+  await turn();await frame();
+  assert.deepEqual(await press(),[1,0]);
+  for(gid of [33,41]){
+    ++selection;await frame();
+    overview.onclick();await turn();games.onclick();await frame();
+    // Even a delayed PLAYING status from the same selection must stay blocked.
+    assert.deepEqual(await press(),[]);
+    ++selection;await frame();
+    assert.deepEqual(await press(),[1,0]);
+    assert.equal(commands[0].expected_game.selection,selection);
+    assert.equal(commands[0].expected_game.game_id,gid);
+    assert.equal(commands[0].expected_game.service_id,service);
+  }
+  online=false;await refresh();
+  online=true;await refresh();await frame();
+  assert.deepEqual(await press(),[]);
+  ++selection;await frame();
+  assert.deepEqual(await press(),[1,0]);
+  let release;
+  hold=new Promise(resolve=>{release=resolve;});
+  const late=frame();await turn();
+  service="two";gid=0;await refresh();
+  release();await late;hold=null;await frame();
+  assert.equal(ui.marioContainer.style.display,"none");
+  assert.equal(ui.marioStateTag.textContent,"");
+  assert.equal(ui.arcadeGameTitle.textContent,"");
+  gid=33;selection=1;await frame();
+  assert.deepEqual(await press(),[1,0]);
+  simulated=false;gid=41;service="three";await refresh();
+  commands.length=0;
+  for(const id of ["marioStartBtn","arcadePauseBtn","marioResetBtn"])
+    await ui[id].onclick({preventDefault(){}});
+  assert.equal(ui.marioContainer.style.display,"none");
+  assert.deepEqual(commands,[]);
+});
+
 test("gamepad controls follow the current display and cartridge",async t=>{
   const {createEnvironment}=require("./test_phone_camera_requests.cjs");
   const click={preventDefault(){}};

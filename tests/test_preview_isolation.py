@@ -111,6 +111,54 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
                     await client.post("/api/arcade", json={"action": "exit"})
             self.assertIsNone(session.task)
 
+    async def test_same_game_reselection_rejects_stale_input_and_pause(self):
+        app = web_server.create_app(simulate=True, no_audio=True)
+        async with TestClient(TestServer(app)) as client:
+            service = (await (await client.get("/api/status")).json())["arcade_service"]
+            for gid, mode, title in ((33, 19, "贪吃蛇"), (41, 21, "俄罗斯方块")):
+                with self.subTest(gid=gid):
+                    await client.post("/api/mode", json={"mode": mode})
+                    first = await (await client.get("/api/arcade/frame")).json()
+                    old = {k: first["status"][k] for k in ("service_id", "selection", "game_id", "simulated")}
+                    self.assertEqual(old["service_id"], service)
+                    self.assertEqual(old["game_id"], gid)
+                    await client.post("/api/arcade", json={"action": "pause", "expected_game": old})
+                    await client.post("/api/chat", json={"message": "我要玩" + title})
+                    status = await (await client.post("/api/arcade", json={"action": "status"})).json()
+                    current = status["game_status"]
+                    self.assertEqual((current["game_id"], current["state"]), (gid, 1))
+                    self.assertGreater(current["selection"], old["selection"])
+                    for action in ("pause", "heartbeat", "reset", "input", "exit"):
+                        reply = await client.post("/api/arcade", json={
+                            "expected_game": old, "action": action, "down": 4, "pressed": 4
+                        })
+                        self.assertEqual(reply.status, 409)
+                        self.assertEqual((await reply.json())["error"], "stale_arcade")
+                    self.assertEqual(arcade_runner.get_arcade_session().status["state"], 1)
+                    fresh = dict(old, selection=current["selection"])
+                    reply = await client.post("/api/arcade", json={"action": "pause", "expected_game": fresh})
+                    self.assertEqual((await reply.json())["game_status"]["state"], 2)
+
+    async def test_empty_preview_and_commands_from_a_previous_service(self):
+        previous = None
+        for _ in range(2):
+            app = web_server.create_app(simulate=True, no_audio=True)
+            async with TestClient(TestServer(app)) as client:
+                frame = await (await client.get("/api/arcade/frame")).json()
+                self.assertTrue(frame["simulated"] and frame["status"]["simulated"])
+                self.assertFalse(frame["running"])
+                self.assertEqual(frame["hex"], "")
+                self.assertEqual(frame["source"], "simulator")
+                service = frame["status"]["service_id"]
+                if previous:
+                    self.assertNotEqual(previous, service)
+                    reply = await client.post("/api/arcade", json={
+                        "action": "select", "game_id": 33, "service_id": previous
+                    })
+                    self.assertEqual(reply.status, 409)
+                    self.assertIsNone(arcade_runner.get_arcade_session().task)
+                previous = service
+
     async def test_probe_isolates_failure_and_closes_every_opened_handle(self):
         app = web.Application()
         api = SimpleNamespace(controller=SimpleNamespace(port="test"))
