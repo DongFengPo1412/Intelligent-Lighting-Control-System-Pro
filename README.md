@@ -74,9 +74,11 @@ The [game guide](scripts/test_arcade_game_guides.cjs), [HTTP](scripts/test_phase
 
 Project validation includes a complete ESP-IDF build, Python runtime/protocol and voice regressions, real C++ engine tests, real Opus encode/decode, browser simulation checks and Android compilation/signature verification. **Those offline checks involved no device operation. Later board receipts and audio-sample checks are documented separately and do not establish full-system acceptance.** Historical APKs contain the web assets bundled at build time. To use the current interface offline, [rebuild the APK](android-app/README.md). Keep new builds, logs, caches and local models out of commits.
 
-[Jetson UART](jetson-nano/README_ZH.md) diagnostics use an idle session and verify mode readback. Canvas streams get a distinct session ID per start by default. When manual control blocks a write, the reply flags `mode_overridden`. The client checks `executed` for pixel writes and `cleared` for clear requests.
+Phone capture requests the front camera and stops if no front camera is available. Android attempts to release the camera even if preview shutdown fails. The server stops capture, playback and library scanning independently and waits for workers to finish before closing the controller and memory store.
 
-The [Phase C replay](docs/ARCADE_PHASE_C.md) compares checkpoints, final state, score, lives and step count against one saved input trace. In the firmware and Python simulator, 026 shares four projectile slots between the player and opponents. In 034, patrols turn at cell centers and retain the remaining travel distance through the tunnel.
+[Jetson UART](jetson-nano/README_ZH.md) diagnostics use an idle session and verify mode readback. Canvas streams get a distinct session ID per start by default. When manual control blocks a write, the reply flags `mode_overridden`. The client checks `executed` for pixel writes and `cleared` for clear requests. Once both ends confirm `owned_canvas`, the firmware checks the session ID before writing and rejects late frames from previous sessions. Use a single sender with older versions.
+
+The [Phase C replay](docs/ARCADE_PHASE_C.md) compares checkpoints, final state, score, lives and step count against one saved input trace. In the firmware and Python simulator, 026 shares four projectile slots between the player and opponents. In 034, patrols turn at cell centers and retain the remaining travel distance through the tunnel. Both versions round tunnel coordinates the same way, resume movement on the tick after a lost life and accept A/B to start or restart.
 
 ## Design differences and attribution
 
