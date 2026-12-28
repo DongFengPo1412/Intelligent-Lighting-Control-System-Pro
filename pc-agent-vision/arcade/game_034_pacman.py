@@ -2,6 +2,7 @@
 16x16 迷宫全豆漫游吞食 + 左右穿梭隧道 + 三色巡逻幽灵 + 大能量豆反噬逃跑态
 """
 
+import math
 import random
 from typing import Dict, Any, List
 from .base_cartridge import (
@@ -12,6 +13,8 @@ from .base_cartridge import (
     KEY_LEFT,
     KEY_RIGHT,
     KEY_START,
+    KEY_A,
+    KEY_B,
     STATE_TITLE,
     STATE_PLAYING,
     STATE_PAUSED,
@@ -38,6 +41,11 @@ WALL_MAP = [
     [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
     [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
 ]
+
+
+def _cell(value: float) -> int:
+    """Match roundf at both tunnel boundaries, including -0.5."""
+    return math.floor(value + 0.5) if value >= 0 else math.ceil(value - 0.5)
 
 
 class Ghost:
@@ -181,8 +189,8 @@ class Game034Pacman(BaseCartridge):
 
     def _move_ghost(self, g: Ghost, dt: float):
         move_step = g.speed * dt * (0.55 if g.is_frightened else 1.0)
-        cur_gx = int(round(g.x))
-        cur_gy = int(round(g.y))
+        cur_gx = _cell(g.x)
+        cur_gy = _cell(g.y)
 
         # Only turn at a center ahead of us, consuming the distance to it.
         ahead = (cur_gx - g.x) * g.dir_x + (cur_gy - g.y) * g.dir_y
@@ -218,12 +226,12 @@ class Game034Pacman(BaseCartridge):
         self.anim_timer += dt
 
         if self._state == STATE_TITLE:
-            if keys_pressed & (KEY_START | KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT):
+            if keys_pressed & (KEY_START | KEY_A | KEY_B | KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT):
                 self.start()
             return
 
         if self._state in (STATE_GAMEOVER, STATE_VICTORY):
-            if self.state_timer > 0.5 and (keys_pressed & (KEY_START | KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT)):
+            if self.state_timer > 0.5 and (keys_pressed & (KEY_START | KEY_A | KEY_B | KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT)):
                 self.start()
             return
 
@@ -246,7 +254,7 @@ class Game034Pacman(BaseCartridge):
             elif keys_down & KEY_RIGHT:
                 self.desired_dir_x, self.desired_dir_y = 1, 0
 
-            gx, gy = int(round(self.pac_x)), int(round(self.pac_y))
+            gx, gy = _cell(self.pac_x), _cell(self.pac_y)
             if self.desired_dir_x != self.pac_dir_x or self.desired_dir_y != self.pac_dir_y:
                 if self.desired_dir_x == -self.pac_dir_x and self.desired_dir_y == -self.pac_dir_y and (self.pac_dir_x != 0 or self.pac_dir_y != 0):
                     self.pac_dir_x = self.desired_dir_x
@@ -278,7 +286,7 @@ class Game034Pacman(BaseCartridge):
                 elif self.pac_x > 15.5:
                     self.pac_x = -0.5
 
-            cur_x, cur_y = int(round(self.pac_x)), int(round(self.pac_y))
+            cur_x, cur_y = _cell(self.pac_x), _cell(self.pac_y)
             if 0 <= cur_x < 16 and 0 <= cur_y < 16:
                 if self.grid[cur_y][cur_x] == 1:
                     self.grid[cur_y][cur_x] = 0
@@ -320,6 +328,7 @@ class Game034Pacman(BaseCartridge):
                         if self.lives > 1:
                             self.lives -= 1
                             self._reset_positions()
+                            return
                         else:
                             self.lives = 0
                             self._state = STATE_GAMEOVER
@@ -344,13 +353,13 @@ class Game034Pacman(BaseCartridge):
                 elif self.grid[y][x] == 2:
                     fb[idx : idx + 3] = bytes([255, 255, 255])
 
-        px, py = int(round(self.pac_x)), int(round(self.pac_y))
+        px, py = _cell(self.pac_x), _cell(self.pac_y)
         if 0 <= px < 16 and 0 <= py < 16:
             idx = (py * 16 + px) * 3
             fb[idx : idx + 3] = bytes([255, 255, 0])
 
         for g in self.ghosts:
-            gx, gy = int(round(g.x)), int(round(g.y))
+            gx, gy = _cell(g.x), _cell(g.y)
             if 0 <= gx < 16 and 0 <= gy < 16:
                 idx = (gy * 16 + gx) * 3
                 if g.is_frightened:

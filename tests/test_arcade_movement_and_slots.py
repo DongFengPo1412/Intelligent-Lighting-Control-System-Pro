@@ -38,6 +38,37 @@ class MovementAndSlotTests(unittest.TestCase):
                     moved |= abs(ghost.x - start[0]) + abs(ghost.y - start[1]) > 0.5
                 self.assertTrue(moved)
 
+    def test_collision_reset_and_tunnel_scoring(self):
+        for index in range(3):
+            game = maze.Game034Pacman()
+            game.init()
+            game.start()
+            initial = [(g.x, g.y) for g in game.ghosts]
+            game.ghosts[index].x, game.ghosts[index].y = game.pac_x, game.pac_y
+            game.update(0.016667, 0, 0)
+            self.assertEqual(game.lives, 2)
+            self.assertEqual([(g.x, g.y) for g in game.ghosts], initial)
+        game.pac_x, game.pac_y = 15.44, 7.0
+        game.pac_dir_x = game.desired_dir_x = 1
+        game.grid[7][0] = 1
+        game.update(0.016667, 0, 0)
+        self.assertEqual(game.grid[7][0], 1)
+        game.update(0.016667, 0, 0)
+        self.assertEqual(game.grid[7][0], 0)
+
+    def test_action_buttons_start_and_restart(self):
+        for key in (maze.KEY_A, maze.KEY_B):
+            game = maze.Game034Pacman()
+            game.init()
+            game.update(0.016667, key, key)
+            self.assertEqual(game.state, maze.STATE_PLAYING)
+            game._state = maze.STATE_GAMEOVER
+            game.update(0.016667, key, key)
+            self.assertEqual(game.state, maze.STATE_GAMEOVER)
+            game.state_timer = 0.51
+            game.update(0.016667, key, key)
+            self.assertEqual(game.state, maze.STATE_PLAYING)
+
     def test_tunnel_preserves_remaining_step(self):
         game = maze.Game034Pacman()
         game.init()

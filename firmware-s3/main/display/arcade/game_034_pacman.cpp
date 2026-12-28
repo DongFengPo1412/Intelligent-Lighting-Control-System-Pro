@@ -321,6 +321,7 @@ void Game034Pacman::Update(float dt, uint16_t keys_down, uint16_t keys_pressed) 
                     if (lives_ > 1) {
                         lives_--;
                         ResetPositions();
+                        return;  // Resume all reset actors together on the next tick.
                     } else {
                         lives_ = 0;
                         state_ = STATE_GAMEOVER;
