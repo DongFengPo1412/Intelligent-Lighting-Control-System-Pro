@@ -122,7 +122,10 @@ public class FrontCameraBridge {
                     break;
                 }
             }
-            if (camId == -1) camId = 0;
+            if (camId == -1) {
+                stop();
+                return false;
+            }
             mCamera = Camera.open(camId);
             Camera.Parameters params = mCamera.getParameters();
             Camera.Size best = null;
@@ -287,12 +290,12 @@ public class FrontCameraBridge {
         mCurrentSessionId = null;
         mVisionToken = "";
         if (mCamera != null) {
-            try {
-                mCamera.setPreviewCallback(null);
-                mCamera.stopPreview();
-                mCamera.release();
-            } catch (Exception ignored) {}
+            Camera camera = mCamera;
             mCamera = null;
+            // An earlier driver failure must not skip release.
+            try { camera.setPreviewCallback(null); } catch (Exception ignored) {}
+            try { camera.stopPreview(); } catch (Exception ignored) {}
+            try { camera.release(); } catch (Exception ignored) {}
         }
         if (mSurface != null) {
             try { mSurface.release(); } catch (Exception ignored) {}

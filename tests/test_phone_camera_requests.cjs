@@ -752,6 +752,27 @@ async function runTests() {
     return { running: true, source: 'remote', session_id: id, mode: 'pet', vision_token: 'token-' + id };
   }
 
+  for (const facing of ["user", "environment"]) {
+    let requested, stopped = 0;
+    const track = {getSettings: () => ({facingMode: facing}), stop: () => stopped++};
+    const stream = {getTracks: () => [track], getVideoTracks: () => [track]};
+    const env = gameEnvironment(null, {
+      mediaDevices: {getUserMedia: async options => { requested = options.video; return stream; }},
+      fetchHook: async (url, options) => {
+        if (url === "/api/pro/vision") {
+          return ok(JSON.parse(options.body).enabled ? phoneSession("front") : {running: false});
+        }
+      },
+    });
+    await tick();
+    await env.eventListeners["visionStart:click"]();
+    assert.strictEqual(requested.facingMode.exact, "user");
+    assert.strictEqual(env.elements.phoneCameraVideo.srcObject === stream, facing === "user");
+    assert.strictEqual(Boolean(env.intervals[150]), facing === "user");
+    assert.strictEqual(stopped, facing === "user" ? 0 : 1);
+    if (facing === "user") await env.eventListeners["visionStop:click"]();
+  }
+
   console.log("Test 18: External stop and replacement release only the old capture...");
   for (const native of [false, true]) for (const replace of [false, 'remote', 'camera']) {
     let stops = 0;

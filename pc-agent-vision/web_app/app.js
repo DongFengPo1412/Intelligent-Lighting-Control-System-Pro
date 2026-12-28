@@ -2545,7 +2545,7 @@
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          facingMode: "user",
+          facingMode: { exact: "user" },
           width: { ideal: 480 },
           height: { ideal: 480 },
         },
@@ -2559,6 +2559,16 @@
     if (sessionEpoch !== phoneVisionEpoch || sessionId !== currentVisionSessionId) {
       try { stream.getTracks().forEach((t) => t.stop()); } catch (_) { }
       return;
+    }
+    // Exact constraints are authoritative when the browser omits facingMode.
+    // Check the selected track too, before binding a preview or starting uploads.
+    try {
+      const facing = stream.getVideoTracks?.()[0]?.getSettings?.().facingMode;
+      if (facing && facing !== "user") throw Error("未获得前置摄像头，已停止采集");
+    } catch (error) {
+      stream.getTracks().forEach(track => { try { track.stop(); } catch (_) {} });
+      await stopPhoneCamera();
+      throw error;
     }
     phoneStream = stream;
     video.srcObject = stream;
