@@ -161,6 +161,44 @@ class TestBoundaries(unittest.TestCase):
                 camera.return_value.read_frame.assert_not_called()
                 camera.return_value.release.assert_called_once()
 
+    def test_binary_ack_isolated_by_owner_and_sequence(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest.mock import Mock
+        tr = JetsonUartTransport()
+        tr.is_connected = True
+        tr.ser = Mock()
+        sent = [threading.Event(), threading.Event()]
+        pending = iter(sent)
+
+        def write(packet):
+            next(pending).set()
+            return len(packet)
+
+        def frame(owner):
+            return pack_binary_frame(BIN_FULL_FRAME, 1, bytes(768), session_id=owner)
+
+        def respond(owner, ok):
+            tr._dispatch_line(json.dumps({
+                "type": "bin_frame", "frame_id": 1, "frame_owner": frame(owner)[16:52].hex(),
+                "status": "ok" if ok else "error", "committed": ok,
+            }))
+
+        tr.ser.write.side_effect = write
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(tr.send_raw_with_ack, frame("A"), 1, 2)
+            self.assertTrue(sent[0].wait(1))
+            second = pool.submit(tr.send_raw_with_ack, frame("B"), 1, 2)
+            self.assertTrue(sent[1].wait(1))
+            respond("A", False)
+            self.assertFalse(first.result()["committed"])
+            respond("A", False)  # delayed old ACK
+            self.assertFalse(second.done())
+            respond("B", True)
+            self.assertTrue(second.result()["committed"])
+        self.assertFalse(tr._request_events)
+        self.assertFalse(tr._pending_requests)
+
     def test_uart_cleanup(self):
         from unittest.mock import Mock
         tr = JetsonUartTransport(simulate=True)

@@ -93,7 +93,7 @@ python3 main.py test
 ```
 自检先查询 `session_active`，只在空闲时新建诊断会话，完成后关闭。它会发送实际模式、亮度、视觉和画布命令。模式 17 要求执行回执和读回一致，人工优先时报告该项未通过。旧固件若未返回会话状态，请先核对版本。
 
-`python3 -m unittest discover -s tests -v` 在本机测试协议和客户端逻辑。`--simulate-uart` 仅供检查命令流程，不能提供板端回执。`--simulate-uart test` 会明确退出。画布按 768 字节发送，JSON 分块接受 2 至 16 块，默认 2 块。`committed` 表示已提交，`displayed` 才表示回执确认显示。
+`python3 -m unittest discover -s tests -v` 在本机测试协议和客户端逻辑。`--simulate-uart` 仅供检查命令流程，不能提供板端回执。`--simulate-uart test` 会明确退出。每帧 RGB 数据为 768 字节，JSON 分块接受 2 至 16 块，默认 2 块。`committed` 表示已提交，`displayed` 才表示回执确认显示。
 
 
 ---
@@ -116,7 +116,9 @@ mapper.handle_hand_frame(visible=False, mode="arcade")
 
 `CanvasStreamer.start()` 默认每次生成独立的会话号，迟到的心跳和停止请求不会影响后续会话。显式指定 `session_id` 时，请为不同会话使用不同编号。`send_pixel()` 与 `clear()` 分别检查 `executed` 与 `cleared`。当手动操作优先时，两者均返回 `False`，可通过 `is_overridden` 和 `last_reply` 查看原因。
 
-新客户端和固件在启动回执中确认 `owned_canvas` 后，像素、清屏与分块指令带上会话号。二进制整帧使用版本 2，在 768 字节 RGB 数据前加 36 字节的会话号字段（UTF-8，末尾补零），CRC16 覆盖两部分。固件在更新帧序号前检查会话，过期发送器不能占用新帧号。未协商时保留版本 1，旧版与不调用 `start()` 的单发送器用法不提供跨实例隔离。
+新客户端和固件在启动回执中确认 `owned_canvas` 后，像素、清屏与分块指令带上会话号。二进制整帧使用版本 2，在 768 字节 RGB 数据前加 36 字节的会话号字段（UTF-8，末尾补零），CRC16 覆盖两部分。固件在更新帧序号前检查会话，过期发送器不能占用新帧号。未协商时保留版本 1。
+
+若启动回执还包含 `tagged_ack: true`，固件在成功和拒绝回执中都回传该请求的 `frame_owner`，客户端按它和 `frame_id` 匹配。旧版或未调用 `start()` 时请使用单发送器。JSON 分块即使 `crc` 为零也要校验。默认每 3 秒发送心跳，超过 15 秒无心跳则会话过期。游戏按键超过 500 ms 无新输入时自动释放，心跳不延长按键状态。完整协议见主仓库 `docs/jetson_uart_protocol_final.md`。
 
 打开 [`canvas_stream.py`](canvas_stream.py)，使用 `streamer.send_binary_frame(colors)`：
 ```python

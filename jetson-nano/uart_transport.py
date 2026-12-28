@@ -6,7 +6,11 @@ import json
 import logging
 import time
 import threading
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Union, Tuple
+
+from protocol import BIN_FULL_FRAME, MAGIC
+
+ReplyKey = Union[str, Tuple[str, str, int]]
 
 logger = logging.getLogger("JetsonUart")
 
@@ -37,8 +41,9 @@ class JetsonUartTransport:
         self._running = False
         self._reader_thread = None
 
-        self._pending_requests: Dict[str, Dict[str, Any]] = {}
-        self._request_events: Dict[str, threading.Event] = {}
+        self._pending_requests: Dict[ReplyKey, Dict[str, Any]] = {}
+        self._request_events: Dict[ReplyKey, threading.Event] = {}
+        self._legacy_frame_ack = False
         self._req_counter = 0
 
         self.on_frame_received: Optional[Callable[[Dict[str, Any]], None]] = None
@@ -91,6 +96,7 @@ class JetsonUartTransport:
                 ev.set()
             self._request_events.clear()
             self._pending_requests.clear()
+            self._legacy_frame_ack = False
             if self.ser and self.ser.is_open:
                 try:
                     self.ser.close()
@@ -154,7 +160,15 @@ class JetsonUartTransport:
         if self.simulate and wait_reply and isinstance(data, dict) and data.get("cmd") == "session":
             simulated.update(session_id=data.get("session_id"), active=data.get("action") != "stop",
                              mode_executed="mode" in data)
-        return self._exchange((line + "\n").encode("utf-8"), key, timeout, simulated)
+        reply = self._exchange((line + "\n").encode("utf-8"), key, timeout, simulated)
+        if (wait_reply and isinstance(data, dict) and data.get("cmd") == "session"
+                and data.get("action") in ("start", "resume") and reply
+                and reply.get("active") is True and reply.get("status") == "ok"
+                and reply.get("session_id") == data.get("session_id")):
+            # Early v2 firmware tagged writes only. Keep its single-writer path.
+            self._legacy_frame_ack = (reply.get("owned_canvas") is True
+                                      and reply.get("tagged_ack") is not True)
+        return reply
 
     def send_raw(self, raw_bytes: bytes) -> bool:
         return self._exchange(raw_bytes, None, 0, {}) is not None
@@ -162,10 +176,17 @@ class JetsonUartTransport:
     def send_raw_with_ack(
         self, raw_bytes: bytes, expected_frame_seq: int, timeout: float = 1.0
     ) -> Optional[Dict[str, Any]]:
-        return self._exchange(raw_bytes, f"bin_{expected_frame_seq}", timeout, {
+        key = f"bin_{expected_frame_seq}"
+        tagged = len(raw_bytes) >= 52 and raw_bytes[:6] == MAGIC + bytes((BIN_FULL_FRAME, 2))
+        simulated = {
             "type": "bin_frame", "frame_id": expected_frame_seq,
-            "committed": True, "received_bytes": max(0, len(raw_bytes) - 16),
-        })
+            "committed": True, "received_bytes": max(0, len(raw_bytes) - (52 if tagged else 16)),
+        }
+        if tagged and not self._legacy_frame_ack:
+            owner = raw_bytes[16:52].hex()
+            key = ("bin", owner, expected_frame_seq)
+            simulated["frame_owner"] = owner
+        return self._exchange(raw_bytes, key, timeout, simulated)
 
     def _reader_loop(self, port=None):
         port = port or self.ser
@@ -203,7 +224,9 @@ class JetsonUartTransport:
             if isinstance(parsed, dict):
                 key = parsed.get("req_id")
                 if parsed.get("type") == "bin_frame" and "frame_id" in parsed:
-                    key = f"bin_{parsed['frame_id']}"
+                    owner = parsed.get("frame_owner")
+                    key = (("bin", owner, parsed["frame_id"]) if owner is not None
+                           else f"bin_{parsed['frame_id']}")
                 with self._lock:
                     waiter = self._request_events.get(key)
                     if waiter:
