@@ -1,4 +1,5 @@
 """Offline preview boundaries. All device and network probes are substitutes."""
+import asyncio
 import os
 from pathlib import Path
 import runpy
@@ -14,6 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 ROOT = Path(__file__).resolve().parents[1] / "pc-agent-vision"
 sys.path.insert(0, str(ROOT))
 import advanced_api
+import arcade_runner
 import web_server
 
 
@@ -41,6 +43,73 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(web_server.controller.status()["mode"], 1)
                     weather.assert_not_called()
                     network.assert_not_called()
+
+    async def test_arcade_cold_start_and_service_restart(self):
+        previous = None
+        for endpoint, payload in (
+            ("chat", {"message": "我要玩贪吃蛇"}),
+            ("mode", {"mode": 19}),
+            ("game", {"game": "snake", "action": "start"}),
+            ("arcade", {"action": "start"}),
+        ):
+            with self.subTest(endpoint=endpoint):
+                app = web_server.create_app(simulate=True, no_audio=True)
+                async with TestClient(TestServer(app)) as client:
+                    session = arcade_runner.get_arcade_session(web_server.controller)
+                    self.assertIsNot(session, previous)
+                    self.assertEqual(session.read_status()["game_status"]["game_id"], 0)
+                    self.assertIsNone(session.task)
+                    if endpoint == "arcade":
+                        await client.post("/api/arcade", json={"action": "select", "game_id": 33})
+                    reply = await client.post("/api/" + endpoint, json=payload)
+                    self.assertEqual(reply.status, 200)
+                    task = session.task
+                    self.assertIsNotNone(task)
+                    self.assertEqual(session.status["game_id"], 33)
+                    self.assertEqual(session.status["state"], 1)
+                    start = session.get_frame()["hex"]
+                    await client.post("/api/arcade", json={"action": "key", "key": "up", "down": True})
+                    for _ in range(60):
+                        await asyncio.sleep(0.025)
+                        if session.current_cartridge._snake[0][1] < 7:
+                            break
+                    self.assertLess(session.current_cartridge._snake[0][1], 7)
+                    self.assertNotEqual(session.get_frame()["hex"], start)
+                    await client.post("/api/mode", json={"mode": 21})
+                    self.assertEqual(session.status["game_id"], 41)
+                    self.assertIs(session.task, task)
+                    self.assertFalse(task.done())
+                self.assertTrue(task.done())
+                self.assertFalse(session.is_running)
+                self.assertIsNone(arcade_runner._session)
+                self.assertTrue(app["cleanup_state"]["exit_complete"])
+                previous = session
+
+    async def test_arcade_exit_and_readbacks_do_not_restart_simulation(self):
+        app = web_server.create_app(simulate=True, no_audio=True)
+        async with TestClient(TestServer(app)) as client:
+            session = arcade_runner.get_arcade_session(web_server.controller)
+            for endpoint in ("arcade", "game"):
+                with self.subTest(endpoint=endpoint):
+                    await client.post("/api/mode", json={"mode": 21})
+                    old = session.task
+                    stop = await client.post("/api/" + endpoint, json={"action": "stop", "game": "tetris"})
+                    self.assertEqual((await stop.json())["game_status"]["state"], 0)
+                    for route in ("arcade", "game"):
+                        status = await client.post("/api/" + route, json={"game": "tetris", "action": "status"})
+                        self.assertEqual((await status.json())["game_status"]["state"], 0)
+                    rejected = await client.post("/api/game", json={"game": "snake", "action": "status"})
+                    self.assertEqual(rejected.status, 409)
+                    frame = await (await client.get("/api/arcade/frame")).json()
+                    self.assertFalse(frame["running"])
+                    self.assertEqual(frame["status"]["state"], 0)
+                    self.assertTrue(old.done())
+                    self.assertIsNone(session.task)
+                    await client.post("/api/arcade", json={"action": "start"})
+                    self.assertFalse(session.task.done())
+                    self.assertIsNone(session._simulator_step(0.05, old))
+                    await client.post("/api/arcade", json={"action": "exit"})
+            self.assertIsNone(session.task)
 
     async def test_probe_isolates_failure_and_closes_every_opened_handle(self):
         app = web.Application()

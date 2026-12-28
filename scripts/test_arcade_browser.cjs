@@ -53,8 +53,33 @@ async function main() {
     await call("Network.enable");await call("Network.setCacheDisabled",{cacheDisabled:true});
     await call("Emulation.setDeviceMetricsOverride",{width:430,height:932,deviceScaleFactor:1,mobile:true});
     await call("Emulation.setTouchEmulationEnabled",{enabled:true,maxTouchPoints:5});
+    // Exercise the browser API without opening a microphone or recognition service.
+    await call("Page.addScriptToEvaluateOnNewDocument", {source: `
+      window.__speech = [];
+      window.SpeechRecognition = class {
+        start() { window.__speech.push(this); }
+        abort() { this.aborted = true; }
+        stop() { this.onend(); }
+      };
+    `});
     await call("Page.navigate",{url:base+"/"});
     await until('typeof ArcadeTransport!=="undefined"&&document.querySelectorAll("[data-available]").length==='+ids.length);
+    await until('document.getElementById("connectionText").textContent.includes("演示模式")');
+    if (!await evaluate(`(() => {
+      const mic = document.getElementById("browserMic");
+      mic.onclick();
+      return mic.hidden && mic.disabled && !window.__speech.length;
+    })()`)) throw Error("Dictation enabled in offline preview");
+
+    await evaluate(`document.getElementById("chatInput").value="我要玩贪吃蛇";
+      document.getElementById("sendChat").click()`);
+    await until('document.getElementById("chatLog").textContent.includes("已为你启动")');
+    await evaluate(`document.querySelector('.nav-item[data-page="interaction"]').click()`);
+    await until('document.getElementById("marioContainer").style.display==="flex" && document.getElementById("gameState").textContent.includes("[#033]")');
+    await until('document.getElementById("marioStateTag").textContent.includes("PLAYING")');
+    await evaluate('document.getElementById("marioStopBtn").click()');
+    await until('document.getElementById("marioContainer").style.display==="none"');
+
     const descriptions=await evaluate(`Array.from(document.querySelectorAll("#arcadeGameGrid [data-arcade-id]")).map(b=>({id:Number(b.dataset.arcadeId),text:b.querySelector(".arcade-game-description")?.textContent}))`);
     const displayed=new Set(descriptions.map(d=>d.id));
     if(descriptions.length!==ids.length||ids.some(id=>!displayed.has(id))||descriptions.some(d=>!d.text||d.text.length<30))throw Error("Incomplete catalogue introductions");
