@@ -68,7 +68,7 @@ python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086
 
 Open `http://127.0.0.1:8086/`. Preview binds to loopback by default unless you specify `--host`. It skips hardware discovery, sensor capture, audio output and model warmup, including manual retries. Chat makes no model or weather requests. Browser dictation stays off in preview and until the regular service is confirmed online. Build the WASM engine and set `KURISU_RENDERER_WASM` for animated previews. Otherwise only static samples are available.
 
-In preview, chat commands, mode selection and the game menu share one simulation loop. Open the **互动** (Interaction) tab to control the current game. Exiting stops the loop. Status queries leave it stopped, and restarting the service opens an idle session.
+In preview, chat, mode selection and the game menu share one simulation loop. Leaving the **互动** (Interaction) tab pauses play. Starting the same game again binds the gamepad and keyboard to the new round. Status queries leave a stopped game idle. The page clears the previous controls and frame when the service restarts or switches between preview and regular mode.
 
 Static preview tests run separately from WASM frame tests. The [display tests](tests/test_display_engines.py) use local timer and random-number stubs with `ESP_PLATFORM` defined.
 
