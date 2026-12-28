@@ -103,7 +103,7 @@ void CanvasAssembler::CommitFrame(bool auto_mode) {
 
 FeedResult CanvasAssembler::FeedChunk(uint16_t frame_id, uint16_t chunk_idx, uint16_t total_chunks,
                                       uint16_t offset, const uint8_t* data, size_t len,
-                                      uint16_t expected_crc, bool commit_now, bool auto_mode) {
+                                      uint16_t expected_crc, bool commit_now, bool auto_mode, bool crc_present) {
     if (!data || len == 0) {
         return {false, false, frame_id, bytes_received_, "empty_chunk"};
     }
@@ -122,8 +122,8 @@ FeedResult CanvasAssembler::FeedChunk(uint16_t frame_id, uint16_t chunk_idx, uin
         return {false, false, frame_id, bytes_received_, "invalid_chunk_idx"};
     }
 
-    // 2. Strict CRC16-CCITT check if provided
-    if (expected_crc != 0) {
+    // JSON can explicitly supply zero. Preserve the legacy optional argument.
+    if (crc_present || expected_crc != 0) {
         uint16_t actual_crc = CalculateCrc16(data, len);
         if (actual_crc != expected_crc) {
             crc_errors_++;

@@ -264,6 +264,25 @@ void Test_CrcMismatch_Rejection() {
     assert(dm.frame_commit_count_ == 0);
 }
 
+// Supplying CRC 0 is distinct from omitting the field on a legacy link.
+void Test_ExplicitZeroChunkCrc() {
+    auto& assembler = canvas::CanvasAssembler::GetInstance();
+    assembler.ResetSequence(0);
+    uint8_t bytes[] = {0xff, 0xff};
+    assert(canvas::CalculateCrc16(bytes, sizeof(bytes)) == 0);
+    bytes[1] ^= 1;
+    auto bad = assembler.FeedChunk(1, 0, 2, 0, bytes, 2, 0, false, true, true);
+    assert(!bad.success && !bad.committed && bad.received_bytes == 0);
+    assert(std::strcmp(bad.error_msg, "crc_mismatch") == 0);
+    bytes[1] ^= 1;
+    auto good = assembler.FeedChunk(1, 0, 2, 0, bytes, 2, 0, false, true, true);
+    assert(good.success && !good.committed && good.received_bytes == 2);
+    bytes[1] ^= 1;
+    auto legacy = assembler.FeedChunk(1, 1, 2, 2, bytes, 2);
+    assert(legacy.success && legacy.received_bytes == 4);
+    assembler.ResetSequence(0);
+}
+
 // 7. Stale and Duplicate Frame Defense
 void Test_StaleAndDuplicateFrame_Defense() {
     auto& assembler = canvas::CanvasAssembler::GetInstance();
@@ -676,6 +695,7 @@ int main() {
     RunTest("Test_BufferOverflow_Defense", Test_BufferOverflow_Defense);
     RunTest("Test_IncompleteFrame_Rejection", Test_IncompleteFrame_Rejection);
     RunTest("Test_CrcMismatch_Rejection", Test_CrcMismatch_Rejection);
+    RunTest("Test_ExplicitZeroChunkCrc", Test_ExplicitZeroChunkCrc);
     RunTest("Test_StaleAndDuplicateFrame_Defense", Test_StaleAndDuplicateFrame_Defense);
     RunTest("Test_CrossSource_Arbitration", Test_CrossSource_Arbitration);
     RunTest("Test_Session_Stop_And_Expiry", Test_Session_Stop_And_Expiry);
@@ -690,7 +710,7 @@ int main() {
     RunTest("Test_ReleaseVisualControl_SecurityLogic", Test_ReleaseVisualControl_SecurityLogic);
 
     std::cout << "====================================================\n";
-    std::cout << "ALL 18 NATIVE C++ TESTS PASSED!\n";
+    std::cout << "ALL 19 NATIVE C++ TESTS PASSED!\n";
     std::cout << "====================================================\n";
     return 0;
 }

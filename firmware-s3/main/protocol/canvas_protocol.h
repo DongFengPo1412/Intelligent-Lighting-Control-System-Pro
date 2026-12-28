@@ -89,7 +89,8 @@ public:
     // Chunked payload feed (from JSON chunk or binary chunk)
     FeedResult FeedChunk(uint16_t frame_id, uint16_t chunk_idx, uint16_t total_chunks,
                          uint16_t offset, const uint8_t* data, size_t len,
-                         uint16_t expected_crc = 0, bool commit_now = false, bool auto_mode = true);
+                         uint16_t expected_crc = 0, bool commit_now = false, bool auto_mode = true,
+                         bool crc_present = false);
 
     // Full 768-byte atomic frame feed (high-speed single-shot delivery)
     FeedResult FeedFullFrame(uint16_t frame_id, const uint8_t* data, size_t len,

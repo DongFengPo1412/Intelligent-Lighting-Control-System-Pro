@@ -302,6 +302,20 @@ void JetsonUart::ReleaseHeldKeys() {
     }
 }
 
+// Echo the incoming owner even on rejection. Never attribute an old
+// packet to the current session. Hex keeps damaged UTF-8 out of the JSON.
+static void AddFrameOwner(cJSON* resp, const canvas::BinaryHeader& header, const uint8_t* payload) {
+    if (!payload || header.version != 2 || header.type != canvas::BIN_FULL_FRAME ||
+        header.payload_len != kOwnedFrameBytes) return;
+    static constexpr char digits[] = "0123456789abcdef";
+    char tag[kSessionBytes * 2 + 1] = {};
+    for (size_t i = 0; i < kSessionBytes; ++i) {
+        tag[2 * i] = digits[payload[i] >> 4];
+        tag[2 * i + 1] = digits[payload[i] & 15];
+    }
+    cJSON_AddStringToObject(resp, "frame_owner", tag);
+}
+
 void JetsonUart::ProcessBinaryFrame(const canvas::BinaryHeader& header, const uint8_t* payload,
                                    char* out_reply, size_t out_reply_size) {
     if (!out_reply || out_reply_size == 0) return;
@@ -314,6 +328,7 @@ void JetsonUart::ProcessBinaryFrame(const canvas::BinaryHeader& header, const ui
         cJSON_AddStringToObject(resp, "status", "error");
         cJSON_AddStringToObject(resp, "type", "bin_frame");
         cJSON_AddNumberToObject(resp, "frame_id", header.frame_seq);
+        AddFrameOwner(resp, header, payload);
         cJSON_AddBoolToObject(resp, "committed", false);
         cJSON_AddBoolToObject(resp, "displayed", false);
         cJSON_AddNumberToObject(resp, "received_bytes", 0);
@@ -358,6 +373,7 @@ void JetsonUart::ProcessBinaryFrame(const canvas::BinaryHeader& header, const ui
     cJSON_AddStringToObject(resp, "status", res.success ? "ok" : "error");
     cJSON_AddStringToObject(resp, "type", "bin_frame");
     cJSON_AddNumberToObject(resp, "frame_id", res.frame_id);
+    AddFrameOwner(resp, header, payload);
     cJSON_AddBoolToObject(resp, "committed", res.committed);
     cJSON_AddBoolToObject(resp, "displayed", displayed);
     cJSON_AddNumberToObject(resp, "received_bytes", res.received_bytes);
@@ -430,7 +446,8 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
         const char* cmd = (cmd_item && cJSON_IsString(cmd_item)) ? cmd_item->valuestring : "";
 
         const bool canvas_command = !strcasecmp(cmd, "pixel") || !strcasecmp(cmd, "canvas") ||
-                                    !strcasecmp(cmd, "canvas_chunk") || !strcasecmp(cmd, "clear_canvas");
+                                    !strcasecmp(cmd, "canvas_chunk") || !strcasecmp(cmd, "clear_canvas") ||
+                                    !strcasecmp(cmd, "canvas_clear");
         const auto* owner = cJSON_GetObjectItemCaseSensitive(root, "session_id");
         auto& receiver = GetInstance();
         if (canvas_command && (owner || receiver.owned_canvas_) &&
@@ -582,7 +599,10 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
                 GetInstance().StartSession(sid, seq_item ? static_cast<uint16_t>(seq_item->valueint) : 0);
                 GetInstance().owned_canvas_ = *sid &&
                     cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "owned_canvas"));
-                if (GetInstance().owned_canvas_) cJSON_AddTrueToObject(resp, "owned_canvas");
+                if (GetInstance().owned_canvas_) {
+                    cJSON_AddTrueToObject(resp, "owned_canvas");
+                    cJSON_AddTrueToObject(resp, "tagged_ack");
+                }
                 DisplayManager& dm = DisplayManager::GetInstance();
                 const bool manual_active = dm.IsManualOverrideActive();
                 if (mode_item && !manual_active) dm.SetMode(mode);
@@ -603,7 +623,7 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
             } else if (!strcasecmp(act, "heartbeat") || !strcasecmp(act, "ping")) {
                 bool ok = GetInstance().PingSession();
                 if (ok) {
-                    GetInstance().last_input_time_ms_ = get_current_millis();
+                    // PingSession keeps the connection alive, not the last key press.
                     cJSON_AddStringToObject(resp, "status", "ok");
                     cJSON_AddBoolToObject(resp, "heartbeat", true);
                     cJSON_AddBoolToObject(resp, "active", true);
@@ -696,6 +716,10 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
                 !hex_item || !cJSON_IsString(hex_item)) {
                 cJSON_AddStringToObject(resp, "status", "error");
                 cJSON_AddStringToObject(resp, "error", "missing_chunk_params");
+            } else if (crc_item && (!cJSON_IsNumber(crc_item) || crc_item->valuedouble != crc_item->valueint ||
+                                    crc_item->valueint < 0 || crc_item->valueint > 65535)) {
+                cJSON_AddStringToObject(resp, "status", "error");
+                cJSON_AddStringToObject(resp, "error", "invalid_crc");
             } else {
                 uint16_t frame_id = (uint16_t)frame_item->valueint;
                 uint16_t chunk_idx = chunk_item ? (uint16_t)chunk_item->valueint : 0;
@@ -747,7 +771,7 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
 
                         auto res = canvas::CanvasAssembler::GetInstance().FeedChunk(
                             frame_id, chunk_idx, total_chunks, offset, chunk_bytes, byte_len,
-                            expected_crc, commit_now, auto_mode
+                            expected_crc, commit_now, auto_mode, crc_item != nullptr
                         );
 
                         DisplayManager& dm = DisplayManager::GetInstance();
@@ -858,8 +882,9 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
                 }
                 cJSON_Delete(resp);
             } else {
-                // If action is input, record held keys and timestamp for watchdog auto-release
-                if (!strcasecmp(act, "input")) {
+                bool ok = CommandDispatcher::GetInstance().ProcessLine(line, false, true, false);
+                // Rejected commands and session heartbeats are not input.
+                if (ok && !strcasecmp(act, "input")) {
                     cJSON* down_item = cJSON_GetObjectItemCaseSensitive(root, "down");
                     if (down_item && cJSON_IsNumber(down_item)) {
                         GetInstance().held_keys_ = (uint16_t)down_item->valueint;
@@ -867,7 +892,6 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
                     }
                 }
 
-                bool ok = CommandDispatcher::GetInstance().ProcessLine(line, false, true, false);
                 cJSON* resp = cJSON_CreateObject();
                 cJSON_AddStringToObject(resp, "status", ok ? "ok" : "error");
                 cJSON_AddBoolToObject(resp, "executed", ok);
