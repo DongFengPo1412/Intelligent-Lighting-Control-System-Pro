@@ -62,7 +62,7 @@ PC 3.10 环境安装 `pc-agent-vision/requirements-pro.txt`。它覆盖控制、
 
 ## 完全离线的预览
 
-下列命令只启动模拟服务。不会扫描串口、发送 UDP、加载模型、开摄像头、录音或播放声音。服务仅绑定 `127.0.0.1`。
+下列命令只启动模拟服务。不会扫描串口、发送 UDP、加载模型、开摄像头、录音或播放声音。默认仅绑定 `127.0.0.1`。环境变量 `KURISU_SIMULATE=1` 同样生效。显式传入 `--host` 会覆盖默认监听地址，连接设备的常规模式仍默认使用 `0.0.0.0`。
 
 ```powershell
 $task = Join-Path $env:USERPROFILE ('.codex\cache\tasks\pro-preview-' + [guid]::NewGuid().ToString('N'))
@@ -71,7 +71,7 @@ $env:KURISU_CACHE_DIR = Join-Path $task 'cache'
 python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086
 ```
 
-访问 `http://127.0.0.1:8086/`。模拟聊天只执行明确字面灯效命令；不会伪装成本地模型已经理解任意语义。
+访问 `http://127.0.0.1:8086/`。模拟聊天按明确指令控制灯效。告别、取消和普通问答不会请求模型或天气服务。点击“检测设备”会保留当前编号，手动重试模型预热返回 `skipped`。常规模式下，检测会短暂读取各摄像头画面，只有成功读帧的设备才列入结果。
 
 如需预览真实 C++ 动画，先准备 Clang/WebAssembly 和相应 sysroot，生成到同一任务缓存，然后启动服务：
 

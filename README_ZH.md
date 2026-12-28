@@ -61,7 +61,7 @@ PC 可直接选择 0–31 中除 18 和 25 以外的模式。模式 25 需要指
 ## 运行与验证
 
 - 安装控制／Web／视觉依赖：`python -m pip install -r pc-agent-vision/requirements-pro.txt`。ASR、KWS、角色语音和Ollama模型需按[当前部署说明](docs/PRO_FEATURES.md#服务模型与数据)另行准备。
-- 只看模拟控制台：`python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086`，打开 `http://127.0.0.1:8086/`。按[预览步骤](docs/PRO_FEATURES.md#完全离线的预览)设置仓库外缓存；不连接设备、不加载模型、不发声。
+- 只看模拟控制台：`python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086`，打开 `http://127.0.0.1:8086/`。按[预览步骤](docs/PRO_FEATURES.md#完全离线的预览)设置仓库外缓存。默认只监听本机，`--host` 可显式指定地址。模拟模式不探测或采集设备、不发声，聊天不请求模型或天气服务，重试预热也不会启动模型。
 - 真实动画模拟另需构建WASM引擎并设置 `KURISU_RENDERER_WASM`；未配置时只有有限静态样例。完整硬件服务仍用同一入口，启动可能连接设备和发声，本轮没有启动该路径。
 
 静态预览与 WASM 动画帧分别测试。[显示引擎测试](tests/test_display_engines.py) 定义 `ESP_PLATFORM`，使用本地计时器和随机数替代函数。
@@ -72,7 +72,7 @@ PC 可直接选择 0–31 中除 18 和 25 以外的模式。模式 25 需要指
 
 手机前摄不可用时取消采集，不自动改用后摄。Android 即使停止预览出错也会尝试释放相机。服务退出时分别停止采集、播放与曲库扫描，等待使用共享资源的工作线程退出后再关闭控制器与记忆库。
 
-[Jetson 串口](jetson-nano/README_ZH.md)自检使用空闲会话，核对切换后的模式。画布每次启动默认使用独立会话号。手动优先时，单像素与清屏回执用 `mode_overridden` 标明写入受阻，客户端分别检查 `executed` 和 `cleared`。双方确认 `owned_canvas` 后，固件在写入前核对会话号，拒绝迟到的旧帧。旧版按单发送器使用。
+[Jetson 串口](jetson-nano/README_ZH.md)自检占用空闲会话并回读模式。每次启动默认生成独立会话号。手动优先时，`mode_overridden` 表示写入受阻，点绘和清屏分别检查 `executed` 与 `cleared`。协商 `owned_canvas` 和 `tagged_ack` 后，二进制整帧与回执均按会话号和帧号区分。旧版使用单发送器。JSON 分块校验包括 CRC16 为零的情况。心跳不延长按键的 500 ms 释放期限。
 
 [Phase C 回放](docs/ARCADE_PHASE_C.md)基于同一批输入，逐项比较检查点、末状态、分数、生命值与步数。在固件与 Python 模拟器中，026 的敌我双方共用四个弹槽，034 的巡逻角色在到达格心时转向，穿过隧道时保留剩余步长。两端在隧道边界采用相同的取整规则，损失生命后从下一步恢复移动，均支持 A/B 启动与重开。
 

@@ -66,7 +66,7 @@ Install `pc-agent-vision/requirements-pro.txt`; voice/model resources require th
 python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086
 ```
 
-Open `http://127.0.0.1:8086/`. This path does not discover hardware, load models, capture sensors or play sound. Full animated simulation requires building the WASM engine and setting `KURISU_RENDERER_WASM`; otherwise only limited static fixtures are provided.
+Open `http://127.0.0.1:8086/`. Preview binds to loopback by default unless you specify `--host`. It skips hardware discovery, sensor capture, audio output and model warmup, including manual retries. Chat makes no model or weather requests. Build the WASM engine and set `KURISU_RENDERER_WASM` for animated previews. Otherwise only static samples are available.
 
 Static preview tests run separately from WASM frame tests. The [display tests](tests/test_display_engines.py) use local timer and random-number stubs with `ESP_PLATFORM` defined.
 
@@ -76,7 +76,7 @@ Project validation includes a complete ESP-IDF build, Python runtime/protocol an
 
 Phone capture requests the front camera and stops if no front camera is available. Android attempts to release the camera even if preview shutdown fails. The server stops capture, playback and library scanning independently and waits for workers to finish before closing the controller and memory store.
 
-[Jetson UART](jetson-nano/README_ZH.md) diagnostics use an idle session and verify mode readback. Canvas streams get a distinct session ID per start by default. When manual control blocks a write, the reply flags `mode_overridden`. The client checks `executed` for pixel writes and `cleared` for clear requests. Once both ends confirm `owned_canvas`, the firmware checks the session ID before writing and rejects late frames from previous sessions. Use a single sender with older versions.
+[Jetson UART](jetson-nano/README_ZH.md) diagnostics use an idle session and verify mode readback. Streams get distinct IDs by default. When manual control blocks a write, `mode_overridden` is set. The client checks `executed` for pixels and `cleared` for clears. With `owned_canvas` and `tagged_ack` negotiated, binary frames and replies are matched by session and frame number. Use one sender with older versions. JSON chunks validate even a zero CRC16. Heartbeats do not extend the 500 ms key release timeout.
 
 The [Phase C replay](docs/ARCADE_PHASE_C.md) compares checkpoints, final state, score, lives and step count against one saved input trace. In the firmware and Python simulator, 026 shares four projectile slots between the player and opponents. In 034, patrols turn at cell centers and retain the remaining travel distance through the tunnel. Both versions round tunnel coordinates the same way, resume movement on the tick after a lost life and accept A/B to start or restart.
 
