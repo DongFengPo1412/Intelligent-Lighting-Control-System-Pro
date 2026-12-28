@@ -46,7 +46,10 @@ class TestVisionSessionAndArbiter(unittest.TestCase):
         sent_commands = []
         controller.send_json.side_effect = lambda payload: sent_commands.append(payload) or True
 
+        self.assertTrue(hub.status()["awaiting_first_frame"])
         hub.process_remote_frame(raw_jpeg, mode="fingertip", session_id=sid)
+        self.assertFalse(hub.status()["awaiting_first_frame"])
+        self.assertFalse(hub.stop_remote(sid, pending_only=True))
 
         # Mode tracking attribute is updated
         self.assertEqual(hub.mode, "fingertip")

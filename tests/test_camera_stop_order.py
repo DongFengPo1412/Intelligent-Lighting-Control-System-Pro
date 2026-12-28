@@ -115,3 +115,37 @@ class CameraOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request(True, pc_page="a" * 32, pc_order=1)).status, 400)
         self.assertEqual(current, self.hub.active_session_id)
         self.assertTrue(self.hub.thread.is_alive())
+
+    async def test_switch_cannot_take_over_or_restart_a_stopped_camera(self):
+        a, b = "a" * 32, "b" * 32
+        self.assertEqual((await self.request(True, pc_page=a, pc_order=1)).status, 200)
+        for i, mode in enumerate(("sandbox", "fingertip"), 2):
+            result = await self.request(True, mode, pc_page=a, pc_order=i, pc_switch=True)
+            self.assertEqual(result.status, 200)
+        ticket = self.hub.camera_start_ticket((a, 4))
+        await self.request(True, pc_page=b, pc_order=1)
+        current = self.hub.active_session_id
+        with self.assertRaises(RuntimeError):
+            self.hub.start("pet", ticket=ticket, page=(a, 4), switching=True)
+        self.assertEqual((await self.request(True, pc_page=a, pc_order=4, pc_switch=True)).status, 400)
+        self.assertEqual(current, self.hub.active_session_id)
+        await self.request(False, pc_page=b, pc_order=2)
+        self.assertEqual((await self.request(True, pc_page=a, pc_order=4, pc_switch=True)).status, 400)
+        self.assertFalse(self.hub.thread.is_alive())
+        self.assertEqual((await self.request(True, pc_switch=True)).status, 400)
+        self.assertEqual((await self.request(True, pc_page=a, pc_order=5)).status, 200)
+
+    async def test_unconfirmed_phone_timeout_only_reclaims_its_session(self):
+        expired = []
+        self.hub.start_remote(on_expire=expired.append)
+        previous = self.hub._first_frame_timer
+        self.assertTrue(self.hub.status()["awaiting_first_frame"])
+        current = self.hub.start_remote(on_expire=expired.append)
+        previous.function()
+        self.assertEqual(expired, [])
+        self.assertEqual(current, self.hub.active_session_id)
+        timer = self.hub._first_frame_timer
+        timer.function()
+        self.assertEqual(expired, [current])
+        self.assertFalse(self.hub.started)
+        self.assertFalse(self.hub.status()["awaiting_first_frame"])

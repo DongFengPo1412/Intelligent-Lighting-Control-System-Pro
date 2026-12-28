@@ -279,6 +279,9 @@ class ProApi:
                             or type(order) is not int or not 0 < order < 2**53):
                         raise ValueError("Invalid camera page or operation")
                     page = (owner, order)
+                switching = data.get("pc_switch", False)
+                if type(switching) is not bool or (switching and (not page or not data.get("enabled"))):
+                    raise ValueError("Invalid camera mode switch")
 
                 if self.controller.port == "SIMULATION" and data.get("enabled"):
                     raise ValueError(
@@ -288,7 +291,7 @@ class ProApi:
                 vision_cap_cookie = None
                 clear_vision_cookie = False
                 if data.get("enabled"):
-                    ticket = self.vision.camera_start_ticket()
+                    ticket = self.vision.camera_start_ticket(page) if switching else self.vision.camera_start_ticket()
                     session_id = None
                     try:
                         if source == "remote":
@@ -298,6 +301,7 @@ class ProApi:
                                 data.get("rotation", 0),
                                 data.get("mirrored", True),
                                 ticket=ticket,
+                                on_expire=policy.revoke_vision_capability if policy is not None else None,
                             )
                         else:
                             camera = data.get("camera", 0)
@@ -309,6 +313,7 @@ class ProApi:
                                 camera,
                                 ticket=ticket,
                                 **({"page": page} if page else {}),
+                                **({"switching": True} if switching else {}),
                             )
                         # Another page may have taken over since the worker returned.
                         with self.vision.started_session(source, session_id) as result:

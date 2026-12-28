@@ -2234,10 +2234,11 @@
     }
   }
 
-  async function requestPcStart(mode, operation) {
+  async function requestPcStart(mode, operation, switching = false) {
     const res = await api("/api/pro/vision", {
       enabled: true, source: "camera", mode, camera: Number($("camera").value),
       ...rememberPc(operation, true),
+      ...(switching ? { pc_switch: true } : {}),
     });
     if (res?.running === true && res.source === "camera" && res.session_id && !res.error) {
       if (operation > lastVisionStop && operation > confirmedStart) {
@@ -2717,7 +2718,7 @@ if ($("visionMode")) {
         if (operation !== visionOperation || !phoneStream) return;
         notice(`已切换手机前置互动方式：${newMode}`);
       } else if (activeVisionSource === "camera" || state.vision?.source === "camera") {
-        const res = await requestPcStart(newMode, operation);
+        const res = await requestPcStart(newMode, operation, true);
         if (operation !== visionOperation) return;
         if (!res || res.error || res.running !== true || res.source !== "camera" || !res.session_id) {
           throw Error(res?.error || "无法切换电脑摄像头互动方式");
@@ -2743,7 +2744,8 @@ bind("visionStop", async () => {
   lastVisionStop = operation;
   if (!pendingPhoneStart && !currentVisionSessionId && !pagePcSessionId && !pcIntent?.active) {
     lastPro = 0;
-    notice(state.vision?.running ? "本机未采集，其他视觉会话仍在运行" : "本页没有待停止的视觉会话");
+    notice(state.vision?.awaiting_first_frame ? "本机未采集，等待首帧的会话将在超时后自动结束" :
+      state.vision?.running ? "本机未采集，其他视觉会话仍在运行" : "本页没有待停止的视觉会话");
     return;
   }
   // A pending phone request is not a handoff. Stop the confirmed PC session first.
@@ -3035,7 +3037,8 @@ function updateVisionStatus(vision) {
     forgetPhoneSession();
     notice(vision.running ? "视觉会话已切换，本机采集已停止" : "摄像头已停止");
   }
-  $("visionBadge").textContent = vision.running ? "运行中" : "未启用";
+  const waiting = vision.running && vision.source === "remote" && vision.awaiting_first_frame;
+  $("visionBadge").textContent = waiting ? "等待首帧" : vision.running ? "运行中" : "未启用";
   if (vision.running) {
     if (!phoneStream && !currentVisionSessionId) {
       activeVisionSource = vision.source || "camera";
@@ -3048,6 +3051,8 @@ function updateVisionStatus(vision) {
     $("visionSummary").textContent = `手机前置互动：${activeVisionMode} · 实时传输中`;
   } else if (currentVisionSessionId && !pendingPhoneStart) {
     $("visionSummary").textContent = "本机采集已停止，服务端停止未确认，点击可重试";
+  } else if (waiting) {
+    $("visionSummary").textContent = "手机会话等待首帧，超时将自动结束";
   } else {
     $("visionSummary").textContent =
       vision.error ||

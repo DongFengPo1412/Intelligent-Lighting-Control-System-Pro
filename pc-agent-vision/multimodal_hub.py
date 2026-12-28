@@ -83,6 +83,7 @@ class _RemoteMediaPipeHandle:
 class MultimodalHub:
     MODES = {"pet", "fingertip", "sandbox", "gesture_game", "gaze_game", "identity"}
     MAX_REMOTE_PENDING_FRAMES = 2
+    FIRST_FRAME_TIMEOUT = 30.0
 
     def __init__(self, controller, voice=None):
         self.controller = controller
@@ -132,6 +133,7 @@ class MultimodalHub:
         self._remote_face = None
         self._remote_pending_frames = 0
         self._remote_frame_seq = 0
+        self._first_frame_timer = None
         self._frame_cmd_ctx = threading.local()
         self.input_rotation = 0
         self.input_mirrored = True
@@ -292,7 +294,13 @@ class MultimodalHub:
                 self.reconcile_mode(epoch, now, restore=(0, 0))
             return False
 
+    def _cancel_first_frame_timer(self):
+        if self._first_frame_timer is not None:
+            self._first_frame_timer.cancel()
+            self._first_frame_timer = None
+
     def _reset_observations(self):
+        self._cancel_first_frame_timer()
         """Reset short-lived frame state under _state_lock, keeping calibration and identities."""
         self.last_observation = {}
         self.observed_at = 0
@@ -319,11 +327,21 @@ class MultimodalHub:
         if mode in ("gesture_game", "gaze_game"):
             self._reset_device_command_state()
 
-    def camera_start_ticket(self):
+    def _require_pc_owner(self, page):
+        # An explicit start may take over. A selection can only continue a live
+        # capture from the same page, including rapid changes with replies in flight.
+        if (not page or self.source != "camera" or not self.started
+                or self.stop_event.is_set() or page[0] != self._pc_owner
+                or not self.thread or not self.thread.is_alive()):
+            raise RuntimeError("Camera mode switch requires an active capture on this page")
+
+    def camera_start_ticket(self, switch_page=None):
         """Snapshot before dispatch so even a queued start can be cancelled."""
         with self._state_lock:
             if self._stops_in_progress:
                 raise RuntimeError("Camera is still stopping")
+            if switch_page:
+                self._require_pc_owner(switch_page)
             return self._camera_generation
 
     def _record_pc_order(self, owner, order):
@@ -345,8 +363,10 @@ class MultimodalHub:
         if target:
             return self.stop(camera_session_id=target)
 
-    def _check_camera_start(self, ticket, camera, page=None):
+    def _check_camera_start(self, ticket, camera, page=None, switching=False):
         with self._state_lock:
+            if switching:
+                self._require_pc_owner(page)
             if page and page[1] <= self._pc_order.get(page[0], 0):
                 raise RuntimeError("Camera request superseded")
             if ticket != self._camera_generation or self._stops_in_progress:
@@ -359,7 +379,7 @@ class MultimodalHub:
                 if camera != self.camera:
                     raise ValueError("Stop the camera before changing its index")
 
-    def start(self, mode="pet", camera=0, *, ticket=None, page=None):
+    def start(self, mode="pet", camera=0, *, ticket=None, page=None, switching=False):
         if camera in ("remote", -1, "phone"):
             return self.start_remote(mode=mode, ticket=ticket)
         if mode not in self.MODES or type(camera) is not int or not 0 <= camera <= 9:
@@ -367,14 +387,14 @@ class MultimodalHub:
         if ticket is None:
             ticket = self.camera_start_ticket()
         with self.display_lock:
-            self._check_camera_start(ticket, camera, page)
+            self._check_camera_start(ticket, camera, page, switching)
             if self.source == "remote":
                 self.stop_remote()
             self._prepare_mode_and_takeover(mode, target_source="camera", target_camera=camera, target_rotation=0, target_mirrored=True)
             # Stop can run while waiting for the board. Publish the session and
             # launch its worker atomically with respect to stop's thread snapshot.
             with self._state_lock:
-                self._check_camera_start(ticket, camera, page)
+                self._check_camera_start(ticket, camera, page, switching)
                 self._begin_session(mode)
                 self.active_session_id = f"cam_{self.session_epoch}_{int(time.time())}"
                 self._pc_owner = page[0] if page else None
@@ -393,7 +413,7 @@ class MultimodalHub:
                     self.thread.start()
                 return self.active_session_id
 
-    def start_remote(self, mode="pet", rotation=0, mirrored=True, *, ticket=None):
+    def start_remote(self, mode="pet", rotation=0, mirrored=True, *, ticket=None, on_expire=None):
         if mode not in self.MODES:
             raise ValueError("Invalid vision mode")
         rotation = int(rotation) % 360
@@ -419,6 +439,16 @@ class MultimodalHub:
                 self.started = True
                 self.error = None
                 self._check_calibration_compatibility()
+                # No reply may reach the phone. Only the first decoded frame
+                # admitted for this session confirms the stream.
+                def expire():
+                    if self.stop_remote(session_id, pending_only=True) and on_expire:
+                        on_expire(session_id)
+
+                timer = threading.Timer(self.FIRST_FRAME_TIMEOUT, expire)
+                timer.daemon = True
+                self._first_frame_timer = timer
+                timer.start()
         if handle is not None:
             handle.request_close()
         return session_id
@@ -479,9 +509,11 @@ class MultimodalHub:
                         self._restore_attempts, self._next_restore = restore
                     self._readback = None
 
-    def stop_remote(self, session_id=None):
+    def stop_remote(self, session_id=None, *, pending_only=False):
         """A delayed phone stop must never clean up a newer session."""
         with self._state_lock:
+            if pending_only and self._first_frame_timer is None:
+                return False
             if self.source != "remote" or (session_id is not None and self.active_session_id != session_id):
                 return False
             self.started = False
@@ -723,6 +755,7 @@ class MultimodalHub:
                         "error": "queue_full",
                     },
                 }
+            self._cancel_first_frame_timer()
             self._remote_pending_frames += 1
             self._remote_frame_seq += 1
             frame_seq = self._remote_frame_seq
@@ -1086,6 +1119,7 @@ class MultimodalHub:
             cal_ok, cal_reason = self._check_calibration_compatibility()
             return dict(
                 running=self.started,
+                awaiting_first_frame=self.source == "remote" and self._first_frame_timer is not None,
                 source=self.source,
                 session_id=self.active_session_id,
                 mode=self.mode,
