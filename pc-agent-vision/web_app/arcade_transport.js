@@ -184,6 +184,12 @@
       this.down=0;
       this.blocked=true;
     }
+    // A confirmed new preview selection replaces the input queue, even
+    // when the new cartridge has the same catalogue number.
+    adoptSelection() {
+      this.detach();
+      this.blocked=false;
+    }
     async suspend() {
       this.down=0;
       const epoch=this.epoch;

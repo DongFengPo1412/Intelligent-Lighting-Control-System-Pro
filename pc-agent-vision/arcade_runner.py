@@ -10,6 +10,7 @@ import json
 import time
 import threading
 import inspect
+import uuid
 from functools import wraps
 from arcade.fixed_step import FixedStepClock
 from collections import deque
@@ -322,8 +323,14 @@ class ArcadeSession:
         self.current_hex = ""
         self._loop = None
         self._closed = False
+        # A new service may serve the same URL. Each selection, including
+        # reselecting the same cartridge from chat, owns a distinct round.
+        self.service_id = uuid.uuid4().hex
+        self.selection = 0
         self.simulated_mode = getattr(controller, "port", None) == "SIMULATION"
         self.status = {
+            "service_id": self.service_id,
+            "selection": self.selection,
             "game_id": 0,
             "game_name": "None",
             "control_type": CTRL_ARCADE_AB,
@@ -345,6 +352,23 @@ class ArcadeSession:
         if hasattr(self.controller, "control_connected"):
             return bool(self.controller.control_connected)
         return True
+
+    @synchronized
+    def web_control(self, expected, operation, *args, **kwargs):
+        """Check the page binding and dispatch under the same cartridge lock."""
+        if self._closed or (expected is not None and (
+            not isinstance(expected, dict)
+            or expected.get("service_id") != self.service_id
+            or expected.get("simulated") is not self.simulated_mode
+            or type(expected.get("game_id")) is not int
+            or expected["game_id"] != self.status["game_id"]
+            or type(expected.get("selection")) is not int
+            or expected["selection"] != self.selection
+        )):
+            return {"status": "error", "error": "stale_arcade"}
+        if operation != self.heartbeat and hasattr(self.controller, "_arbiter"):
+            self.controller._arbiter.claim_user()
+        return operation(*args, **kwargs)
 
     @synchronized
     def legacy_control(self,game_id,action,key=None,down=True):
@@ -392,6 +416,7 @@ class ArcadeSession:
             self._clock.reset()
             self.current_cartridge._sound_sink=lambda kind,detail:self.sound_events.append((kind,detail)) if self.sound_enabled and self.sound_volume else None
             self.current_cartridge.init()
+            self.selection += 1
             self._refresh_simulator_status()
             self._activate_simulator()
             return {"status": "ok", "source": "simulator", "simulated": True, "game_status": self.status}
@@ -416,6 +441,7 @@ class ArcadeSession:
         res = _manual_display(self.controller, 32, lambda: self._send_esp32_command(payload))
         if res.get("status") == "ok":
             arc_data = res.get("arcade", {})
+            self.selection += 1
             self._update_status_from_hardware(arc_data, game_id)
             self.is_running = True
             return {"status": "ok", "source": "esp32_hardware", "simulated": False, "game_status": self.status}
@@ -696,9 +722,9 @@ class ArcadeSession:
             "running": False,
             "status": self.status,
             "hex": "",
-            "source": "none",
+            "source": "simulator" if self.simulated_mode else "none",
             "frame_id": 0,
-            "simulated": False,
+            "simulated": self.simulated_mode,
         }
 
     def _send_esp32_command(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -727,6 +753,8 @@ class ArcadeSession:
         gid = arc_data.get("game_id", default_gid or self.status["game_id"])
         st_code = arc_data.get("state", STATE_TITLE)
         self.status = {
+            "service_id": self.service_id,
+            "selection": self.selection,
             "game_id": gid,
             "game_name": arc_data.get("name", self._game_name_for_id(gid)),
             "control_type": arc_data.get("control_type", CTRL_ARCADE_AB),
@@ -754,6 +782,8 @@ class ArcadeSession:
         gid = self.current_cartridge.game_id
         st_code = st.get("state", STATE_TITLE)
         self.status = {
+            "service_id": self.service_id,
+            "selection": self.selection,
             "game_id": gid,
             "game_name": self.current_cartridge.name,
             "control_type": self.current_cartridge.control_type,

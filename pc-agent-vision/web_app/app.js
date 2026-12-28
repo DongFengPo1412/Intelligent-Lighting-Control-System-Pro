@@ -85,10 +85,20 @@
   const nativeMode = location.protocol === "file:";
   const deviceHealth = new window.DeviceHealth();
   const nativeDevice = nativeMode ? window.nativeDeviceApi(window.arcadeNativeExchange(window.AmadeusNative)) : null;
+  let arcadeBinding = null;
+  let arcadeService = null;
+  let arcadeOnline = false;
+  let previewService = false;
   const arcadeTransport = new window.ArcadeTransport(nativeMode ? window.arcadeNativeExchange(window.AmadeusNative) :
     async (command, id, policy) => {
       const path = command.cmd === "frame" ? "/api/arcade/frame" : "/api/arcade";
       const data = command.cmd === "frame" ? undefined : { ...command };
+      // Bind queued HTTP controls to the service and selection that produced
+      // this gamepad. Native commands keep their existing wire format.
+      if (data && arcadeService) data.service_id = arcadeService;
+      if (data && arcadeBinding && !["status", "select"].includes(data.action)) {
+        data.expected_game = arcadeBinding;
+      }
       const reply = await httpApi(path, data, data ? "POST" : "GET", 3000);
       if (!reply || reply.status === "error") throw Error(reply?.error || "请求失败");
       return reply;
@@ -260,6 +270,26 @@
     }
     // A cached board status must never authorize a microphone after disconnect.
     syncDictation(s);
+    if (!nativeMode) {
+      const wasOnline = arcadeOnline;
+      arcadeOnline = !!s;
+      const service = s?.arcade_service || null;
+      if (s && (previewService !== !!s.simulated ||
+          (arcadeService && service !== arcadeService))) {
+        detachGamepad();
+      }
+      if (!s && (wasOnline || state.arcadeActive || arcadeTransport.pending)) {
+        // Keep the pause barrier across a transient disconnect. A fresh
+        // status from the same round is not permission to resume input.
+        arcadeTransport.detach();
+        clearInterval(arcadeHeartbeatTimer);
+        resetArcadeButtons.forEach(reset => reset());
+      }
+      if (s) {
+        arcadeService = service;
+        previewService = !!s.simulated;
+      }
+    }
     s = deviceHealth.observe(s);
     state.online = !!s;
     state.simulated = !!s?.simulated;
@@ -1539,8 +1569,17 @@
     arcadeTransport.detach();
     resetArcadeButtons.forEach(reset => reset());
     clearInterval(arcadeHeartbeatTimer);
+    arcadeBinding = null;
     state.arcadeActive = false;
+    state.arcadeSimulated = false;
     state.arcadeGid = null;
+    for (const id of ["arcadeGameTitle", "fsGameTitle", "arcadePreviewStatus",
+                      "marioStateTag", "fsStateStat", "marioSyncBadge", "fsSyncBadge"]) {
+      if ($(id)) $(id).textContent = "";
+    }
+    for (const canvas of [$("marioCanvas"), $("fsMiniCanvas")]) {
+      if (canvas) canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    }
     state.game = null;
     $("gameState").textContent = "选择游戏开始";
     $("marioContainer").style.display = "none";
@@ -1565,16 +1604,46 @@
   async function arcadeRequest(path, data) {
     const action = data?.action ?? "frame";
     const checkBefore = ["start", "resume", "reset"].includes(action);
+    if (!nativeMode && state.arcadeActive && !arcadeOnline) throw Error("请等待服务重新连接");
+    if (!state.arcadeActive && ["key", "input", "heartbeat", "exit", "stop", "players"].includes(action))
+      throw Error("请先选择游戏");
     if (checkBefore || action === "pause") {
       if (!state.arcadeActive || state.page !== "interaction") throw Error("请先选择游戏");
-      if (checkBefore && !state.arcadeSimulated) {
+      if (checkBefore) {
         const epoch = arcadeTransport.epoch;
         const current = await readArcadeStatus();
         if (!state.arcadeActive || epoch !== arcadeTransport.epoch || state.page !== "interaction") throw Error("stale_request");
-        checkGamepadDisplay(current, true);
+        if (state.arcadeSimulated) {
+          const game = current.game_status;
+          if (!current.simulated || game?.game_id !== state.arcadeGid ||
+              !sameSelection(game)) {
+            detachGamepad();
+            throw Error("对局已切换，请重新选择游戏");
+          }
+        } else {
+          checkGamepadDisplay(current, true);
+        }
       }
     }
-    const reply = await arcadeTransport.call(path, data);
+    const binding = arcadeBinding;
+    let reply;
+    try {
+      reply = await arcadeTransport.call(path, data);
+    } catch (error) {
+      if (error.message === "stale_arcade" && binding === arcadeBinding) {
+        detachGamepad();
+        lastGeneral = 0;
+      }
+      throw error;
+    }
+    const snapshot = action === "frame" ? reply.status : reply.game_status;
+    if (!nativeMode && state.arcadeActive && action !== "select" &&
+        ((typeof reply.simulated === "boolean" && state.arcadeSimulated !== reply.simulated) ||
+         (binding && snapshot?.service_id !== binding.service_id))) {
+      detachGamepad();
+      lastGeneral = 0;
+      throw Error("stale_source");
+    }
     // The cartridge can stay loaded even after the board switches away from it.
     if (state.arcadeActive && !state.arcadeSimulated &&
         (checkBefore || ["heartbeat", "input", "key", "frame", "pause"].includes(action))) {
@@ -1584,7 +1653,22 @@
     return reply;
   }
 
+  function sameSelection(game) {
+    return arcadeBinding && game?.service_id === arcadeBinding.service_id &&
+      game.selection === arcadeBinding.selection && game.game_id === arcadeBinding.game_id;
+  }
+
   function showArcadeGame(gid, res) {
+    const game = res.game_status;
+    if (!nativeMode && ((arcadeService && game?.service_id !== arcadeService) ||
+        (typeof res.simulated === "boolean" && res.simulated !== previewService))) {
+      lastGeneral = 0;
+      throw Error("stale_service");
+    }
+    arcadeBinding = game?.service_id ? {
+      service_id: game.service_id, selection: game.selection,
+      game_id: gid, simulated: !!res.simulated
+    } : null;
     const gameTitle = ARCADE_TITLE_MAP[gid] || `街机游戏 #${gid}`;
     ++arcadeSelection;
     state.arcadeActive = true;
@@ -1711,7 +1795,7 @@
   function releaseArcadeControls() {
     resetArcadeButtons.forEach(reset => reset());
     clearInterval(arcadeHeartbeatTimer);
-    if (state.arcadeStopping) return Promise.resolve();
+    if (state.arcadeStopping || (!nativeMode && !arcadeOnline)) return Promise.resolve();
     return arcadeTransport.suspend().then(reply => {
       if (state.arcadeActive && reply?.game_status) updateArcadeHud(reply.game_status);
     });
@@ -2010,25 +2094,31 @@
   let arcadeFrameBusy = false;
   setInterval(async () => {
     if (!arcadeFrameBusy && !document.hidden && state.page === "interaction" &&
-        (state.arcadeActive || state.simulated) && !state.arcadeStopping && $("marioCanvas")) {
+        (nativeMode || arcadeOnline) && (state.arcadeActive || previewService) &&
+        !state.arcadeStopping && $("marioCanvas")) {
       try {
         arcadeFrameBusy = true;
         const res = await api("/api/arcade/frame", undefined, "GET", 1500);
         // Chat and mode commands can start a simulation without clicking a tile.
         // Adopt the running cartridge without reselecting or restarting it.
-        if (state.simulated && res?.simulated && state.page === "interaction") {
-          const gid = res.status?.game_id;
-          if (!res.running) {
-            if (state.arcadeActive && state.arcadeSimulated) detachGamepad();
+        if (state.page !== "interaction" || document.hidden || state.arcadeStopping) return;
+        if (previewService && !nativeMode) {
+          const game = res?.status;
+          const gid = game?.game_id;
+          if (!res?.simulated || !res.running || !ArcadeTransport.registeredIds.includes(gid) ||
+              !game.service_id || game.service_id !== arcadeService) {
+            if (state.arcadeActive) detachGamepad();
+            if (game?.service_id !== arcadeService) lastGeneral = 0;
             return;
           }
-          if ((!state.arcadeActive || state.arcadeGid !== gid) &&
-              ArcadeTransport.registeredIds.includes(gid)) {
-            arcadeTransport.detach();
-            arcadeTransport.blocked = false;
+          // A repeated PLAYING frame must not undo a blur/pause or a failed input.
+          if (!sameSelection(game) && (!arcadeBinding || game.selection > arcadeBinding.selection)) {
+            arcadeTransport.adoptSelection();
             resetArcadeButtons.forEach(reset => reset());
-            showArcadeGame(gid, { ...res, game_status: res.status });
+            arcadeSettingsDirty = false;
+            showArcadeGame(gid, { ...res, game_status: game });
           }
+          if (!sameSelection(game)) return;
         }
         if (res && res.hex) {
           if ($("marioCanvas")) {

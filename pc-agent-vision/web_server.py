@@ -755,8 +755,19 @@ async def handle_arcade(request: web.Request):
             return web.json_response({"status":"error","error":"invalid_simulation_flag"}, status=400)
         from arcade_runner import get_arcade_session
         arcade = get_arcade_session(controller, broadcast_ws)
-        if action not in ('status','frame','heartbeat') and hasattr(controller,'_arbiter'):
-            controller._arbiter.claim_user()
+        # Old clients omit the binding. The web UI supplies it for every
+        # control on a selected game, including releases and heartbeats.
+        if (data.get("service_id", arcade.service_id) != arcade.service_id
+                or ("expected_game" in data and not isinstance(data["expected_game"], dict))):
+            return web.json_response({"status": "error", "error": "stale_arcade"}, status=409)
+
+        async def dispatch(operation, *args, **kwargs):
+            result = await asyncio.to_thread(
+                arcade.web_control, data.get("expected_game"), operation, *args, **kwargs
+            )
+            if result.get("error") == "stale_arcade":
+                raise web.HTTPConflict(text=json.dumps(result), content_type="application/json")
+            return result
 
         if action == "select":
             raw_gid = data.get("game_id", 1)
@@ -766,43 +777,45 @@ async def handle_arcade(request: web.Request):
                 gid = raw_gid
             except (ValueError, TypeError):
                 return web.json_response({"status": "error", "error": "invalid_game_id", "message": "游戏ID格式错误"}, status=400)
-            res = await asyncio.to_thread(arcade.select_game, gid, force_simulation=force_sim)
+            res = await dispatch(arcade.select_game, gid, force_simulation=force_sim)
             if res.get("status") != "ok":
                 status_code = 400 if res.get("error") == "invalid_game_id" else 503
                 return web.json_response(res, status=status_code)
             return web.json_response(res)
 
         elif action == "start":
-            res = await asyncio.to_thread(arcade.start, force_simulation=force_sim)
+            res = await dispatch(arcade.start, force_simulation=force_sim)
             return web.json_response(res)
         elif action == "pause":
-            return web.json_response(await asyncio.to_thread(arcade.pause))
+            return web.json_response(await dispatch(arcade.pause))
         elif action == "resume":
-            return web.json_response(await asyncio.to_thread(arcade.resume))
+            return web.json_response(await dispatch(arcade.resume))
         elif action == "reset":
-            return web.json_response(await asyncio.to_thread(arcade.reset))
+            return web.json_response(await dispatch(arcade.reset))
         elif action == "stop" or action == "exit":
-            return web.json_response(await asyncio.to_thread(arcade.stop))
+            return web.json_response(await dispatch(arcade.stop))
         elif action == "key":
             k = data.get("key", "")
             down = data.get("down", True)
             if not isinstance(k,str) or type(down) is not bool:
                 return web.json_response({"status":"error","error":"invalid_key"},status=400)
-            return web.json_response(await asyncio.to_thread(arcade.key,k,down))
+            return web.json_response(await dispatch(arcade.key,k,down))
         elif action == "config":
             if "difficulty" in data and data["difficulty"] is None:
                 return web.json_response({"status":"error","error":"invalid_arcade_config"},status=400)
-            return web.json_response(await asyncio.to_thread(arcade.configure,data.get("sound_enabled"),data.get("sound_volume"),data.get("difficulty")))
+            return web.json_response(await dispatch(arcade.configure,data.get("sound_enabled"),data.get("sound_volume"),data.get("difficulty")))
         elif action == "players":
-            return web.json_response(await asyncio.to_thread(arcade.players, data.get("count")))
+            return web.json_response(await dispatch(arcade.players, data.get("count")))
         elif action == "input":
-            return web.json_response(await asyncio.to_thread(arcade.input_state,data.get("down"),data.get("pressed")))
+            return web.json_response(await dispatch(arcade.input_state,data.get("down"),data.get("pressed")))
         elif action == "heartbeat":
-            return web.json_response(await asyncio.to_thread(arcade.heartbeat))
+            return web.json_response(await dispatch(arcade.heartbeat))
         elif action == "status":
             return web.json_response(await asyncio.to_thread(arcade.read_status))
         else:
             return web.json_response({"status": "error", "error": "unknown_action"}, status=400)
+    except web.HTTPException:
+        raise
     except (ValueError, TypeError) as e:
         return web.json_response({"status":"error", "error":str(e)}, status=400)
     except Exception as e:
@@ -865,9 +878,11 @@ async def handle_status(request: web.Request):
     else:
         tts_status = "disabled"
 
+    arcade = request.app.get("cleanup_state", {}).get("arcade")
+    service_id = getattr(arcade, "service_id", None)
     if controller.port=='SIMULATION':
         sim_healthy = bool(listener and (listener.check_healthy() if hasattr(listener, 'check_healthy') else True))
-        return web.json_response(dict(status='online',simulated=True,host_ip=request.app.get("bind_host", "127.0.0.1"),
+        return web.json_response(dict(status='online',simulated=True,arcade_service=service_id,host_ip=request.app.get("bind_host", "127.0.0.1"),
              port='SIMULATION',is_connected=True,audio_usb_connected=False,wake_detector_ready=False,
              listener_listening=bool(listener and getattr(listener, 'is_listening', False) and sim_healthy),
              listener_paused=bool(listener and getattr(listener, 'is_paused', False)),
@@ -904,6 +919,7 @@ async def handle_status(request: web.Request):
     return web.json_response({
         "status": "online",
         "simulated": False,
+        "arcade_service": service_id,
         "host_ip": local_ip,
         "lan_url": f"http://{local_ip}:{WEB_PORT}",
         "pairing_token": policy.token if is_trusted_client else None,
