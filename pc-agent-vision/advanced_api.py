@@ -635,24 +635,36 @@ def register(app, api_getter):
         )
 
     async def camera_devices(request):
-        def detect():
-            devices = []
-            try:
-                import cv2
-                import sys
+        if request.app.get("simulate"):
+            return web.json_response({"devices": [], "simulated": True})
+        api = api_getter()
+        if api is None:
+            return web.json_response({"error": "Vision not ready"}, status=503)
+        if getattr(api.controller, "port", None) == "SIMULATION":
+            return web.json_response({"devices": [], "simulated": True})
 
-                backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
-                for idx in range(3):
+        def detect():
+            import cv2
+            import sys
+
+            devices = []
+            backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+            for idx in range(3):
+                cap = None
+                try:
                     cap = cv2.VideoCapture(idx, backend)
                     if cap.isOpened():
-                        ret, _ = cap.read()
-                        if ret:
+                        ok, frame = cap.read()
+                        if ok and frame is not None and getattr(frame, "size", 1):
                             devices.append({"id": idx, "name": f"电脑摄像头 {idx}"})
-                        cap.release()
-            except Exception:
-                pass
-            if not devices:
-                devices.append({"id": 0, "name": "默认摄像头 0"})
+                except Exception as exc:
+                    print(f"[Vision] Camera {idx} probe failed: {exc}")
+                finally:
+                    if cap is not None:
+                        try:
+                            cap.release()
+                        except Exception as exc:
+                            print(f"[Vision] Camera {idx} release failed: {exc}")
             return devices
 
         devices = await asyncio.to_thread(detect)

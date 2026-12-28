@@ -826,6 +826,8 @@ async def handle_retry_warmup(request: web.Request):
     if globals().get('shutting_down', False):
         return web.json_response({"error": "Server is shutting down"}, status=503)
     app = request.app
+    if app.get("simulate"):
+        return web.json_response({"status": "skipped", "message": "模拟模式无需预热模型"})
     existing_task = app.get('warmup_task')
     if existing_task and not existing_task.done():
         return web.json_response({"status": "busy", "message": "Warmup is already in progress"}, status=409)
@@ -871,7 +873,7 @@ async def handle_status(request: web.Request):
 
     if controller.port=='SIMULATION':
         sim_healthy = bool(listener and (listener.check_healthy() if hasattr(listener, 'check_healthy') else True))
-        return web.json_response(dict(status='online',simulated=True,host_ip='127.0.0.1',
+        return web.json_response(dict(status='online',simulated=True,host_ip=request.app.get("bind_host", "127.0.0.1"),
              port='SIMULATION',is_connected=True,audio_usb_connected=False,wake_detector_ready=False,
              listener_listening=bool(listener and getattr(listener, 'is_listening', False) and sim_healthy),
              listener_paused=bool(listener and getattr(listener, 'is_paused', False)),
@@ -1197,11 +1199,16 @@ async def _start_services(app: web.Application):
     global listener, HOST_IP, agent, voice, pro_api
     if app['simulate']:
         from simulator import SilentVoice
-        voice=SilentVoice();agent=KurisuAgent(controller=controller,voice=voice)
         from semantic_control import exact_plan
+
         class OfflinePlanner:
-            def plan(self,text,history=()):return exact_plan(text) or {'kind':'clarify','actions':[]}
-        agent.semantic=OfflinePlanner()
+            def plan(self, text, history=()):
+                return exact_plan(text) or {"kind": "clarify", "actions": []}
+
+        voice = SilentVoice()
+        agent = KurisuAgent(controller=controller, voice=voice)
+        agent.offline_preview = True
+        agent.semantic = OfflinePlanner()
         agent.model_status="ready"
         agent.model_ready=True
     else:
@@ -1290,7 +1297,7 @@ async def _start_services(app: web.Application):
 async def background_model_warmup(app: web.Application, max_retries: int = 5, initial_backoff: float = 1.0):
     """后台解耦预热语义模型，并在失败时受控重试；成功后自动使能语音监听"""
     global listener, agent, controller
-    if not agent or not getattr(agent, 'semantic', None):
+    if app.get("simulate") or not agent or not getattr(agent, 'semantic', None):
         return
 
     agent.model_status = "warming_up"
@@ -1761,7 +1768,7 @@ if __name__ == "__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument('--simulate',action='store_true',help='No serial/UDP/camera/microphone/model/speaker access')
     parser.add_argument('--no-audio',action='store_true')
-    parser.add_argument('--host',default='0.0.0.0',help='Explicitly use 0.0.0.0 for paired LAN clients')
+    parser.add_argument('--host', help='Default: 127.0.0.1 in simulation, 0.0.0.0 for paired LAN clients')
     parser.add_argument('--port',type=int,default=8080)
     args=parser.parse_args();WEB_PORT=args.port
     if args.simulate:os.environ['KURISU_SIMULATE']='1'
@@ -1770,11 +1777,15 @@ if __name__ == "__main__":
     from access_control import load_access_token
     os.environ['KURISU_ACCESS_TOKEN'] = load_access_token()
     app = create_app(args.simulate,args.no_audio)
+    host = args.host or ("127.0.0.1" if app["simulate"] else "0.0.0.0")
+    app["bind_host"] = host
     print("\n" + "="*60)
-    print("  🚀 未来道具研究所 · 牧濑红莉栖具身中枢 (全时强制 WiFi 通信)")
-    print("  ● 控制协议: 强制经由局域网 WiFi UDP 8888 直通传输 (不论 USB 是否插接)")
-    print(f"  ● 电脑本机访问: http://localhost:{WEB_PORT}")
-    print("  ● 手机控制地址将在板端连接后显示")
+    if app["simulate"]:
+        print(f"离线演示模式 · 监听地址 {host} · 端口 {WEB_PORT}")
+    else:
+        print("  🚀 未来道具研究所 · 牧濑红莉栖具身中枢 (全时强制 WiFi 通信)")
+        print("  ● 控制协议: 强制经由局域网 WiFi UDP 8888 直通传输 (不论 USB 是否插接)")
+        print(f"  ● 电脑本机访问: http://localhost:{WEB_PORT}")
+        print("  ● 手机控制地址将在板端连接后显示")
     print("="*60 + "\n")
-    web.run_app(app, host=args.host, port=WEB_PORT)
-
+    web.run_app(app, host=host, port=WEB_PORT)

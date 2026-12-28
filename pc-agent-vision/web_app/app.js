@@ -2644,11 +2644,13 @@
 bind("cameraDetectBtn", async () => {
   try {
     const r = await api("/api/pro/camera/devices", undefined, "GET");
-    if (r && r.devices && r.devices.length) {
+    if (r?.simulated) {
+      notice("演示模式不检测电脑摄像头，保留当前编号");
+    } else if (r && r.devices && r.devices.length) {
       notice(`已检测到 ${r.devices.length} 个可用摄像头: ` + r.devices.map(d => `${d.name}`).join(", "));
       $("camera").value = r.devices[0].id;
     } else {
-      notice("未探测到额外摄像头，保持默认 0");
+      notice("未检测到可用摄像头，保留当前编号");
     }
   } catch (e) {
     notice("摄像头探测: " + e.message);

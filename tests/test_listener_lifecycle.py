@@ -1246,20 +1246,24 @@ class ListenerLifecycleTests(unittest.TestCase):
         loop = asyncio.new_event_loop()
 
         async def run_scenario():
-            app = web_server.create_app(simulate=True, no_audio=True)
-            server = TestServer(app)
-            client = TestClient(server)
-
-            await client.start_server()
-
-            # 模拟 Ollama 持续不可达
+            # Exercise the real retry handlers with a non-preview app, but
+            # without booting hardware, background discovery or a real model.
+            from simulator import SimulatedController
+            app = web.Application()
+            app["simulate"] = False
+            app.router.add_get("/api/status", web_server.handle_status)
+            app.router.add_post("/api/retry_warmup", web_server.handle_retry_warmup)
+            fake_agent = types.SimpleNamespace(
+                semantic=SemanticControl(api_base="http://localhost:11434/v1"),
+                last_translation_error=None,
+            )
             def fail_warmup(timeout=30.0, abort_event=None):
                 raise ConnectionRefusedError("Connection refused: http://localhost:11434 unreachable")
 
-            orig_semantic = web_server.agent.semantic
-            web_server.agent.semantic = SemanticControl(api_base="http://localhost:11434/v1")
-            try:
-                with patch('semantic_control.SemanticControl.warmup', side_effect=fail_warmup):
+            with patch.multiple(web_server, controller=SimulatedController(), agent=fake_agent,
+                                shutting_down=False, listener=None, voice=None), \
+                    patch('semantic_control.SemanticControl.warmup', side_effect=fail_warmup):
+                async with TestClient(TestServer(app)) as client:
                     # 触发受控重试耗尽
                     await web_server.background_model_warmup(app, max_retries=2, initial_backoff=0.01)
 
@@ -1295,9 +1299,7 @@ class ListenerLifecycleTests(unittest.TestCase):
                     except (asyncio.CancelledError, Exception):
                         pass
 
-                    await client.close()
-            finally:
-                web_server.agent.semantic = orig_semantic
+                    web_server.controller.close()
 
         try:
             loop.run_until_complete(run_scenario())

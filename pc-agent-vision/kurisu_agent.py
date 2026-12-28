@@ -42,6 +42,7 @@ class KurisuAgent:
         self._tool_results = {}
         self.model_status = "uninitialized"
         self.model_ready = False
+        self.offline_preview = False
         self.last_model_error = None
         self.last_translation_error = None
         self.last_tts_error = None
@@ -428,6 +429,14 @@ class KurisuAgent:
         return [text[:120] for _, text in scored[:limit]]
 
     def _converse(self, user_message=None, turn_id=None, cancelled=None, executed_facts=None, fallback_reply=None):
+        # Both farewell and chat routes reach this point. In preview, stop
+        # before collecting history, looking up weather or opening a model URL.
+        if getattr(self, "offline_preview", False) is True:
+            if cancelled is not None and cancelled.is_set():
+                return ""
+            reply = fallback_reply or "当前为离线演示模式，请直接说出灯效指令。"
+            return self._finish_reply(reply, turn_id=turn_id, speak=False)
+
         # Conversation cannot execute tools or parse instructions from model prose.
         # Step 1: finalize clean Chinese meaning first; Step 2: generate strictly equivalent Japanese.
         import urllib.request
