@@ -58,6 +58,7 @@ def pack_binary_frame(
     offset: int = 0,
     commit_now: bool = True,
     auto_mode: bool = True,
+    session_id: Optional[str] = None,
 ) -> bytes:
     """Packs a 16-byte BinaryHeader + payload into a streamable byte packet."""
     flags = 0
@@ -66,6 +67,13 @@ def pack_binary_frame(
     if auto_mode:
         flags |= FLAG_AUTO_MODE
 
+    version = 1
+    if session_id is not None:
+        owner = session_id.encode("utf-8")
+        if not 0 < len(owner) < 36 or b"\0" in owner or frame_type != BIN_FULL_FRAME:
+            raise ValueError("Invalid canvas frame owner")
+        version = 2
+        payload = owner.ljust(36, b"\0") + payload
     payload_crc = crc16_ccitt(payload) if payload else 0
     payload_len = len(payload)
 
@@ -73,7 +81,7 @@ def pack_binary_frame(
         "<4sBBHHHHH",
         MAGIC,
         frame_type,
-        1,  # Version 1
+        version,
         frame_seq & 0xFFFF,
         payload_len & 0xFFFF,
         offset & 0xFFFF,

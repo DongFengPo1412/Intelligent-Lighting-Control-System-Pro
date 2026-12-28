@@ -248,6 +248,7 @@ void JetsonUart::SetSession(const char* session_id) {
 }
 
 void JetsonUart::ClearSession() {
+    owned_canvas_ = false;
     session_id_[0] = '\0';
     session_state_ = SessionState::IDLE;
     ReleaseHeldKeys();
@@ -255,6 +256,7 @@ void JetsonUart::ClearSession() {
 
 void JetsonUart::StartSession(const char* session_id, uint16_t initial_seq) {
     SetSession(session_id);
+    owned_canvas_ = false;
     session_state_ = SessionState::ACTIVE;
     session_start_ms_ = get_current_millis();
     last_session_ping_ms_ = session_start_ms_;
@@ -326,7 +328,27 @@ void JetsonUart::ProcessBinaryFrame(const canvas::BinaryHeader& header, const ui
         return;
     }
 
-    auto res = canvas::CanvasAssembler::GetInstance().ProcessBinaryFrame(header, payload);
+    // Validate the owner before the assembler sees a sequence number.
+    auto& assembler = canvas::CanvasAssembler::GetInstance();
+    canvas::FeedResult res{false, false, header.frame_seq, 0, "invalid_session_id"};
+    if (header.version == 2) {
+        const size_t len = strlen(ju.session_id_);
+        if (payload && header.type == canvas::BIN_FULL_FRAME && !header.offset &&
+            header.payload_len == kOwnedFrameBytes && state == SessionState::ACTIVE &&
+            len && !memcmp(payload, ju.session_id_, len + 1)) {
+            if (canvas::CalculateCrc16(payload, kOwnedFrameBytes) != header.crc16) {
+                res.error_msg = "crc_mismatch";
+            } else {
+                auto rgb = header;
+                rgb.version = 1;
+                rgb.payload_len = canvas::kFrameSizeBytes;
+                rgb.flags |= canvas::FLAG_SKIP_CRC;  // Entire tagged payload checked above.
+                res = assembler.ProcessBinaryFrame(rgb, payload + kSessionBytes);
+            }
+        }
+    } else if (!ju.owned_canvas_) {
+        res = assembler.ProcessBinaryFrame(header, payload);
+    }
 
     DisplayManager& dm = DisplayManager::GetInstance();
     bool manual_overridden = dm.IsManualOverrideActive();
@@ -407,7 +429,24 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
         if (!cmd_item) cmd_item = cJSON_GetObjectItemCaseSensitive(root, "action");
         const char* cmd = (cmd_item && cJSON_IsString(cmd_item)) ? cmd_item->valuestring : "";
 
-        if (!strcasecmp(cmd, "ping")) {
+        const bool canvas_command = !strcasecmp(cmd, "pixel") || !strcasecmp(cmd, "canvas") ||
+                                    !strcasecmp(cmd, "canvas_chunk") || !strcasecmp(cmd, "clear_canvas");
+        const auto* owner = cJSON_GetObjectItemCaseSensitive(root, "session_id");
+        auto& receiver = GetInstance();
+        if (canvas_command && (owner || receiver.owned_canvas_) &&
+            (!cJSON_IsString(owner) || !receiver.IsSessionActive() ||
+             !owner->valuestring[0] || strcmp(owner->valuestring, receiver.GetSessionId()))) {
+            cJSON* resp = cJSON_CreateObject();
+            cJSON_AddStringToObject(resp, "status", "error");
+            cJSON_AddStringToObject(resp, "error", "invalid_session_id");
+            append_req_id(resp);
+            char* rendered = cJSON_PrintUnformatted(resp);
+            if (rendered) {
+                snprintf(out_reply, out_reply_size, "%s", rendered);
+                cJSON_free(rendered);
+            }
+            cJSON_Delete(resp);
+        } else if (!strcasecmp(cmd, "ping")) {
             cJSON* resp = cJSON_CreateObject();
             cJSON_AddStringToObject(resp, "status", "ok");
             cJSON_AddBoolToObject(resp, "pong", true);
@@ -541,6 +580,9 @@ void JetsonUart::ProcessCommand(const char* line, char* out_reply, size_t out_re
                 cJSON_AddStringToObject(resp, "error", "session_busy");
             } else if (starting) {
                 GetInstance().StartSession(sid, seq_item ? static_cast<uint16_t>(seq_item->valueint) : 0);
+                GetInstance().owned_canvas_ = *sid &&
+                    cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "owned_canvas"));
+                if (GetInstance().owned_canvas_) cJSON_AddTrueToObject(resp, "owned_canvas");
                 DisplayManager& dm = DisplayManager::GetInstance();
                 const bool manual_active = dm.IsManualOverrideActive();
                 if (mode_item && !manual_active) dm.SetMode(mode);

@@ -47,8 +47,9 @@ def load_config() -> dict:
     }
 
 
-def run_interactive(transport: JetsonUartTransport):
+def run_interactive(transport: JetsonUartTransport, stream=None):
     """Interactive command-line console for direct testing."""
+    stream = stream or CanvasStreamer(transport)
     print("=" * 60)
     print("  ESP32-S3 Jetson Nano UART1 Interactive Console")
     print("  Commands:")
@@ -139,21 +140,11 @@ def run_interactive(transport: JetsonUartTransport):
                     continue
                 print(f"[REPLY] {json.dumps(reply, indent=2, ensure_ascii=False) if reply else 'timeout'}")
             elif cmd == "pixel" and len(parts) > 5:
-                reply = transport.send_line(
-                    CommandBuilder.pixel(
-                        int(parts[1]),
-                        int(parts[2]),
-                        int(parts[3]),
-                        int(parts[4]),
-                        int(parts[5]),
-                        auto_mode=True,
-                    ),
-                    wait_reply=True,
-                )
-                print(f"[REPLY] {reply}")
+                stream.send_pixel(*(int(value) for value in parts[1:6]))
+                print(f"[REPLY] {stream.last_reply}")
             elif cmd in ("clear", "clear_canvas"):
-                reply = transport.send_line(CommandBuilder.clear_canvas(), wait_reply=True)
-                print(f"[REPLY] {reply}")
+                stream.clear()
+                print(f"[REPLY] {stream.last_reply}")
             elif cmd == "release":
                 reply = transport.send_line(CommandBuilder.release_input(), wait_reply=True)
                 print(f"[REPLY] {reply}")
@@ -168,9 +159,11 @@ def run_interactive(transport: JetsonUartTransport):
             print(f"[ERROR] {e}")
 
 
-def _open_session(transport, mode=None, *, diagnostic=False):
+def _open_session(transport, mode=None, *, diagnostic=False, streamer=None):
     sid = uuid4().hex
     request = json.loads(CommandBuilder.session_start(session_id=sid, mode_name=mode))
+    if streamer is not None:
+        request["owned_canvas"] = True
     if diagnostic:
         request["require_idle"] = True
     reply = transport.send_line(json.dumps(request), wait_reply=True)
@@ -181,6 +174,8 @@ def _open_session(transport, mode=None, *, diagnostic=False):
         elif mode and reply.get("mode_executed") is not True:
             _close_session(transport, sid)
             return None
+        if streamer is not None:
+            streamer.bind_session(sid, reply)
         return sid
     logger.error("Session not confirmed: %s", reply)
     return None
@@ -203,7 +198,7 @@ def run_canvas_demo(transport: JetsonUartTransport, pattern: str = "wave", proto
     matrix_sim = MatrixRainAnimation() if pattern == "matrix" else None
     fire_sim = FireSimulation() if pattern == "fire" else None
 
-    sid = _open_session(transport, "canvas")
+    sid = _open_session(transport, "canvas", streamer=streamer)
     if not sid:
         return False
 
@@ -339,17 +334,18 @@ def run_self_tests(transport: JetsonUartTransport) -> bool:
     if not status or status.get("session_active") is not False:
         logger.error("Cannot confirm idle UART session. Stop the active client or check firmware.")
         return False
-    sid = _open_session(transport, diagnostic=True)
+    streamer = CanvasStreamer(transport)
+    sid = _open_session(transport, diagnostic=True, streamer=streamer)
     if not sid:
         return False
     try:
-        passed = _check_device(transport)
+        passed = _check_device(transport, streamer)
     finally:
         stopped = _close_session(transport, sid)
     return passed and stopped
 
 
-def _check_device(transport):
+def _check_device(transport, streamer):
     print("=" * 60)
     print("  Running ESP32-S3 Jetson UART Protocol Verification")
     print("=" * 60)
@@ -414,7 +410,6 @@ def _check_device(transport):
     check("Safety Key Release", r_rel is not None and r_rel.get("released") is True)
 
     # 10. Single Pixel Canvas
-    streamer = CanvasStreamer(transport)
     check("Canvas Single Pixel", streamer.send_pixel(8, 8, 255, 0, 0, auto_mode=True))
 
     # 11. Chunked Canvas 2-Chunk Delivery
@@ -483,7 +478,7 @@ def main():
             if not stream.start(session_id=uuid4().hex):
                 sys.exit(1)
             try:
-                run_interactive(transport)
+                run_interactive(transport, stream)
             finally:
                 if not stream.stop():
                     sys.exit(1)

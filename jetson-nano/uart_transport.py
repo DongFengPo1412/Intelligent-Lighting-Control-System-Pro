@@ -144,7 +144,12 @@ class JetsonUartTransport:
             if isinstance(data, dict):
                 key = data.get("req_id") or self._next_req_id()
                 data["req_id"] = key
-                line = json.dumps(data)
+                # Keep a 384-byte hex chunk with a UTF-8 session ID within
+                # the receiver's 1024-byte line limit after adding req_id.
+                if data.get("cmd") == "canvas_chunk":
+                    line = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                else:
+                    line = json.dumps(data)
         simulated = {"req_id": key}
         if self.simulate and wait_reply and isinstance(data, dict) and data.get("cmd") == "session":
             simulated.update(session_id=data.get("session_id"), active=data.get("action") != "stop",

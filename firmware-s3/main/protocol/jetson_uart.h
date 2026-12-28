@@ -34,6 +34,10 @@ typedef void* SemaphoreHandle_t;
 
 namespace jetson {
 
+// Negotiated full frames carry a zero-padded session ID before the RGB data.
+static constexpr size_t kSessionBytes = 36;
+static constexpr size_t kOwnedFrameBytes = kSessionBytes + canvas::kFrameSizeBytes;
+
 // 串口默认引脚与参数 (显式指定，严禁与扬声器GPIO16/灯板GPIO17/麦克风GPIO5冲突)
 static constexpr uart_port_t kDefaultUartPort = UART_NUM_1;
 static constexpr gpio_num_t  kDefaultRxPin    = GPIO_NUM_8; // ESP32 RX <- Jetson TX (Pin 8)
@@ -145,15 +149,13 @@ public:
                     // Once all 16 bytes of BinaryHeader are received
                     if (header_pos_ >= sizeof(canvas::BinaryHeader)) {
                         memcpy(&current_header_, header_buf_, sizeof(canvas::BinaryHeader));
-                        bool header_valid = true;
-                        if (current_header_.payload_len > canvas::kFrameSizeBytes ||
-                            current_header_.offset + current_header_.payload_len > canvas::kFrameSizeBytes) {
-                            header_valid = false;
-                        }
-                        if (current_header_.type == canvas::BIN_FULL_FRAME &&
-                            current_header_.payload_len != canvas::kFrameSizeBytes) {
-                            header_valid = false;
-                        }
+                        const size_t limit = current_header_.version == 2 &&
+                            current_header_.type == canvas::BIN_FULL_FRAME
+                            ? kOwnedFrameBytes : canvas::kFrameSizeBytes;
+                        const bool header_valid =
+                            current_header_.offset + current_header_.payload_len <= limit &&
+                            (current_header_.type != canvas::BIN_FULL_FRAME ||
+                             current_header_.payload_len == limit);
 
                         if (!header_valid) {
                             // Abnormal header, reject and reset to text mode
@@ -230,7 +232,7 @@ private:
     uint8_t header_buf_[sizeof(canvas::BinaryHeader)];
     size_t header_pos_ = 0;
     canvas::BinaryHeader current_header_{};
-    uint8_t binary_payload_[canvas::kFrameSizeBytes];
+    uint8_t binary_payload_[kOwnedFrameBytes];
     size_t payload_pos_ = 0;
 
     uint32_t last_rx_ms_ = 0;
@@ -321,7 +323,8 @@ private:
     uint32_t rx_errors_ = 0;
 
     // 会话与超时看门狗
-    char         session_id_[36] = {0};
+    char         session_id_[kSessionBytes] = {0};
+    bool owned_canvas_ = false;
     SessionState session_state_ = SessionState::IDLE;
     uint32_t     session_start_ms_ = 0;
     uint32_t     last_session_ping_ms_ = 0;

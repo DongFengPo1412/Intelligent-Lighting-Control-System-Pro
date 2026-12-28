@@ -339,6 +339,35 @@ class TestCanvasStreamerAck(unittest.TestCase):
                 self.assertIs(stream.is_overridden, bool(reply and reply.get("mode_overridden")))
                 self.assertIs(stream.last_reply, reply)
 
+    def test_lost_ownership_blocks_all_canvas_writes(self):
+        from unittest.mock import Mock
+        from canvas_stream import CanvasStreamer
+        link = Mock()
+        stream = CanvasStreamer(link)
+        link.send_line.return_value = {"status": "ok", "active": True, "session_id": "A",
+                                       "owned_canvas": True}
+        self.assertTrue(stream.start("A", heartbeat_interval=60))
+        self.addCleanup(stream.stop)
+        self.assertTrue(json.loads(link.send_line.call_args.args[0])["owned_canvas"])
+        link.send_raw_with_ack.return_value = {"status": "ok", "committed": True}
+        self.assertTrue(stream.send_full_frame(bytes(768)))
+        packet = link.send_raw_with_ack.call_args.args[0]
+        self.assertEqual(packet[5], 2)
+        self.assertEqual(packet[16:52], b"A".ljust(36, b"\0"))
+        self.assertEqual(int.from_bytes(packet[14:16], "little"), crc16_ccitt(packet[16:]))
+        link.send_line.return_value = {"status": "error", "error": "invalid_session_id"}
+        self.assertFalse(stream.clear())
+        self.assertEqual(json.loads(link.send_line.call_args.args[0])["session_id"], "A")
+        self.assertFalse(stream.session_active)
+        link.reset_mock()
+        self.assertFalse(stream.send_pixel(1, 2, 3, 4, 5))
+        self.assertFalse(stream.clear())
+        self.assertFalse(stream.send_chunked_frame([(1, 2, 3)] * 256))
+        self.assertFalse(stream.send_full_frame(bytes(768)))
+        self.assertEqual(stream.frame_seq, 1)
+        link.send_line.assert_not_called()
+        link.send_raw_with_ack.assert_not_called()
+
     def test_automatic_session_ownership(self):
         from canvas_stream import CanvasStreamer
 
@@ -369,30 +398,33 @@ class TestCanvasStreamerAck(unittest.TestCase):
             second.stop()
 
     def test_heartbeat_consecutive_failures_deactivates_session(self):
-        import time
         from canvas_stream import CanvasStreamer
 
-        call_count = 0
-        class FailingHeartbeatTransport:
-            def send_line(self, cmd, wait_reply=True, timeout=1.0):
-                nonlocal call_count
-                if '"cmd": "session"' in cmd and '"action": "start"' in cmd:
-                    return {"status": "ok", "active": True, "session_id": json.loads(cmd)["session_id"]}
-                if '"action": "heartbeat"' in cmd or '"action": "ping"' in cmd:
-                    call_count += 1
-                    return {"status": "error", "error": "session_expired", "active": False}
-                return {"status": "ok"}
+        for error, attempts in ((None, 3), ("session_expired", 1), ("invalid_session_id", 1)):
+            with self.subTest(error=error):
+                calls = []
 
-        st = CanvasStreamer(FailingHeartbeatTransport())
-        st.start(session_id="hb_fail_test", heartbeat_interval=0.05, timeout=0.1)
-        self.assertTrue(st.session_active)
+                class FailingHeartbeatTransport:
+                    def send_line(self, cmd, wait_reply=True, timeout=1.0):
+                        request = json.loads(cmd)
+                        if request["action"] == "start":
+                            return {"status": "ok", "active": True, "session_id": request["session_id"]}
+                        if request["action"] == "ping":
+                            calls.append(cmd)
+                            if error:
+                                return {"status": "error", "error": error, "active": False}
+                            return None
+                        return {"status": "ok", "active": False}
 
-        # Wait for 3 heartbeat iterations (approx 0.2s)
-        time.sleep(0.3)
-        self.assertFalse(st.session_active)
-        self.assertFalse(st.heartbeat_alive)
-        self.assertGreaterEqual(call_count, 3)
-        st.stop()
+                st = CanvasStreamer(FailingHeartbeatTransport())
+                try:
+                    self.assertTrue(st.start("hb_fail_test", heartbeat_interval=0.02, timeout=0.1))
+                    st._heartbeat_thread.join(2)
+                    self.assertFalse(st.session_active)
+                    self.assertFalse(st.heartbeat_alive)
+                    self.assertEqual(len(calls), attempts)
+                finally:
+                    st.stop()
 
 
 if __name__ == "__main__":

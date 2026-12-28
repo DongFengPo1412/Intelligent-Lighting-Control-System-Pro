@@ -116,6 +116,8 @@ mapper.handle_hand_frame(visible=False, mode="arcade")
 
 `CanvasStreamer.start()` 默认每次生成独立的会话号，迟到的心跳和停止请求不会影响后续会话。显式指定 `session_id` 时，请为不同会话使用不同编号。`send_pixel()` 与 `clear()` 分别检查 `executed` 与 `cleared`。当手动操作优先时，两者均返回 `False`，可通过 `is_overridden` 和 `last_reply` 查看原因。
 
+新客户端和固件在启动回执中确认 `owned_canvas` 后，像素、清屏与分块指令带上会话号。二进制整帧使用版本 2，在 768 字节 RGB 数据前加 36 字节的会话号字段（UTF-8，末尾补零），CRC16 覆盖两部分。固件在更新帧序号前检查会话，过期发送器不能占用新帧号。未协商时保留版本 1，旧版与不调用 `start()` 的单发送器用法不提供跨实例隔离。
+
 打开 [`canvas_stream.py`](canvas_stream.py)，使用 `streamer.send_binary_frame(colors)`：
 ```python
 from canvas_stream import CanvasStreamer

@@ -1,6 +1,7 @@
 """Jetson Nano 16x16 Universal Pixel Canvas Streamer & Procedural Animation Generators.
 Supports single pixel, 2-chunk JSON with CRC, and 1-shot high-speed binary frame delivery.
 """
+import json
 import logging
 import math
 import random
@@ -21,6 +22,9 @@ class CanvasStreamer:
 
     def __init__(self, transport):
         self.transport = transport
+        # Unmanaged single-writer calls remain available until start() is attempted.
+        self._managed = False
+        self._tag_frames = False
         self.frame_seq = 0
         self.last_reply = None
         self.last_committed = False
@@ -72,16 +76,19 @@ class CanvasStreamer:
 
         if session_id is None:
             session_id = uuid4().hex
-        if not session_id or heartbeat_interval <= 0 or timeout <= 0:
+        if (not session_id or not session_id.isprintable() or len(session_id.encode("utf-8")) >= 36
+                or heartbeat_interval <= 0 or timeout <= 0):
             raise ValueError("Expected a named session and positive heartbeat timings")
         self._cancel_heartbeat()
+        self._managed = True
         cmd = CommandBuilder.session_start(
             session_id=session_id,
             initial_seq=initial_seq,
             mode_name=mode_name,
             take_control=take_control,
         )
-        reply = self.transport.send_line(cmd, wait_reply=True, timeout=timeout)
+        request = dict(json.loads(cmd), owned_canvas=True)
+        reply = self.transport.send_line(json.dumps(request), wait_reply=True, timeout=timeout)
         if (not reply or reply.get("status") != "ok" or reply.get("active") is not True
                 or reply.get("session_id") != session_id):
             logger.error(f"[CanvasStreamer] Session start failed. Reply: {reply}")
@@ -89,8 +96,7 @@ class CanvasStreamer:
             return False
 
         self.reset_sequence(initial_seq)
-        self.session_id = session_id
-        self.session_active = True
+        self.bind_session(session_id, reply)
         self.heartbeat_alive = True
         self.last_heartbeat_time = time.time()
 
@@ -104,6 +110,35 @@ class CanvasStreamer:
         self._heartbeat_thread.start()
         logger.info(f"[CanvasStreamer] Session '{session_id}' started (seq={initial_seq}). Heartbeat active.")
         return True
+
+    def bind_session(self, session_id, reply):
+        """Use an acknowledged session when the CLI manages the heartbeat."""
+        if not session_id or not reply or reply.get("session_id") != session_id or (
+                reply.get("active") is not True or reply.get("status") != "ok"):
+            raise ValueError("Unconfirmed canvas session")
+        self._managed = True
+        self._tag_frames = reply.get("owned_canvas") is True
+        self.session_id = session_id
+        self.session_active = True
+
+    def _can_write(self):
+        if self._managed and not self.session_active:
+            self._write_result(None, "executed")
+            return False
+        return True
+
+    def _send_write(self, cmd):
+        if not self._can_write():
+            return None
+        if self.session_id:
+            cmd = json.dumps(dict(json.loads(cmd), session_id=self.session_id))
+        reply = self.transport.send_line(cmd, wait_reply=True)
+        self._observe_owner(reply)
+        return reply
+
+    def _observe_owner(self, reply):
+        if reply and reply.get("error") in ("invalid_session_id", "session_stopped", "session_expired"):
+            self.session_active = False
 
     def _cancel_heartbeat(self):
         self._stop_heartbeat.set()
@@ -123,6 +158,10 @@ class CanvasStreamer:
                 logger.warning("Heartbeat failed: %s", exc)
                 reply = None
             if cancelled.is_set():
+                return
+            self._observe_owner(reply)
+            if not self.session_active:
+                self.heartbeat_alive = False
                 return
             if reply and reply.get("status") == "ok" and reply.get("active") is True:
                 self.heartbeat_alive = True
@@ -162,7 +201,7 @@ class CanvasStreamer:
 
     def send_pixel(self, x: int, y: int, r: int, g: int, b: int, auto_mode: bool = True) -> bool:
         cmd = CommandBuilder.pixel(x, y, r, g, b, auto_mode=auto_mode)
-        reply = self.transport.send_line(cmd, wait_reply=True)
+        reply = self._send_write(cmd)
         return self._write_result(reply, "executed")
 
     def _write_result(self, reply, field: str) -> bool:
@@ -208,6 +247,8 @@ class CanvasStreamer:
         else:
             raise TypeError(f"Unsupported frame data type: {type(frame_data)}")
 
+        if not self._can_write():
+            return False
         self.frame_seq = (self.frame_seq + 1) & 0xFFFF
         packet = pack_binary_frame(
             frame_type=BIN_FULL_FRAME,
@@ -216,10 +257,12 @@ class CanvasStreamer:
             offset=0,
             commit_now=True,
             auto_mode=auto_mode,
+            session_id=self.session_id if self._tag_frames else None,
         )
         reply = self.transport.send_raw_with_ack(
             packet, expected_frame_seq=self.frame_seq, timeout=timeout
         )
+        self._observe_owner(reply)
         if not reply:
             self.last_reply = None
             self.last_committed = False
@@ -252,6 +295,8 @@ class CanvasStreamer:
         if len(colors) != 256:
             raise ValueError(f"Expected exactly 256 pixels, got {len(colors)}")
 
+        if not self._can_write():
+            return False
         self.frame_seq = (self.frame_seq + 1) & 0xFFFF
         raw_payload = bytearray(768)
         for i, (r, g, b) in enumerate(colors):
@@ -279,7 +324,7 @@ class CanvasStreamer:
                 commit=commit,
                 auto_mode=auto_mode,
             )
-            reply = self.transport.send_line(cmd, wait_reply=True)
+            reply = self._send_write(cmd)
             last_reply = reply
             if not reply or reply.get("status") != "ok":
                 all_ok = False
@@ -303,7 +348,7 @@ class CanvasStreamer:
 
     def clear(self, r: int = 0, g: int = 0, b: int = 0, auto_mode: bool = False) -> bool:
         cmd = CommandBuilder.clear_canvas(r, g, b, auto_mode=auto_mode)
-        reply = self.transport.send_line(cmd, wait_reply=True)
+        reply = self._send_write(cmd)
         return self._write_result(reply, "cleared")
 
 
