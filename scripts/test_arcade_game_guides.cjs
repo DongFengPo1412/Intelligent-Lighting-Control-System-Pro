@@ -15,6 +15,8 @@ for(const id of ids) {
   assert.ok(guides[id]?.help.length>=30,`Missing actual play introduction: ${id}`);
   assert.ok(!guides[id].help.includes("按当前卡带"),`Generic placeholder: ${id}`);
 }
+assert.match(guides[101].help,/火把.*木桥.*7.*4/);
+assert.doesNotMatch(guides[101].help,/灯塔/);
 assert.match(guides[33].help,/撞到墙壁/);
 assert.match(guides[27].help,/A 推进，B 射击/);
 assert.match(guides[41].help,/B 加速下落/);
