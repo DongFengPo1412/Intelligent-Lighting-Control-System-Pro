@@ -217,25 +217,10 @@ public class MainActivity extends Activity {
         urlInput.setHint("http://电脑IP:8080");
         urlInput.setText(initialUrl != null && !initialUrl.isEmpty() ? initialUrl : "http://192.168.");
 
-        EditText tokenInput = new EditText(this);
-        tokenInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        tokenInput.setSingleLine(true);
-        tokenInput.setHint("配对凭据 access_token (可选)");
-
         layout.addView(urlInput);
-        layout.addView(tokenInput);
-
-        new AlertDialog.Builder(this).setTitle("连接电脑服务").setMessage("手机需能访问运行服务的电脑。输入地址与配对凭据可安全配对。")
-            .setView(layout).setPositiveButton("连接", (d,w) -> {
-                String u = urlInput.getText().toString().trim();
-                String tok = tokenInput.getText().toString().trim();
-                if (!tok.isEmpty()) {
-                    String full = u.contains("?") ? (u + "&pair=" + tok) : (u + "?pair=" + tok);
-                    connectServer(full);
-                } else {
-                    connectServer(u);
-                }
-            })
+        new AlertDialog.Builder(this).setTitle("连接电脑服务")
+            .setMessage("输入电脑服务地址。需要管理员权限时，请在网页配对窗口输入配对码。")
+            .setView(layout).setPositiveButton("连接", (d,w) -> connectServer(urlInput.getText().toString()))
             .setNeutralButton("发现服务", (d,w) -> discoverServer()).setNegativeButton("取消", null).show();
     }
 
@@ -379,7 +364,7 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap favicon) {
                 cancelPendingCameraRequest("navigation");
-                if (frontCameraBridge != null) frontCameraBridge.stop();
+                if (frontCameraBridge != null) frontCameraBridge.stopForLifecycle();
                 if(bridgeTrusted)releaseDeviceInput();
                 bridgeTrusted=false;bridgeEpoch.incrementAndGet();pageNavigationEpoch.incrementAndGet();udpClient.interrupt();readClient.interrupt();
                 mainFrameUrl = url != null ? url : "";
@@ -402,14 +387,6 @@ public class MainActivity extends Activity {
                 mainFrameOrigin = extractOrigin(url);
                 bridgeTrusted=isOfflinePage(url) || isPageAuthenticated(view);super.onPageFinished(view,url);
                 restoreSavedUiTheme(view);
-                if (isPageAuthenticated(view)) {
-                    android.content.SharedPreferences prefs = getSharedPreferences("config", MODE_PRIVATE);
-                    String tok = prefs.getString("access_token", "");
-                    if (tok != null && !tok.isEmpty() && !isOfflinePage(url)) {
-                        String js = "try { sessionStorage.setItem('kurisu_access_token', '" + tok + "'); localStorage.setItem('kurisu_access_token', '" + tok + "'); } catch(e){}";
-                        view.evaluateJavascript(js, null);
-                    }
-                }
             }
             @Override public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view,WebResourceRequest request) {
                 String url=request.getUrl().toString();
@@ -423,9 +400,12 @@ public class MainActivity extends Activity {
                 return request.isForMainFrame() && navigate(view, request.getUrl());
             }
             @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (frontCameraBridge != null) frontCameraBridge.stop();
+                // A failed icon, image or other subresource does not end this page.
+                if (!request.isForMainFrame()) return;
+                cancelPendingCameraRequest("page_error");
+                if (frontCameraBridge != null) frontCameraBridge.stopForLifecycle();
                 cameraAuthorizedOrigin = "";
-                if (request.isForMainFrame() && !request.getUrl().toString().startsWith("file:")) {
+                if (!request.getUrl().toString().startsWith("file:")) {
                     serverOrigin = "";
                     authenticatedOrigin = "";
                     purgeCookiesAndStorage();
@@ -588,7 +568,7 @@ public class MainActivity extends Activity {
                             serverOrigin = "";
                             authenticatedOrigin = "";
                             cameraAuthorizedOrigin = "";
-                            if (frontCameraBridge != null) frontCameraBridge.stop();
+                            if (frontCameraBridge != null) frontCameraBridge.stopForLifecycle();
                             autoDiscoverAndConnect(false);
                         }
                     }
@@ -904,7 +884,7 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         if (!awaitingOsCameraPermission) {
             cancelPendingCameraRequest("backgrounded");
-            if (frontCameraBridge != null) frontCameraBridge.stop();
+            if (frontCameraBridge != null) frontCameraBridge.stopForLifecycle();
         }
         backgrounded=true;releaseDeviceInput();
         mainHandler.removeCallbacks(discoveryRetryRunnable);
@@ -957,7 +937,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         cancelPendingCameraRequest("destroyed");
-        if (frontCameraBridge != null) frontCameraBridge.stop();
+        if (frontCameraBridge != null) frontCameraBridge.stopForLifecycle();
         releaseDeviceInput();
         destroyed=true;
         bridgeTrusted=false;
@@ -1213,12 +1193,14 @@ public class MainActivity extends Activity {
             }
             // Each lane is serial with its own stable replay identity. A dropped
             // frame cannot occupy the control socket, or reorder its sequence.
+            final long queuedAt=System.nanoTime();
             final boolean readOnly=DeviceUdpClient.isReadOnly(message);
+            final boolean probe=readOnly && timeoutMs==450 && retries==0;
             final DeviceUdpClient client=readOnly?readClient:udpClient;
             final String identity=readOnly?java.util.UUID.nameUUIDFromBytes((clientId+":read").getBytes(StandardCharsets.UTF_8)).toString().replace("-",""):clientId;
             try { (readOnly?readExecutor:udpExecutor).execute(()->{
                 if(epoch!=bridgeEpoch.get()||backgrounded||destroyed)return;
-                String result=client.request(target.host,target.token,identity,message,readOnly?1600:Math.max(timeoutMs, 1600),readOnly?1:Math.max(retries, 1),callbackId);
+                String result=client.request(target.host,target.token,identity,message,readOnly?1600:Math.max(timeoutMs, 1600),readOnly?1:Math.max(retries, 1),callbackId,queuedAt,probe);
                 dispatchResult(epoch,callbackId,result);
             }); } catch(java.util.concurrent.RejectedExecutionException full) {
                 dispatchResult(epoch,callbackId,DeviceUdpClient.error(callbackId,"queue_full"));

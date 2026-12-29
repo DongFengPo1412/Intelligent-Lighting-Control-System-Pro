@@ -63,6 +63,13 @@ public final class DeviceUdpClientTest {
             check("ok".equals(result.getString("status")));check(id.equals(result.getString("request_id")));
             check(result.getJSONObject("arcade").getInt("score")==0);check(executions.get()==1);
             check(wires.size()==2 && wires.get(0).equals(wires.get(1)));
+            check(DeviceUdpClient.budgetMs(1600,1)==6000);
+            check(DeviceUdpClient.budgetMs(1600,2)==7600);
+            long stale=System.nanoTime()-(DeviceUdpClient.QUEUE_MS+1L)*1000000L;
+            result=new JSONObject(client.request("127.0.0.1",KEY,"jvm_client",
+                    envelope("expired",command).toString(),1600,1,"expired",stale));
+            check("queue_timeout".equals(result.getString("error")));
+            check(wires.size()==2 && executions.get()==1);
             int before=wires.size();
             result=new JSONObject(client.request("127.0.0.1",KEY,"jvm_client",envelope("bad","{\"cmd\":\"pair\"}").toString(),100,0,"bad"));
             check("forbidden_command".equals(result.getString("error")));check(wires.size()==before);
@@ -124,6 +131,15 @@ public final class DeviceUdpClientTest {
             Thread request=new Thread(()->cancelled.set(client.request("127.0.0.1",KEY,"jvm_client",envelope("cancel",command).toString(),1000,2,"cancel")));
             request.start();check(mutedRequest.await(1,TimeUnit.SECONDS));client.interrupt();request.join(1500);
             check(!request.isAlive());check("error".equals(new JSONObject(cancelled.get()).getString("status")));
+            // A follow-up read gets a single short budget even on a cold lane.
+            DeviceUdpClient cold=new DeviceUdpClient();
+            long probeAt=System.nanoTime();
+            String probeId="late_read";
+            String probeMessage=envelope(probeId,"{\"cmd\":\"status\"}").toString();
+            result=new JSONObject(cold.request("127.0.0.1",KEY,"jvm_read_client",probeMessage,
+                    1600,1,probeId,probeAt,true));
+            check("ack_timeout".equals(result.optString("error")));
+            check(System.nanoTime()-probeAt < TimeUnit.MILLISECONDS.toNanos(1250));
             System.out.println("JVM production UDP: pairing, correlated/peer-filtered ACK, identical retry, 12 basic controls, 22 invalid basic payloads, forbidden commands and lifecycle interrupt passed (loopback)");
         } finally {running.set(false);server.close();stranger.close();board.join(1500);check(!board.isAlive());}
     }

@@ -1635,6 +1635,13 @@
     try {
       reply = await arcadeTransport.call(path, data);
     } catch (error) {
+      if (nativeMode && error.code === "ack_timeout" && binding === arcadeBinding) {
+        lastGeneral = 0;
+        if (state.arcadeActive && error.observedStatus?.game_status) {
+          checkGamepadDisplay(error.observedStatus, true);
+          updateArcadeHud(error.observedStatus.game_status, error.observedStatus.source);
+        }
+      }
       if (error.message === "stale_arcade" && binding === arcadeBinding) {
         detachGamepad();
         lastGeneral = 0;
@@ -1654,6 +1661,7 @@
         (checkBefore || ["heartbeat", "input", "key", "frame", "pause"].includes(action))) {
       checkGamepadDisplay(reply, checkBefore);
     }
+    if (action === "start" && reply.game_status?.state !== 1) throw Error("未确认游戏开始，请检查当前对局");
     if (action === "resume" && reply.game_status?.state !== 1) throw Error("未确认游戏恢复，请检查当前对局");
     return reply;
   }
@@ -2216,6 +2224,7 @@
   let visionOperation = pcIntent?.order || 0;
   let lastVisionStop = 0;
   let pendingPhoneStart = null;
+  let pendingPhoneStop = null;
   // Only a successful start on this page can supply a PC stop target.
   let pagePcSessionId = null;
   // UI selections may be rejected before they create a replacement session.
@@ -2468,14 +2477,22 @@
 
   async function stopPhoneCamera() {
     const sid = currentVisionSessionId;
+    if (sid && pendingPhoneStop?.sid === sid && pendingPhoneStop.epoch === phoneVisionEpoch)
+      return pendingPhoneStop.request;
     releaseLocalPhoneCapture();
     if (!sid) return { cancelled: true };
     const epoch = phoneVisionEpoch;
-    const result = await requestPhoneStop(sid, activeVisionToken);
-    if (epoch === phoneVisionEpoch && sid === currentVisionSessionId && stopped(result)) {
-      forgetPhoneSession();
+    const request = requestPhoneStop(sid, activeVisionToken);
+    pendingPhoneStop = { sid, epoch, request };
+    try {
+      const result = await request;
+      if (epoch === phoneVisionEpoch && sid === currentVisionSessionId && stopped(result)) {
+        forgetPhoneSession();
+      }
+      return result;
+    } finally {
+      if (pendingPhoneStop?.request === request) pendingPhoneStop = null;
     }
-    return result;
   }
 
   async function startPhoneCamera(mode, operation) {
@@ -2515,6 +2532,7 @@
       }
       return;
     }
+    stopPcCameraPreview();
     const sessionEpoch = ++phoneVisionEpoch;
     currentVisionSessionId = sessionId;
     confirmedStart = operation;
@@ -2529,16 +2547,20 @@
 
     const handleStatus = (st) => {
       if (!st || typeof st !== "object") return;
+      if (sessionEpoch !== phoneVisionEpoch || sessionId !== currentVisionSessionId) return;
+      if (st.session_id && st.session_id !== sessionId) return;
+      if (st.epoch && activeNativeEpoch && Number(st.epoch) !== activeNativeEpoch) return;
+      if (st.state === "stopped") {
+        if (st.session_id === sessionId && Number(st.epoch) > 0) void suspendPhoneVision();
+        return;
+      }
       if (st.request_id && pendingNativeCameraResolver && st.request_id === pendingCameraRequestId) {
         const resolveFn = pendingNativeCameraResolver;
         pendingNativeCameraResolver = null;
         pendingCameraRequestId = "";
         resolveFn(st);
       }
-      if (sessionEpoch !== phoneVisionEpoch || sessionId !== currentVisionSessionId) return;
-      if (st.session_id && st.session_id !== sessionId) return;
-      if (st.epoch && activeNativeEpoch && Number(st.epoch) !== activeNativeEpoch) return;
-      if (st.epoch && st.status === "started") {
+      if (st.epoch && (st.status === "started" || st.state === "camera_opened")) {
         activeNativeEpoch = Number(st.epoch);
       }
       if (st.state === "camera_opened" || st.status === "started") {
@@ -2839,17 +2861,19 @@ bind("visionStart", async () => {
   }
   if (src === "phone") {
     try {
-      stopPcCameraPreview();
       await startPhoneCamera(selectedMode, operation);
       if (operation !== visionOperation || !phoneStream) return;
       notice("手机前置摄像头已开启，正在向灯板同步");
       $("visionBadge").textContent = "运行中";
-      $("visionSummary").textContent = `手机前置互动：${selectedMode} · 实时传输中`;
+      $("visionSummary").textContent = `手机前置互动：${selectedMode} · 等待首帧`;
     } catch (err) {
       if (operation !== visionOperation) return;
       if (currentVisionSessionId) {
         $("visionBadge").textContent = "停止未确认";
         $("visionSummary").textContent = "会话开启受阻且停止未确认，点击可重试";
+      } else if (pagePcSessionId && activeVisionSource === "camera") {
+        // A rejected takeover did not replace this page's confirmed PC session.
+        if (activeVisionMode) $("visionMode").value = activeVisionMode;
       } else {
         activeVisionSource = null;
       }
@@ -3236,7 +3260,9 @@ function updateVisionStatus(vision) {
     activeVisionSource = null;
   }
   if (phoneStream) {
-    $("visionSummary").textContent = `手机前置互动：${activeVisionMode} · 实时传输中`;
+    const live = vision.source === "remote" && vision.fresh === true && !waiting;
+    $("visionBadge").textContent = waiting ? "等待首帧" : live ? "运行中" : "等待新帧";
+    $("visionSummary").textContent = `手机前置互动：${activeVisionMode} · ${waiting ? "等待首帧" : live ? "实时传输中" : "等待新帧"}`;
   } else if (currentVisionSessionId && !pendingPhoneStart) {
     $("visionSummary").textContent = "本机采集已停止，服务端停止未确认，点击可重试";
   } else if (waiting) {
@@ -3333,6 +3359,10 @@ async function poll() {
 async function suspendPhoneVision() {
   if (!pendingPhoneStart && !currentVisionSessionId) return;
   const operation = ++visionOperation;
+  if (currentVisionSessionId) {
+    $("visionBadge").textContent = "正在停止";
+    $("visionSummary").textContent = "本机采集已停止，等待服务端确认";
+  }
   const result = await stopPhoneCamera();
   if (operation === visionOperation) showVisionStopResult(result);
 }

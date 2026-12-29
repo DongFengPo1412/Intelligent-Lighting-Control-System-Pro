@@ -20,11 +20,20 @@
   }
 
   function nativeExchange(bridge) {
-    return (command, id, policy) => new Promise((resolve, reject) => {
+    const send = (command, id, policy) => new Promise((resolve, reject) => {
       if(command.cmd==="frame")command={...command,encoding:"base64"};
       if (!bridge || typeof bridge.sendUdpAsync !== "function") return reject(Error("需要支持异步 UDP 的新版 APK"));
       const callbacks = root.__amadeusUdpCallbacks ||= Object.create(null);
-      const timer = setTimeout(() => { delete callbacks[id]; reject(Error("设备离线或 UDP 回执超时")); }, policy.timeout * (policy.retries + 1) + 1800);
+      // Mirror DeviceUdpClient.budgetMs and MainActivity's attempt limits.
+      // Allow the native queue, boot probe and retries to finish before the UI timer.
+      const read = command.cmd === "status" || command.cmd === "frame" || command.action === "status";
+      const timeout = read ? 1600 : Math.min(2500, Math.max(1600, policy.timeout));
+      const retries = read ? 1 : Math.min(2, Math.max(1, policy.retries));
+      const budget = policy.probe ? 1350 : 400 + 2 * 1200 + timeout * (1 + retries) + 500;
+      const timer = setTimeout(() => {
+        delete callbacks[id];
+        reject(Error("ack_timeout"));
+      }, budget);
       callbacks[id] = (raw) => {
         delete callbacks[id]; clearTimeout(timer);
         try {
@@ -50,9 +59,27 @@
       };
       try {
         // Host/token/boot nonce and sequence are owned by native settings, never a web page.
-        bridge.sendUdpAsync(JSON.stringify({request_id:id, command:JSON.stringify(command)}), policy.timeout, policy.retries, id);
+        bridge.sendUdpAsync(JSON.stringify({request_id:id, command:JSON.stringify(command)}),
+                            policy.probe ? 450 : timeout, policy.probe ? 0 : retries, id);
       } catch (error) { delete callbacks[id]; clearTimeout(timer); reject(error); }
     });
+    return async (command, id, policy) => {
+      try {
+        return await send(command, id, policy);
+      } catch (error) {
+        if (error.message !== "ack_timeout") throw error;
+        const read = ["status","frame"].includes(command.cmd) || command.action === "status";
+        if (read) throw Error("设备离线或 UDP 回执超时");
+        // The original action may already have run. Probe the independent
+        // read lane once, never replay a mutation under a different ID.
+        const uncertain = Error("回执超时，操作可能已执行。请核对灯板状态后再操作");
+        uncertain.code = "ack_timeout";
+        const probe = command.cmd === "arcade" ? {cmd:"arcade",action:"status"} : {cmd:"status"};
+        try { uncertain.observedStatus = await send(probe, requestId(), {probe:true}); }
+        catch (_) { /* The board watchdog remains independent of readback. */ }
+        throw uncertain;
+      }
+    };
   }
 
   // The APK uses the same paired/replay-protected bridge for basic device
@@ -171,6 +198,9 @@
       return result.catch(error => {
         if (!/^stale_/.test(error.message) && epoch===this.epoch && !this.blocked) {
           this.down=0; this.blocked=true; this.blockReason="error";
+          // A timed-out native action may already have run. Its readback is
+          // advisory: do not repeat a pause or touch a different selection.
+          if (error.code === "ack_timeout") throw error;
           // Best effort release/pause. Never resume automatically; board watchdog
           // remains the final safeguard if the control connection is truly gone.
           this.tail=this.tail.then(async()=>{

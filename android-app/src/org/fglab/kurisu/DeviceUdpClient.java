@@ -62,14 +62,24 @@ final class DeviceUdpClient {
         try { result.put("request_id",id);result.put("status","error");result.put("error",code); } catch(Exception ignored) {}
         return result.toString();
     }
-    private JSONObject roundTrip(DatagramSocket socket, JSONObject envelope,int timeout,int retries) throws Exception {
+    // Include time in the executor queue, initial board discovery and every
+    // attempt in one monotonic deadline. Keep nativeExchange in sync.
+    static final int QUEUE_MS = 400;
+    static final int PROBE_MS = 1200;
+    static int budgetMs(int timeout, int retries) {
+        return QUEUE_MS + 2 * PROBE_MS
+                + Math.max(100, Math.min(timeout, 2500)) * (1 + Math.max(0, Math.min(retries, 2)));
+    }
+    private JSONObject roundTrip(DatagramSocket socket, JSONObject envelope,int timeout,int retries,long expires) throws Exception {
         byte[] tx=envelope.toString().getBytes(StandardCharsets.UTF_8);
         if(tx.length>=4096)throw new IllegalArgumentException();
         String rid=envelope.getString("request_id");
         for(int attempt=0;attempt<=retries;attempt++) {
+            long remaining=expires-System.nanoTime();
+            if(remaining<=0)throw new java.net.SocketTimeoutException();
+            long deadline=System.nanoTime()+Math.min(remaining,timeout*1000000L);
             socket.send(new DatagramPacket(tx,tx.length));
-            long deadline=System.nanoTime()+timeout*1000000L;
-            while(System.nanoTime()<deadline) {
+            while(deadline-System.nanoTime()>0) {
                 socket.setSoTimeout(Math.max(1,(int)((deadline-System.nanoTime())/1000000L)));
                 byte[] rx=new byte[4096];DatagramPacket packet=new DatagramPacket(rx,rx.length);
                 try { socket.receive(packet); } catch(java.net.SocketTimeoutException timeoutError) { break; }
@@ -84,6 +94,21 @@ final class DeviceUdpClient {
         throw new java.net.SocketTimeoutException();
     }
     String request(String host,String token,String clientId,String message,int timeout,int retries,String callback) {
+        return request(host,token,clientId,message,timeout,retries,callback,System.nanoTime());
+    }
+    String request(String host,String token,String clientId,String message,int timeout,int retries,String callback,long queuedAt) {
+        return request(host,token,clientId,message,timeout,retries,callback,queuedAt,false);
+    }
+    String request(String host,String token,String clientId,String message,int timeout,int retries,String callback,
+                   long queuedAt,boolean probeOnly) {
+        if(System.nanoTime()-queuedAt>=QUEUE_MS*1000000L)return error(callback,"queue_timeout");
+        // A status read after an uncertain action has just one 450 ms network
+        // allowance, including any new read-lane boot probe.
+        if(probeOnly) {
+            timeout=450;
+            retries=0;
+        }
+        long expires=queuedAt+(probeOnly ? QUEUE_MS+450 : budgetMs(timeout,retries))*1000000L;
         try {
             String identity=host+"|"+token;
             if(!identity.equals(peerIdentity)){bootId="";peerIdentity=identity;}
@@ -131,7 +156,7 @@ final class DeviceUdpClient {
                 socket.connect(InetAddress.getByName(host),8888);
                 if(bootId.isEmpty()) {
                     JSONObject probe=new JSONObject();probe.put("request_id","probe_"+UUID.randomUUID().toString().replace("-",""));
-                    JSONObject challenge=roundTrip(socket,probe,1200,1);
+                    JSONObject challenge=roundTrip(socket,probe,PROBE_MS,1,expires);
                     bootId=challenge.optString("boot_id");
                     if(!bootId.matches("[0-9a-f]{32}")){bootId="";return error(callback,"invalid_boot_id");}
                 }
@@ -140,7 +165,7 @@ final class DeviceUdpClient {
                 String wireId=sequence+"_"+callback;
                 if(!BridgePolicy.requestId(wireId))return error(callback,"invalid_request_id");
                 envelope.put("request_id",wireId);
-                JSONObject reply=roundTrip(socket,envelope,Math.max(100,Math.min(timeout,2500)),Math.max(0,Math.min(retries,2)));
+                JSONObject reply=roundTrip(socket,envelope,Math.max(100,Math.min(timeout,2500)),Math.max(0,Math.min(retries,2)),expires);
                 if("boot_changed".equals(reply.optString("error")))bootId="";
                 // roundTrip matched the exact wire ID; now restore this page's callback ID.
                 reply.put("request_id",callback);

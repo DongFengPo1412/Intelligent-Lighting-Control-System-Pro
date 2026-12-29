@@ -1148,7 +1148,75 @@ async function runTests() {
     assert.strictEqual(stop.pc_page, start.pc_page);
     assert.ok(stop.pc_order > start.pc_order && stop.session_id);
   }
-  console.log("ALL 30 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
+  console.log("Test 31: Native stop is bound to the current session and capture epoch");
+  {
+    let server = {running:true, mode:"pet", source:"remote", session_id:"native-current", fresh:false};
+    const env = gameEnvironment(null, {
+      cameraSource:'phone', nextSessionId:'native-current',
+      fetchHook: async url => {
+        if (url === '/api/status') return {ok:true,status:200,json:async()=>({status:'online',is_connected:true})};
+        if (url === '/api/pro/status') return {ok:true,status:200,json:async()=>({vision:server,music:{}})};
+      },
+      AmadeusNative: {
+        hasNativeCamera: () => true,
+        requestFrontCamera: id => {
+          Promise.resolve().then(() => env.context.window.onNativeCameraStatus({
+            request_id:id, status:'started', session_id:'native-current', epoch:7
+          }));
+          return JSON.stringify({status:'pending'});
+        },
+        stopFrontCamera() {}
+      }
+    });
+    await tick();
+    await env.eventListeners['visionStart:click']();
+    const status = env.context.window.onNativeCameraStatus;
+    status({state:'stopped',session_id:'earlier',epoch:7});
+    status({state:'stopped',session_id:'native-current',epoch:6});
+    status({state:'stopped'});
+    assert.strictEqual(env.visionCalls().length,1);
+    await env.eventListeners['refreshStatus:click']();
+    await tick();
+    assert.ok(!env.elements.visionSummary.textContent.includes('实时传输中'));
+    server = {...server,fresh:true};
+    await env.eventListeners['refreshStatus:click']();
+    await tick();
+    assert.ok(env.elements.visionSummary.textContent.includes('实时传输中'));
+    status({state:'stopped',session_id:'native-current',epoch:7});
+    status({state:'stopped',session_id:'native-current',epoch:7});
+    await tick();
+    assert.deepStrictEqual(env.visionCalls().map(c=>c.enabled),[true,false]);
+    assert.strictEqual(env.visionCalls()[1].session_id,'native-current');
+    assert.strictEqual(env.elements.visionBadge.textContent,'未启用');
+  }
+  console.log("Test 32: A failed phone takeover before polling retains this page's PC session");
+  {
+    const env=gameEnvironment(null, {
+      cameraSource:'pc', nextSessionId:'owned-pc',
+      fetchHook: async (url, opts, body) => {
+        if (url==='/api/pro/vision' && body.enabled && body.source==='remote')
+          return {ok:false,status:400,json:async()=>({error:'local camera active'})};
+      }
+    });
+    await tick();
+    const ui=env.elements, events=env.eventListeners;
+    ui.visionMode.value='pet';
+    await events['visionStart:click']();
+    ui.cameraSource.value='phone';
+    await events['cameraSource:change']();
+    await events['visionStart:click']();
+    ui.cameraSource.value='pc';
+    await events['cameraSource:change']();
+    ui.visionMode.value='fingertip';
+    await events['visionMode:change']();
+    const eventsSent=env.visionCalls();
+    assert.deepStrictEqual(eventsSent.map(e=>e.source),['camera','remote','camera']);
+    assert.strictEqual(eventsSent[2].pc_switch,true);
+    assert.strictEqual(eventsSent[2].pc_page,eventsSent[0].pc_page);
+    assert.strictEqual(eventsSent[2].mode,'fingertip');
+    await events['visionStop:click']();
+  }
+  console.log("ALL 32 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
 }
 
 module.exports = { createEnvironment };

@@ -63,7 +63,10 @@ public class FrontCameraBridge {
 
     private void emitStatus(final long expectedEpoch, final String sessionId, final String state, final String detail) {
         activity.runOnUiThread(() -> {
-            if (sessionEpoch.get() != expectedEpoch) return;
+            // A stop invalidates old frames first. Its notification still carries
+            // the epoch that owned the camera and cannot follow a new capture.
+            long current = sessionEpoch.get();
+            if (current != expectedEpoch + ("stopped".equals(state) ? 1 : 0)) return;
             try {
                 org.json.JSONObject obj = new org.json.JSONObject();
                 obj.put("session_id", sessionId != null ? sessionId : "");
@@ -271,6 +274,16 @@ public class FrontCameraBridge {
         } catch (Exception e) {
             stop();
             return false;
+        }
+    }
+
+    /** Notify the originating page when Android, rather than the page, stopped capture. */
+    public synchronized void stopForLifecycle() {
+        final String session = mCurrentSessionId;
+        final long epoch = sessionEpoch.get();
+        stop();
+        if (session != null && !session.isEmpty()) {
+            emitStatus(epoch, session, "stopped", "lifecycle");
         }
     }
 

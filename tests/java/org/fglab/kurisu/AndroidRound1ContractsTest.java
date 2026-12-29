@@ -224,6 +224,20 @@ public final class AndroidRound1ContractsTest {
             mainActivityPath = Paths.get("..").resolve(mainActivityPath);
         }
         String mainSrc = new String(Files.readAllBytes(mainActivityPath), StandardCharsets.UTF_8);
+        int startForm = mainSrc.indexOf("private void configureServer(String initialUrl)");
+        int endForm = mainSrc.indexOf(".setNeutralButton(", startForm);
+        check(startForm >= 0 && endForm > startForm, "Manual PC form missing");
+        String form = mainSrc.substring(startForm, endForm);
+        check(form.contains("connectServer(urlInput.getText().toString())")
+                && !form.contains("tokenInput") && !form.contains("pair="),
+                "The manual form only connects to the PC. Pair in the web dialog.");
+        check(!mainSrc.contains("prefs.getString(\"access_token\""),
+                "A page load must not inject a previous server's credentials");
+        int pageError = mainSrc.indexOf("public void onReceivedError(");
+        int pageGuard = mainSrc.indexOf("if (!request.isForMainFrame()) return;", pageError);
+        int stopCamera = mainSrc.indexOf("frontCameraBridge.stopForLifecycle()", pageError);
+        check(pageError >= 0 && pageGuard > pageError && stopCamera > pageGuard,
+                "A failed subresource must not release the active camera");
         int onCreateStart = mainSrc.indexOf("protected void onCreate(");
         int registerStart = mainSrc.indexOf("private void registerNetworkCallback(");
         check(onCreateStart >= 0 && registerStart > onCreateStart, "MainActivity.onCreate boundary must exist");

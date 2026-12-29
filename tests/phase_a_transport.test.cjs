@@ -205,6 +205,93 @@ test("rapid taps retain all press edges in send order",async()=>{
   await Promise.all(pending);assert.equal(sent.length,40);
   assert.equal(sent.filter(c=>c.pressed===16).length,20);assert.equal(t.down,0);
 });
+test("APK callback lifetime includes queuing, first probe, attempts and UI delivery",async()=>{
+  const fs=require("node:fs"), vm=require("node:vm");
+  const timers=[], sent=[], window={};
+  vm.runInNewContext(fs.readFileSync(require.resolve("../pc-agent-vision/web_app/arcade_transport.js"),"utf8"),{
+    window, setTimeout:(fn,ms)=>timers.push({fn,ms}), clearTimeout:()=>{}
+  });
+  const exchange=window.arcadeNativeExchange({sendUdpAsync:(raw,to,retries,id)=>{
+    sent.push({cmd:JSON.parse(JSON.parse(raw).command),to,retries,id});
+  }});
+  const callbacks=()=>window.__amadeusUdpCallbacks;
+  for(const [action,timeout,retries] of [["heartbeat",200,1],["status",450,0],["start",700,2]]){
+    const pending=exchange({cmd:"arcade",action},action,{timeout,retries});
+    const item=sent.at(-1);
+    assert.equal(item.to,1600);
+    assert.equal(item.retries,Math.max(1,retries));
+    assert.equal(timers.at(-1).ms,400+2*1200+item.to*(item.retries+1)+500);
+    callbacks()[action](JSON.stringify({request_id:action,status:"ok",arcade:{game_id:33,state:1}}));
+    assert.equal((await pending).game_status.game_id,33);
+    assert.equal(callbacks()[action],undefined);
+  }
+  sent.length=0;
+  const transport=new window.ArcadeTransport(exchange);
+  const task=transport.call("/api/arcade",{action:"pause"}).catch(error=>error);
+  await turn();
+  const original=sent[0].id;
+  timers.at(-1).fn();
+  await turn();
+  assert.equal(callbacks()[original],undefined);
+  assert.equal(sent[1].cmd.action,"status");
+  assert.equal(sent[1].to,450);
+  assert.equal(sent[1].retries,0);
+  assert.equal(timers.at(-1).ms,1350);
+  callbacks()[sent[1].id](JSON.stringify({request_id:sent[1].id,status:"ok",arcade:{game_id:33,state:2}}));
+  const error=await task;
+  await transport.tail;
+  assert.equal(error.code,"ack_timeout");
+  assert.equal(error.observedStatus.game_status.state,2);
+  assert.deepEqual(sent.map(s=>s.cmd.action),["pause","status"]);
+  assert.equal(transport.blocked,true);
+  const read=exchange({cmd:"status"},"offline",{timeout:450,retries:0});
+  timers.at(-1).fn();
+  await assert.rejects(read,/超时/);
+  assert.deepEqual(Object.keys(callbacks()),[]);
+  assert.equal(sent.length,3);
+});
+
+test("normal and full-screen HUD use current health and only confirm a running game",async()=>{
+  const {createEnvironment}=require("./test_phone_camera_requests.cjs");
+  const button=dataset=>({dataset,classList:{toggle(){},remove(){}},setAttribute(){},removeAttribute(){}});
+  const ok=body=>({status:200,ok:true,json:async()=>body});
+  const click={preventDefault(){}};
+  for(const gid of [1,101]){
+    const card=button({arcadeId:String(gid)});
+    let state=gid===1?4:1,lives=5;
+    const env=createEnvironment({
+      hash:"#interaction", groups:{"[data-arcade-id]":[card]},
+      fetchHook:async(url,opts,body)=>{
+        if(url==="/api/status")return ok({is_connected:true});
+        if(url==="/api/pro/status")return ok({vision:{running:false},music:{}});
+        if(url==="/api/pro/frame")return ok({mode:32,pixels:"000000".repeat(256)});
+        if(url!=="/api/arcade")return;
+        const game={game_id:gid,active:true,state,lives};
+        return ok({status:"ok",source:"esp32_hardware",game_status:game,
+                   mode:32,hardware_reply:{mode:32,arcade:game}});
+      }
+    });
+    await turn();
+    card.onclick(click);await turn();
+    const ui=env.elements;
+    for(const which of ["marioStartBtn","fsStartBtn"]){
+      if(gid===1){
+        state=4;
+        await ui[which].onclick(click);
+        assert.match(ui.toast.textContent,/未确认游戏开始/);
+        state=1;
+      }
+      await ui[which].onclick(click);
+      assert.equal(ui.toast.textContent,"街机已开始游玩");
+      if(gid===101){
+        assert.equal(ui.marioLivesStat.textContent,"❤️ ×"+lives);
+        assert.equal(ui.fsLivesStat.textContent,"❤️ ×"+lives);
+        lives--;
+      }
+    }
+  }
+});
+
 test("NACK blocks queued input/heartbeat until explicit resume",async()=>{
   let fail=true;const sent=[];
   const t=new ArcadeTransport(async c=>{sent.push(c);if(fail)throw Error("offline");return ok;});
