@@ -203,7 +203,7 @@
   }
   function navigate(page, anchor) {
     if (!names[page]) page = "overview";
-    if (state.arcadeActive && page !== "interaction") releaseArcadeControls();
+    if (state.arcadeActive && state.page === "interaction" && page !== "interaction") releaseArcadeControls();
     state.page = page;
     $$(".page").forEach((p) => {
       p.hidden = p.id !== "page-" + page;
@@ -1796,6 +1796,8 @@
     pressedKeyboardKeys.clear();
     resetArcadeButtons.forEach(reset => reset());
     clearInterval(arcadeHeartbeatTimer);
+    // A single transition can produce blur, visibilitychange and pagehide.
+    if (arcadeTransport.suspending || arcadeTransport.blockReason === "paused") return Promise.resolve();
     if (state.arcadeStopping || (!nativeMode && !arcadeOnline)) {
       if (state.arcadeActive && !state.arcadeStopping && !nativeMode && !arcadeOnline) {
         arcadeTransport.detach();
@@ -3339,7 +3341,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     syncDictation(null);
     suspendPhoneVision();
-    if (state.arcadeActive) releaseArcadeControls();
+    if (state.arcadeActive && state.page === "interaction") releaseArcadeControls();
     clearInterval(arcadeHeartbeatTimer);
     clearTimeout(pollTimer);
     state.socket?.close();
@@ -3352,10 +3354,10 @@ document.addEventListener("visibilitychange", () => {
     poll();
   }
 });
-window.addEventListener("blur", () => { if (state.arcadeActive) releaseArcadeControls(); });
+window.addEventListener("blur", () => { if (state.arcadeActive && state.page === "interaction") releaseArcadeControls(); });
 window.addEventListener("pagehide", () => {
   suspendPhoneVision();
-  if (state.arcadeActive) releaseArcadeControls();
+  if (state.arcadeActive && state.page === "interaction") releaseArcadeControls();
   clearInterval(arcadeHeartbeatTimer);
   clearTimeout(pollTimer);
   state.socket?.close();

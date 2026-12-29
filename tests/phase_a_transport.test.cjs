@@ -392,6 +392,11 @@ test("arcade shortcuts stay scoped to interaction gamepad focus and release on l
     commands.length=0;
     doc.activeElement=lights;
     for(const k of ["Enter"," ","ArrowDown"])assert.equal(keyEvt(k),false);
+    // Browser default activation still navigates. It must not send another
+    // pause when changing between non-game pages or blurring those pages.
+    lights.onclick();await turn();
+    overview.onclick();await turn();
+    env.eventListeners["window:blur"]();await turn();
     assert.deepEqual(commands,[]);
     games.onclick();await turn();
     await ui.arcadePauseBtn.onclick({preventDefault(){}});
@@ -476,7 +481,10 @@ test("visibility hide/show separates pause/wait-resume/failure and restores sour
     for(let round=0;round<3;round++){
       calls.length=0;
       env.context.document.hidden=true;
+      env.eventListeners["window:blur"]();
       env.eventListeners["document:visibilitychange"]();
+      await turn();
+      env.eventListeners["window:blur"]();
       await turn();
       assert.deepEqual(calls,["input","pause"]);
       assert.match(ui.marioSyncBadge.textContent,/等待恢复/);
