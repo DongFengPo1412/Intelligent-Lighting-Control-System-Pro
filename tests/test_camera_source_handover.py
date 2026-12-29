@@ -158,6 +158,78 @@ class CameraHandoverTests(unittest.IsolatedAsyncioTestCase):
         self.assert_active(pc, "camera")
         self.assertTrue(self.hub.thread.is_alive())
 
+    async def test_ending_pc_stream_is_not_reused_during_model_or_camera_cleanup(self):
+        from contextlib import nullcontext
+        for stage in ("model", "camera", "frame"):
+            with self.subTest(stage=stage):
+                hub = self.hub
+                hub._capture = MultimodalHub._capture.__get__(hub)
+                fail, closing, finish = threading.Event(), threading.Event(), threading.Event()
+                page = {"model": "a", "camera": "b", "frame": "c"}[stage] * 32
+                released = []
+
+                def block(where):
+                    if stage == where:
+                        closing.set()
+                        if not finish.wait(4):
+                            raise TimeoutError("cleanup barrier")
+
+                class Camera:
+                    def isOpened(self):
+                        return True
+
+                    def read(self):
+                        fail.wait(4)
+                        return False, None
+
+                    def release(self):
+                        released.append(True)
+                        block("camera")
+
+                class Model:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        block("model")
+
+                face = hub._record_face
+
+                def clear(*args, **kwargs):
+                    if threading.current_thread() is hub.thread and not hub.started:
+                        block("frame")
+                    return face(*args, **kwargs)
+
+                cv = SimpleNamespace(CAP_DSHOW=1, VideoCapture=lambda *a: Camera())
+                mp = SimpleNamespace(solutions=SimpleNamespace(
+                    hands=SimpleNamespace(Hands=lambda **k: nullcontext()),
+                    face_mesh=SimpleNamespace(FaceMesh=lambda **k: Model())))
+                with patch.dict(sys.modules, {"cv2": cv, "mediapipe": mp}), patch.object(hub, "_record_face", clear):
+                    try:
+                        first = await self.request("camera", mode="pet", pc_page=page, pc_order=1)
+                        self.assert_active(first, "camera")
+                        worker = hub.thread
+                        fail.set()
+                        self.assertTrue(await asyncio.to_thread(closing.wait, 2))
+                        self.assertFalse(hub.status()["running"])
+                        for order, switch in ((2, False), (3, True)):
+                            self.assert_rejected(await self.request("camera", mode="fingertip",
+                                pc_page=page, pc_order=order, pc_switch=switch))
+                            self.assertIs(hub.thread, worker)
+                            self.assertEqual(hub.active_session_id, first[1]["session_id"])
+                    finally:
+                        fail.set()
+                        finish.set()
+                        if hub.thread:
+                            await asyncio.to_thread(hub.thread.join, 2)
+                self.assertEqual(released, [True])
+                self.assertFalse(worker.is_alive())
+                hub._capture = self.capture
+                self.assert_active(await self.request("camera", mode="pet", pc_page=page, pc_order=4), "camera")
+                self.assertIsNot(hub.thread, worker)
+                self.assertIsNone(hub.error)
+                await asyncio.to_thread(hub.stop)
+
     async def test_camera_index_cannot_redirect_an_existing_phone_session(self):
         phone = await self.request("remote")
         self.assert_active(phone, "remote")

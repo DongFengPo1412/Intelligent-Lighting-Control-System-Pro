@@ -385,7 +385,7 @@ class MultimodalHub:
             if ticket != self._camera_generation or self._stops_in_progress:
                 raise RuntimeError("Camera start cancelled by stop")
             if self.thread and self.thread.is_alive():
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() or not self.started or self.source != "camera":
                     raise RuntimeError("Camera has not released yet")
                 if camera is None:
                     raise RuntimeError("Stop the local camera before starting remote session")
@@ -484,7 +484,15 @@ class MultimodalHub:
                         self.stop_event.clear()
                         self.thread = candidate or threading.Thread(target=self._capture, daemon=True)
                         if candidate is None:
-                            self.thread.start()
+                            try:
+                                self.thread.start()
+                            except RuntimeError as exc:
+                                self.thread = None
+                                self.started = False
+                                self.source = "none"
+                                self.active_session_id = self._pc_owner = None
+                                self.error = str(exc)
+                                raise
                     session_id = self.active_session_id
         if old_remote_handle is not None:
             old_remote_handle.request_close()
@@ -544,7 +552,8 @@ class MultimodalHub:
         """Keep a start reply and its capability bound to the same live session."""
         with self._state_lock:
             if (not self.started or self.stop_event.is_set() or self.source != source
-                    or not session_id or self.active_session_id != session_id):
+                    or not session_id or self.active_session_id != session_id
+                    or (source == "camera" and not (self.thread and self.thread.is_alive()))):
                 raise RuntimeError("Vision start cancelled or superseded")
             yield self.status()
 
@@ -947,6 +956,25 @@ class MultimodalHub:
                 with self._state_lock:
                     self._remote_pending_frames = max(0, self._remote_pending_frames - 1)
 
+    def _retire_capture(self, error=None):
+        # A live OS thread can already be closing its models. Invalidate it
+        # before cleanup and never invalidate a replacement or a phone stream.
+        with self._state_lock:
+            if self.thread is not threading.current_thread() or self.source != "camera":
+                return
+            if self.started:
+                self.started = False
+                self._camera_generation += 1
+            if error is not None:
+                self.error = str(error)
+
+    @contextmanager
+    def _capture_lifetime(self):
+        try:
+            yield
+        finally:
+            self._retire_capture()
+
     def _capture(self, camera=None, admit=None):
         cap = None
         published = admit is None
@@ -972,7 +1000,7 @@ class MultimodalHub:
                 max_num_hands=1, model_complexity=0
             ) as hands, mp.solutions.face_mesh.FaceMesh(
                 max_num_faces=1, refine_landmarks=True
-            ) as face:
+            ) as face, self._capture_lifetime():
                 first_frame = None
                 if admit is not None:
                     ok, first_frame = cap.read()
@@ -1007,14 +1035,16 @@ class MultimodalHub:
         except Exception as exc:
             if not published:
                 raise
-            self.error = str(exc)
+            self._retire_capture(exc)
         finally:
-            if cap is not None:
-                cap.release()
             if published:
-                self.started = False
-                self._record_face(None)
-                if hasattr(self, "frame_lock"):
+                self._retire_capture()
+            try:
+                if cap is not None:
+                    cap.release()
+            finally:
+                if published and self.thread is threading.current_thread():
+                    self._record_face(None)
                     with self.frame_lock:
                         self.latest_jpeg = None
 
