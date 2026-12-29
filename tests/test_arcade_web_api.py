@@ -10,6 +10,9 @@ test_arcade_web_api.py —— 手机端 Web API / 设备通信协议集成测试
 """
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+import threading
+from unittest.mock import patch
 import json
 from arcade_runner import ArcadeSession
 from arcade.base_cartridge import (
@@ -74,11 +77,13 @@ class MockOnlineEsp32Controller:
                 self.current_state = 1
             elif action == "reset":
                 self.current_state = 0
+            elif action == "exit":
+                self.current_state = self.current_gid = 0
 
             return {
                 "status": "ok",
                 "arcade": {
-                    "active": True,
+                    "active": bool(self.current_gid),
                     "game_id": self.current_gid,
                     "state": self.current_state,
                     "score": self.score,
@@ -201,6 +206,117 @@ class TestArcadeWebApi(unittest.TestCase):
         self.assertEqual(frame_res["source"], "hardware_pwm")
         self.assertFalse(frame_res["simulated"])
         self.assertEqual(len(frame_res["hex"]), 768 * 2)
+
+
+class RoundConsistencyTests(unittest.TestCase):
+    def setUp(self):
+        self.board = MockOnlineEsp32Controller()
+        self.session = ArcadeSession(self.board)
+
+    def test_successful_exit_retires_selection_once_on_each_source(self):
+        for simulated in (False, True):
+            with self.subTest(simulated=simulated):
+                s = self.session
+                receipt = s.select_game(33, force_simulation=simulated)["game_status"]
+                self.assertEqual(s.start()["status"], "ok")
+                self.assertEqual(s.stop()["status"], "ok")
+                generation = s.selection
+                self.assertGreater(generation, receipt["selection"])
+                self.assertFalse(s.is_running)
+                self.assertEqual(s.stop()["status"], "ok")
+                self.assertEqual(s.selection, generation)
+                sent = len(self.board.sent_payloads)
+                for operation in (s.start, s.pause, s.reset, s.stop):
+                    self.assertEqual(s.web_control(receipt, operation)["error"], "stale_arcade")
+                self.assertEqual(len(self.board.sent_payloads), sent)
+                self.assertFalse(s.is_running)
+                if simulated:
+                    self.assertEqual(s.web_control(s.status, s.start)["status"], "ok")
+                    self.assertTrue(s.is_running)
+
+    def test_reselection_or_exit_between_select_and_start_never_controls_new_game(self):
+        from light_controller import LightController
+
+        for target in (33, 41, None):
+            with self.subTest(target=target):
+                s = self.session
+                select = s.select_game
+
+                def interleave(gid):
+                    receipt = select(gid)
+                    if target is None:
+                        s.stop()
+                    else:
+                        select(target)
+                    return receipt
+
+                self.board.sent_payloads.clear()
+                with patch("arcade_runner.get_arcade_session", return_value=s), \
+                        patch.object(s, "select_game", side_effect=interleave):
+                    result = LightController.start_arcade(self.board, 33)
+                self.assertEqual(result["error"], "stale_arcade")
+                self.assertNotIn("start", [p.get("action") for p in self.board.sent_payloads])
+                self.assertEqual(s.status["game_id"], target or 0)
+                self.assertEqual(s.status["state"], STATE_TITLE)
+
+    def test_unconfirmed_exit_preserves_last_ack_until_new_status(self):
+        s = self.session
+        s.select_game(33)
+        s.start()
+        original = s.status
+        for reply in ({"status": "error", "error": "nack"},
+                      {"status": "ok", "arcade": {"active": True, "game_id": 33, "state": 1}}):
+            with patch.object(self.board, "command_result", return_value=reply):
+                self.assertEqual(s.stop()["status"], "error")
+            self.assertIs(s.status, original)
+            self.assertTrue(s.get_frame()["running"])
+        self.board.control_connected = False
+        self.assertEqual(s.stop()["error"], "device_offline")
+        self.board.control_connected = True
+        self.assertTrue(s.get_frame()["running"])
+        self.board.current_gid = self.board.current_state = 0
+        self.assertEqual(s.read_status()["game_status"]["game_id"], 0)
+        self.assertFalse(s.get_frame()["running"])
+        self.board.current_gid = 41
+        self.board.current_state = STATE_PAUSED
+        self.assertEqual(s.read_status()["game_status"]["state"], STATE_PAUSED)
+        self.assertTrue(s.get_frame()["running"])
+
+    def test_late_frame_requires_the_original_selection_even_for_same_game(self):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for change in ("same", "other", "exit", "none", "close"):
+                with self.subTest(change=change):
+                    s = self.session
+                    s.select_game(33)
+                    s.start()
+                    entered, release = threading.Event(), threading.Event()
+                    send = self.board.command_result
+
+                    def delay_frame(payload):
+                        response = send(payload)
+                        if payload["cmd"] == "frame":
+                            entered.set()
+                            if not release.wait(3):
+                                raise TimeoutError("control held the lock while waiting for pixels")
+                        return response
+
+                    with patch.object(self.board, "command_result", side_effect=delay_frame):
+                        future = pool.submit(s.get_frame)
+                        try:
+                            self.assertTrue(entered.wait(2))
+                            if change in ("same", "other"):
+                                s.select_game(33 if change == "same" else 41)
+                            elif change == "exit":
+                                s.stop()
+                            elif change == "close":
+                                s._close()
+                        finally:
+                            release.set()
+                        frame = future.result(3)
+                    if change == "none":
+                        self.assertEqual(frame["hex"], "ff0000" * 256)
+                    else:
+                        self.assertEqual((frame["error"], frame["hex"]), ("stale_frame", ""))
 
 
 if __name__ == "__main__":

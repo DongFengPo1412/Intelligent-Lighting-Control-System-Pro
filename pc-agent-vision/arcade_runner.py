@@ -353,19 +353,25 @@ class ArcadeSession:
             return bool(self.controller.control_connected)
         return True
 
+    def _matches_selection(self, expected):
+        """Compare the selection receipt while holding the session lock."""
+        return (
+            isinstance(expected, dict)
+            and expected.get("service_id") == self.service_id
+            and expected.get("simulated") is self.simulated_mode
+            and type(expected.get("game_id")) is int
+            and expected["game_id"] == self.status["game_id"]
+            and type(expected.get("selection")) is int
+            and expected["selection"] == self.selection
+        )
+
     @synchronized
     def web_control(self, expected, operation, *args, **kwargs):
         """Check the page binding and dispatch under the same cartridge lock."""
-        if self._closed or (expected is not None and (
-            not isinstance(expected, dict)
-            or expected.get("service_id") != self.service_id
-            or expected.get("simulated") is not self.simulated_mode
-            or type(expected.get("game_id")) is not int
-            or expected["game_id"] != self.status["game_id"]
-            or type(expected.get("selection")) is not int
-            or expected["selection"] != self.selection
-        )):
+        if self._closed or (expected is not None and not self._matches_selection(expected)):
             return {"status": "error", "error": "stale_arcade"}
+        if operation == self.start and kwargs.get("force_simulation") and not self.simulated_mode:
+            return {"status": "error", "error": "simulation_not_selected"}
         if operation != self.heartbeat and hasattr(self.controller, "_arbiter"):
             self.controller._arbiter.claim_user()
         return operation(*args, **kwargs)
@@ -402,15 +408,12 @@ class ArcadeSession:
         if type(game_id) is not int or game_id not in valid_ids:
             return {"status": "error", "error": "invalid_game_id", "message": f"不支持的街机编号: {game_id}"}
 
-        # 切换游戏时，彻底清除旧游戏的长按与瞬按键状态
-        self.keys_down = 0
-        self.keys_pressed = 0
-
         # 如果显式指定了离线仿真，或者明确处于 SIMULATION 纯模拟环境
         is_sim_env = getattr(self.controller, "port", None) == "SIMULATION" or force_simulation
 
         if is_sim_env:
             # 显式模拟模式 (明确标记 simulated: True)
+            self.keys_down = self.keys_pressed = 0
             self.simulated_mode = True
             self.current_cartridge = self.cartridges[game_id]
             self._clock.reset()
@@ -421,10 +424,8 @@ class ArcadeSession:
             self._activate_simulator()
             return {"status": "ok", "source": "simulator", "simulated": True, "game_status": self.status}
 
-        self._cancel_loop()
-        # 硬件模式：检查硬件是否就绪，离线时坚决诚实报错，严禁冒充成功
+        # Keep the current preview and its loop intact until the board accepts the switch.
         if not self.is_hardware_available():
-            self.is_running = False
             return {
                 "status": "error",
                 "error": "device_offline",
@@ -432,8 +433,6 @@ class ArcadeSession:
                 "simulated": False,
             }
 
-        # 硬件在线，下发硬件指令
-        self.simulated_mode = False
         # Hardware selection changes the display for both Web and controller callers.
         # A forced offline preview must leave the board and its vision session alone.
         from light_controller import _manual_display
@@ -441,9 +440,14 @@ class ArcadeSession:
         res = _manual_display(self.controller, 32, lambda: self._send_esp32_command(payload))
         if res.get("status") == "ok":
             arc_data = res.get("arcade", {})
+            if arc_data.get("game_id") != game_id or arc_data.get("active") is False:
+                return {"status": "error", "error": "cartridge_mismatch", "simulated": False}
+            self._cancel_loop()
+            self.keys_down = self.keys_pressed = 0
+            self.simulated_mode = False
+            self.current_cartridge = None
             self.selection += 1
             self._update_status_from_hardware(arc_data, game_id)
-            self.is_running = True
             return {"status": "ok", "source": "esp32_hardware", "simulated": False, "game_status": self.status}
         return {
             "status": "error",
@@ -454,7 +458,13 @@ class ArcadeSession:
         }
 
     @synchronized
-    def start(self, force_simulation: bool = False) -> Dict[str, Any]:
+    def start(self, force_simulation: bool = False, *, expected_game=None) -> Dict[str, Any]:
+        if self._closed or (expected_game is not None and (
+            not self.is_running or not self._matches_selection(expected_game)
+        )):
+            return {"status": "error", "error": "stale_arcade"}
+        if force_simulation and not self.simulated_mode:
+            return {"status": "error", "error": "simulation_not_selected"}
         if not self.simulated_mode:
             if not self.is_hardware_available():
                 return {"status": "error", "error": "device_offline", "message": "ESP32 硬件灯板未连接或网络离线", "simulated": False}
@@ -528,20 +538,23 @@ class ArcadeSession:
 
     @synchronized
     def stop(self) -> Dict[str, Any]:
-        self.is_running = False
-        self.keys_down = 0
-        self.keys_pressed = 0
-        self._cancel_loop()
-
         if not self.simulated_mode:
             if not self.is_hardware_available():
                 return {"status": "error", "error": "device_offline", "message": "ESP32 硬件灯板未连接或网络离线", "simulated": False}
             res = self._send_esp32_command({"cmd": "arcade", "action": "exit"})
             if res.get("status") != "ok":
                 return {"status":"error","error":res.get("error","stop_failed"),"simulated":False}
-            self._update_status_from_hardware(res.get("arcade", {}))
+            ack = res["arcade"]
+            if ack.get("active", bool(ack["game_id"])):
+                return {"status": "error", "error": "stop_unconfirmed", "simulated": False}
+            self._update_status_from_hardware(ack)
             return {"status":"ok","source":"esp32_hardware","simulated":False,"game_status":self.status}
 
+        if self.is_running:
+            self.selection += 1
+        self.is_running = False
+        self.keys_down = self.keys_pressed = 0
+        self._cancel_loop()
         if self.current_cartridge:
             self._clock.reset()
             self.current_cartridge.reset()
@@ -621,7 +634,7 @@ class ArcadeSession:
             previous=self.status
         reply=self._send_esp32_command({"cmd":"arcade","action":"status"})
         with self._lock:
-            if self.simulated_mode or self.status is not previous:
+            if self._closed or self.simulated_mode or self.status is not previous:
                 return {"status":"error","error":"stale_reply","simulated":False}
             if reply.get("status") != "ok":
                 return {"status":"error","error":reply.get("error","device_offline"),"simulated":False}
@@ -688,13 +701,15 @@ class ArcadeSession:
                 return self._get_frame()
             controller=self.controller
             gid=self.status['game_id']
+            selection = self.selection
             if not self.is_hardware_available():
                 return {"status":"error","error":"device_offline","running":False,"source":"hardware_offline","hex":"","simulated":False}
         # Disposable remote readback owns neither the game state lock nor the
         # gateway's control lane while waiting for a packet.
         res=self._send_esp32_command({"cmd":"frame"})
         with self._lock:
-            if self.simulated_mode or self.controller is not controller or self.status['game_id']!=gid:
+            if (self._closed or self.simulated_mode or self.controller is not controller
+                    or self.selection != selection or self.status["game_id"] != gid):
                 return {"status":"error","error":"stale_frame","running":False,"source":"hardware_offline","hex":"","simulated":False}
             pixels=res.get('pixels')
             if res.get('status')!='ok' or not isinstance(pixels,str) or len(pixels)!=1536 or any(c not in '0123456789abcdefABCDEF' for c in pixels):
@@ -752,6 +767,13 @@ class ArcadeSession:
             return
         gid = arc_data.get("game_id", default_gid or self.status["game_id"])
         st_code = arc_data.get("state", STATE_TITLE)
+        # Firmware reports whether a cartridge is loaded, including title/pause.
+        # Older replies lack active, but use game_id 0 for an empty slot.
+        active = bool(gid and arc_data.get("active", True))
+        if self.is_running and (not active or self.status["game_id"] != gid) and not default_gid:
+            self.selection += 1
+            self.keys_down = self.keys_pressed = 0
+        self.is_running = active
         self.status = {
             "service_id": self.service_id,
             "selection": self.selection,

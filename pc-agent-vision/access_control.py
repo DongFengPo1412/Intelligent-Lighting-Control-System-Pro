@@ -257,7 +257,9 @@ def load_access_token():
             raise ValueError("KURISU_ACCESS_TOKEN must contain at least 32 characters")
         return token
     from pro_paths import data_dir
-    path = data_dir() / "web-access-token"
+    # Previous auto-generated keys could be shared by ordinary status polls.
+    # Do not import them or their cookies into the admin-only pairing flow.
+    path = data_dir() / "web-admin-token"
     try:
         with path.open("x", encoding="ascii") as stream:
             token = secrets.token_urlsafe(32)
@@ -266,7 +268,7 @@ def load_access_token():
     except FileExistsError:
         token = path.read_text(encoding="ascii").strip()
     if len(token) < 32:
-        raise ValueError("Invalid web-access-token file")
+        raise ValueError("Invalid web-admin-token file")
     return token
 
 

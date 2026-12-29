@@ -14,6 +14,10 @@ import serial.tools.list_ports
 from pro_control import ProControlMixin, DIRECT_MODES, integer
 
 
+class ArcadeSelectionChanged(RuntimeError):
+    """A newer selection or exit superseded this mode request."""
+
+
 def _display_command(controller, payload, send):
     """Order acknowledged display changes with the music player's final restore."""
     music = getattr(controller, "_music_player", None)
@@ -627,13 +631,17 @@ class LightController(ProControlMixin):
             sel_res = session.select_game(gid)
             if sel_res.get("status") != "ok":
                 return sel_res
-            start_res = session.start()
+            # Chat/mode and Web requests can interleave after selection, even
+            # for the same game. Verify this receipt under the start lock.
+            selected = sel_res.get("game_status") or {}
+            if selected.get("game_id") != gid:
+                return {"status": "error", "error": "cartridge_mismatch"}
+            start_res = session.start(expected_game=selected)
             if start_res.get("status") != "ok":
                 return start_res
 
-            is_sim = getattr(session, 'simulated_mode', False) or start_res.get("simulated", False)
-            if is_sim:
-                sim_status = getattr(session, 'status', {}) or start_res.get("game_status", {})
+            if start_res.get("simulated"):
+                sim_status = start_res.get("game_status") or {}
                 confirmed_gid = sim_status.get("game_id", 0)
                 confirmed_state = sim_status.get("state", -1)
                 if not confirmed_gid:
@@ -724,6 +732,8 @@ class LightController(ProControlMixin):
             raise ValueError("Invalid display mode")
         if mode_num in (19,21):
             res = self.start_arcade(33 if mode_num==19 else 41)
+            if res.get("error") == "stale_arcade":
+                raise ArcadeSelectionChanged("stale_arcade")
             return res.get('status') == 'ok'
         return _manual_display(self, mode_num, lambda: self.send_json({"cmd": "mode", "val": mode_num}))
 

@@ -1,5 +1,6 @@
 """Offline preview boundaries. All device and network probes are substitutes."""
 import asyncio
+import threading
 import os
 from pathlib import Path
 import runpy
@@ -196,3 +197,93 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
                 runpy.run_path(str(ROOT / "web_server.py"), run_name="__main__")
                 self.assertEqual(start.call_args.kwargs["host"], expected)
                 self.assertEqual(start.call_args.args[0]["bind_host"], expected)
+
+    async def test_delayed_web_start_is_rejected_after_confirmed_exit(self):
+        app = web_server.create_app(simulate=True, no_audio=True)
+        async with TestClient(TestServer(app)) as client:
+            for gid in (33, 41):
+                for action in ("exit", "stop"):
+                    with self.subTest(game=gid, action=action):
+                        selected = await client.post("/api/arcade", json={"action": "select", "game_id": gid})
+                        old = (await selected.json())["game_status"]
+                        stopped = await client.post("/api/arcade", json={"action": action, "expected_game": old})
+                        current = (await stopped.json())["game_status"]
+                        self.assertGreater(current["selection"], old["selection"])
+                        late = await client.post("/api/arcade", json={"action": "start", "expected_game": old})
+                        self.assertEqual(late.status, 409)
+                        self.assertFalse((await (await client.get("/api/arcade/frame")).json())["running"])
+                        fresh = await client.post("/api/arcade", json={"action": "start", "expected_game": current})
+                        self.assertEqual((await fresh.json())["game_status"]["state"], 1)
+
+    async def test_chat_and_mode_do_not_start_a_newer_web_selection(self):
+        app = web_server.create_app(simulate=True, no_audio=True)
+        async with TestClient(TestServer(app)) as client:
+            s = arcade_runner.get_arcade_session(web_server.controller)
+            select = s.select_game
+            for route, data in (("mode", {"mode": 19}), ("chat", {"message": "我要玩贪吃蛇"})):
+                with self.subTest(route=route):
+                    entered, release = threading.Event(), threading.Event()
+
+                    def delayed(gid, **kwargs):
+                        result = select(gid, **kwargs)
+                        if gid == 33:
+                            entered.set()
+                            if not release.wait(5):
+                                raise TimeoutError("selection was never released")
+                        return result
+
+                    with patch.object(s, "select_game", side_effect=delayed):
+                        pending = asyncio.ensure_future(client.post("/api/" + route, json=data))
+                        try:
+                            self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                            selected = await client.post("/api/arcade", json={"action": "select", "game_id": 41})
+                            self.assertEqual((await selected.json())["game_status"]["state"], 0)
+                        finally:
+                            release.set()
+                        response = await pending
+                        body = await response.json()
+                    self.assertEqual((s.status["game_id"], s.status["state"]), (41, 0))
+                    if route == "mode":
+                        self.assertEqual((response.status, body["error"]), (409, "stale_arcade"))
+                    else:
+                        self.assertIn("对局已切换", body["reply"])
+
+    async def test_explicit_simulation_never_starts_hardware_and_failed_switch_keeps_preview(self):
+        from test_arcade_web_api import MockOnlineEsp32Controller
+
+        board = MockOnlineEsp32Controller()
+        app = web.Application()
+        app.router.add_post("/api/arcade", web_server.handle_arcade)
+        s = arcade_runner.bind_web_arcade(board, None)
+        self.addAsyncCleanup(arcade_runner.release_web_arcade, s)
+        with patch.object(web_server, "controller", board), patch.object(board, "_arbiter", Mock(), create=True):
+            async with TestClient(TestServer(app)) as client:
+                await client.post("/api/arcade", json={"action": "select", "game_id": 33})
+                board.sent_payloads.clear()
+                board._arbiter.reset_mock()
+                rejected = await client.post("/api/arcade", json={"action": "start", "simulated": True})
+                self.assertEqual(rejected.status, 409)
+                self.assertEqual(s.start(force_simulation=True)["error"], "simulation_not_selected")
+                self.assertFalse(board.sent_payloads)
+                board._arbiter.claim_user.assert_not_called()
+                normal = await client.post("/api/arcade", json={"action": "start"})
+                self.assertFalse((await normal.json())["simulated"])
+                self.assertEqual([p["action"] for p in board.sent_payloads], ["start"])
+                board.sent_payloads.clear()
+                await client.post("/api/arcade", json={"action": "select", "game_id": 41, "simulated": True})
+                preview = await client.post("/api/arcade", json={"action": "start", "simulated": True})
+                self.assertTrue((await preview.json())["simulated"])
+                self.assertFalse(board.sent_payloads)
+                task, selected = s.task, s.selection
+                self.assertIsNotNone(task)
+                for connected in (False, True):
+                    board.control_connected = connected
+                    with patch.object(board, "command_result", return_value={"status": "error", "error": "nack"}):
+                        attempt = await client.post("/api/arcade", json={"action": "select", "game_id": 33})
+                    self.assertEqual(attempt.status, 503)
+                    self.assertIs(s.task, task)
+                    self.assertFalse(task.done())
+                    frame = s.get_frame()
+                    self.assertTrue(frame["running"] and frame["simulated"])
+                    self.assertEqual(frame["status"]["selection"], selected)
+                    self.assertEqual((frame["status"]["game_id"], frame["status"]["state"]), (41, 1))

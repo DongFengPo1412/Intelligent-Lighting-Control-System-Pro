@@ -21,7 +21,7 @@ if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
 from kurisu_agent import KurisuAgent
-from light_controller import get_light_controller, release_light_controller
+from light_controller import ArcadeSelectionChanged, get_light_controller, release_light_controller
 
 # ==========================================
 # 全局状态与实例初始化
@@ -660,6 +660,8 @@ async def handle_mode(request: web.Request):
         await device_call(controller.set_mode, mode_num)
         await broadcast_ws({"type": "mode_changed", "mode": mode_num})
         return web.json_response({"status": "ok", "mode": mode_num})
+    except ArcadeSelectionChanged:
+        return web.json_response({"error": "stale_arcade", "message": "对局已切换，本次启动已取消。"}, status=409)
     except (ValueError, TypeError) as e:
         return web.json_response({"error": str(e)}, status=400)
     except ConnectionError as e:
@@ -765,7 +767,7 @@ async def handle_arcade(request: web.Request):
             result = await asyncio.to_thread(
                 arcade.web_control, data.get("expected_game"), operation, *args, **kwargs
             )
-            if result.get("error") == "stale_arcade":
+            if result.get("error") in ("stale_arcade", "simulation_not_selected"):
                 raise web.HTTPConflict(text=json.dumps(result), content_type="application/json")
             return result
 
@@ -908,13 +910,6 @@ async def handle_status(request: web.Request):
         if "mode" in probe:
             wifi_info["last_mode"] = probe["mode"]
     local_ip = get_local_ip(wifi_info.get("board_sta_ip"))
-    policy = request.app.get('access_policy')
-    is_trusted_client = bool(
-        policy and (
-            policy.local(request)
-            or (policy.trust_private and policy.is_trusted_peer(request.remote or ""))
-        )
-    )
 
     return web.json_response({
         "status": "online",
@@ -922,7 +917,6 @@ async def handle_status(request: web.Request):
         "arcade_service": service_id,
         "host_ip": local_ip,
         "lan_url": f"http://{local_ip}:{WEB_PORT}",
-        "pairing_token": policy.token if is_trusted_client else None,
         "port": controller.port,
         "is_connected": probe.get('status')=='ok' or (probe.get('error') in ('telemetry_busy', 'ack_timeout') and wifi_info['wifi_online']),
         "control_probe": probe.get('error') or probe.get('status'),

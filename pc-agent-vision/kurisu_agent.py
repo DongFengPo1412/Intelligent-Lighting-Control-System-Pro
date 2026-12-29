@@ -275,8 +275,12 @@ class KurisuAgent:
                             result = self._execute_action(tool, arguments)
                             if result.get('status') not in ('success', 'ok'):
                                 hw_ok = False
-                                zh.append('板端没有确认这项操作，请检查连接。')
-                                ja.append('この操作は確認できなかったわ。接続を確認してね。')
+                                if result.get('error') == 'stale_arcade':
+                                    zh.append('对局已切换，本次启动已取消。')
+                                    ja.append('ゲームが切り替わったので、先ほどの起動要求を取り消したわ。')
+                                else:
+                                    zh.append('板端没有确认这项操作，请检查连接。')
+                                    ja.append('この操作は確認できなかったわ。接続を確認してね。')
                                 break
                             if tool == 'get_device_status':
                                 msg_zh = f"板端在线，当前显示模式为{result.get('current_mode')}。"
