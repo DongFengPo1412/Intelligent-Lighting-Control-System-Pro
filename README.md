@@ -70,9 +70,15 @@ Open `http://127.0.0.1:8086/`. Preview binds to loopback by default unless you s
 
 On a trusted hotspot, discovery, status and basic controls work without a code. Remote PC camera access and administrative actions require [explicit pairing](docs/PHASE_A_NETWORK.md#pc-web-mcp-and-websocket-access). Status responses never include the admin token. Phone camera permissions apply only to the originating device and session. When another page requests a switch to the PC camera, the service checks the mode, reads the first frame and waits for any required board acknowledgement before releasing the phone stream.
 
+For a manual PC connection, enter the server address in Android and pair in the web interface when prompted. Direct UDP control allows time for queuing, initial discovery and retries. After an action times out, the client requests status without repeating the action.
+
+Voice startup runs in the background. The service waits for the readiness sound and checks that the capture, recognition and watchdog threads are live before listening for a wake word. In the default half-duplex mode, a web takeover keeps the microphone paused until the overlapping turns finish.
+
 In preview, chat, mode selection and the game menu share one simulation loop. Game shortcuts apply only in the game area of the **互动** (Interaction) tab. Leaving play pauses the game. Select Resume to restore controls and the source indicator. A service restart or a switch between preview and regular mode clears the old controls and frame.
 
 Each selection identifies a new round, even for the same game. Switching games or confirming an exit invalidates pending starts and frames from the previous round. A simulated start requires a simulated selection. An unconfirmed exit preserves the last known board state. If the board rejects a switch from preview, the simulation continues.
+
+Game 1 can restart from the victory screen. Game 9 adds five percentage points per point scored, and Game 33 reaches 100% at 64 segments. Both indicators stop at 100%. Snake food and Tetris soft drops and line clears update the high score in RAM. The board saves pending records at pause, round end or cartridge change. Game 101 reports current health. The gamepad builds torches or bridges over water. See the [win conditions](docs/ARCADE_101_MICROLIGHT_INTEGRATION.md).
 
 Static preview tests run separately from WASM frame tests. The [display tests](tests/test_display_engines.py) use local timer and random-number stubs with `ESP_PLATFORM` defined.
 
@@ -80,7 +86,7 @@ The [game guide](scripts/test_arcade_game_guides.cjs), [HTTP](scripts/test_phase
 
 Project validation includes a complete ESP-IDF build, Python runtime/protocol and voice regressions, real C++ engine tests, real Opus encode/decode, browser simulation checks and Android compilation/signature verification. **Those offline checks involved no device operation. Later board receipts and audio-sample checks are documented separately and do not establish full-system acceptance.** Historical APKs contain the web assets bundled at build time. To use the current interface offline, [rebuild the APK](android-app/README.md). Keep new builds, logs, caches and local models out of commits.
 
-Phone capture requests the front camera and stops if no front camera is available. Android attempts to release the camera even if preview shutdown fails. The server stops capture, playback and library scanning independently and waits for workers to finish before closing the controller and memory store.
+Phone capture requires a front camera. Android notifies the page when it stops that session. The page shows when it is waiting for fresh frames. After a PC stream ends, reopen it once the previous worker exits. If switching to a phone fails, the original page can still change PC interaction modes. On shutdown the service stops capture, playback and library scanning, then waits for workers before closing the controller and memory store.
 
 [Jetson UART](jetson-nano/README_ZH.md) diagnostics use an idle session and verify mode readback. Streams get distinct IDs by default. When manual control blocks a write, `mode_overridden` is set. The client checks `executed` for pixels and `cleared` for clears. With `owned_canvas` and `tagged_ack` negotiated, binary frames and replies are matched by session and frame number. Use one sender with older versions. JSON chunks validate even a zero CRC16. Heartbeats do not extend the 500 ms key release timeout.
 

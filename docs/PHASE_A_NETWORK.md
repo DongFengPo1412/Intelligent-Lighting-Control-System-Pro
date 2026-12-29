@@ -134,9 +134,12 @@ and path-style arcade requests. `stop` is adapted to `exit`.
 - State snapshots share the display mutex with rendering and game lifecycle
   changes. The display task continues to own the physical game update loop.
 - A held key is part of a combined bitmask: right + A = 18; releasing A keeps 2.
-  Press edges are separate from held state. Input/heartbeat, frame queries and
-  lifecycle commands have different bounded retry budgets. No synchronous bridge
-  fallback remains. Frame polling has backpressure.
+  Press edges are separate from held state. Native UDP requests expire after
+  400 ms in the queue. The web callback budget also covers two 1,200 ms boot
+  probes, two or three 1,600 ms command attempts and 500 ms for callback delivery.
+  On a timeout, a single status check uses the independent read lane, with
+  450 ms for networking, including any boot probe. The client does not submit
+  the uncertain action again under a new ID. Frame polling has backpressure.
 - Leaving the page/backgrounding releases keys and requests pause; old replies
   cannot resume play. On communication failure input is blocked until explicit
   select/start/resume. Firmware clears input after 500 ms and pauses after 1000 ms
@@ -144,8 +147,8 @@ and path-style arcade requests. `stop` is adapted to `exit`.
   Mario's pre-play READY transition.
 - NVS writes are buffered in RAM and committed at lifecycle/round boundaries.
   Failed open/read/set/commit preserves dirty records for retry. Static cartridge
-  construction does not access NVS. Active-play Mario records now enter the same
-  RAM store, so reset/exit cannot silently lose them.
+  construction does not access NVS. Active-play records from Mario, Snake food,
+  Tetris soft drops and line clears enter the same RAM store before the next flush.
   Storage lifecycle follows the [ESP-IDF 5.5 NVS API](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/storage/nvs_flash.html);
   host adapters below do not replace its physical flash tests.
 
@@ -171,10 +174,10 @@ python -B scripts/test_phase_a_native.py --work-dir <task-cache>/native --idf-pa
 python -B scripts/test_phase_a_http.py --url http://127.0.0.1:<simulation-port>
 ```
 
-The native test compiles the actual C++ store, 13 cartridges, manager, protocol
+The native test compiles the C++ store, all registered cartridges, manager, protocol
 validator and replay cache. Its fault-injectable file-backed **host NVS adapter**
-tests startup order, failed writes/commits, concurrent producers and fresh-process
-reload; it does not prove physical flash retention. The Java harness tests pure
+tests startup order, write failures, concurrent updates and fresh-process reloads.
+The score and victory restart checks run separately to preserve the replay order. The Java harness tests pure
 bridge policy; APK construction is separately required. The HTTP script refuses
 to run against a service not explicitly marked simulated.
 
