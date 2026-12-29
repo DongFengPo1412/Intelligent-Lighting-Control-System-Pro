@@ -45,6 +45,11 @@ test("preview input belongs to the current selection and service",async () => {
     return commands.filter(c=>c.action==="input").map(c=>c.down);
   };
   await turn();await frame();
+  const doc=env.context.document;
+  ui.marioContainer.contains=el=>el===ui.marioCanvas;
+  doc.activeElement=doc.body;
+  assert.deepEqual(await press(),[]);
+  doc.activeElement=ui.marioCanvas;
   assert.deepEqual(await press(),[1,0]);
   for(gid of [33,41]){
     ++selection;await frame();
@@ -58,7 +63,9 @@ test("preview input belongs to the current selection and service",async () => {
     assert.equal(commands[0].expected_game.service_id,service);
   }
   online=false;await refresh();
+  assert.match(ui.marioSyncBadge.textContent,/通信失败/);
   online=true;await refresh();await frame();
+  assert.match(ui.marioSyncBadge.textContent,/请继续或重选/);
   assert.deepEqual(await press(),[]);
   ++selection;await frame();
   assert.deepEqual(await press(),[1,0]);
@@ -290,4 +297,219 @@ test("no synchronous bridge or implicit simulator fallback; validate actions/IDs
   const t=new ArcadeTransport(async()=>{throw Error("must not send");});
   for(const game_id of [257,-255,1.5,"1",true])await assert.rejects(t.call("/api/arcade",{action:"select",game_id}));
   await assert.rejects(t.call("/api/arcade",{action:"unknown"}));
+});
+
+test("arcade shortcuts stay scoped to interaction gamepad focus and release on leave or focus shift",async()=>{
+  const {createEnvironment}=require("./test_phone_camera_requests.cjs");
+  const okBody=body=>({ok:true,status:200,json:async()=>body});
+  const commands=[];
+  const button=dataset=>({dataset,tagName:"BUTTON",classList:{toggle(){},remove(){}},setAttribute(){},removeAttribute(){},hasAttribute:()=>false});
+  const overview=button({page:"overview"}), lights=button({page:"lights"}), games=button({page:"interaction"});
+  const card=button({arcadeId:"1"});
+  const padListeners={};
+  const rightBtn={
+    id:"marioKeyRight",tagName:"BUTTON",dataset:{marioKey:"right"},style:{},
+    classList:{add(){},remove(){}},setPointerCapture(){},
+    hasAttribute:attr=>attr==="data-mario-key",
+    addEventListener:(ev,fn)=>{padListeners[ev]=fn;},
+  };
+  let env;
+  rightBtn.focus=()=>{env.context.document.activeElement=rightBtn;};
+  env=createEnvironment({
+    hash:"#interaction",
+    groups:{"[data-page]":[overview,lights,games],"[data-arcade-id]":[card],"[data-mario-id]":[],"[data-mario-key]":[rightBtn]},
+    fetchHook:async(url,opts,body)=>{
+      if(url==="/api/status")return okBody({status:"online",is_connected:true,simulated:true,arcade_service:"svc1"});
+      if(url==="/api/pro/status")return okBody({vision:{running:false,source:"none"},music:{}});
+      if(url==="/api/pro/frame")return okBody({mode:32,pixels:"000000".repeat(256)});
+      if(url==="/api/arcade"){
+        commands.push(body);
+        const st=body.action==="pause"?2:1;
+        return okBody({status:"ok",simulated:true,source:"simulator",game_status:{active:true,game_id:1,state:st,service_id:"svc1",selection:1}});
+      }
+    }
+  });
+  const doc=env.context.document;
+  const ui=env.elements;
+  for(const id of ["marioContainer","fullscreenGamepadOverlay","arcadePauseBtn","calibrate","arcadeSearchInput","visionStart"])doc.getElementById(id);
+  ui.marioContainer.contains=el=>el===rightBtn||el===ui.arcadePauseBtn||el===ui.marioContainer;
+  ui.fullscreenGamepadOverlay.style={display:"none"};
+  ui.arcadePauseBtn.tagName="BUTTON";ui.arcadePauseBtn.hasAttribute=()=>false;
+  ui.calibrate.tagName="BUTTON";ui.calibrate.hasAttribute=()=>false;
+  ui.arcadeSearchInput.tagName="INPUT";
+  await turn();
+  card.onclick({preventDefault(){}});await turn();
+  await ui.marioStartBtn.onclick({preventDefault(){}});
+  const keyEvt=key=>{
+    let prevented=false;
+    env.eventListeners["window:keydown"]({key,preventDefault(){prevented=true;}});
+    return prevented;
+  };
+  const keyUp=key=>env.eventListeners["window:keyup"]({key,preventDefault(){}});
+
+  // Clicking a directional pad button focuses it and allows keyboard movement.
+  padListeners.pointerdown({pointerId:1,preventDefault(){}});
+  padListeners.pointerup({pointerId:1,preventDefault(){}});
+  await turn();
+  assert.equal(doc.activeElement,rightBtn);
+  commands.length=0;
+  assert.equal(keyEvt("ArrowLeft"),true);
+  await turn();
+  assert.deepEqual(commands.map(c=>[c.action,c.down]),[["input",1]]);
+
+  // Shifting focus to an INPUT before keyup must still release the held key (no sticky key),
+  // while subsequent keys in INPUT/buttons/nav are NOT intercepted.
+  doc.activeElement=ui.arcadeSearchInput;
+  commands.length=0;
+  keyUp("ArrowLeft");
+  await turn();
+  assert.deepEqual(commands.map(c=>[c.action,c.down]),[["input",0]]);
+  commands.length=0;
+  assert.equal(keyEvt("a"),false);
+  keyUp("a");
+  assert.equal(keyEvt(" "),false);
+  assert.equal(keyEvt("Enter"),false);
+  assert.deepEqual(commands,[]);
+
+  // Non-pad buttons (navigation, pause, calibration) keep native Enter/Space/Arrow semantics.
+  for(const el of [lights,ui.arcadePauseBtn,ui.calibrate]){
+    doc.activeElement=el;
+    for(const k of ["Enter"," ","ArrowDown"])assert.equal(keyEvt(k),false);
+  }
+
+  // Leaving interaction page releases held keys and stops hijacking Enter/Space/ArrowDown across 3 rounds.
+  for(let round=0;round<3;round++){
+    padListeners.pointerdown({pointerId:2+round,preventDefault(){}});
+    padListeners.pointerup({pointerId:2+round,preventDefault(){}});
+    await turn();
+    assert.equal(keyEvt("ArrowRight"),true);
+    await turn();
+    commands.length=0;
+    overview.onclick();
+    await turn();
+    // Leaving interaction must release down=0 and pause.
+    assert.deepEqual(commands.map(c=>[c.action,c.down]),[["input",0],["pause",undefined]]);
+    commands.length=0;
+    doc.activeElement=lights;
+    for(const k of ["Enter"," ","ArrowDown"])assert.equal(keyEvt(k),false);
+    assert.deepEqual(commands,[]);
+    games.onclick();await turn();
+    await ui.arcadePauseBtn.onclick({preventDefault(){}});
+  }
+
+  // Do not intercept the calibration shortcut, even after a gamepad click.
+  doc.activeElement=doc.body;
+  for(const k of ["Enter"," ","ArrowDown"])assert.equal(keyEvt(k),false);
+  ui.visionStart.tagName="BUTTON";
+  const origHook=env.fetchHook;
+  env.fetchHook=async(url,opts,body)=>{
+    if(url==="/api/pro/status")return okBody({vision:{running:true,source:"camera",fresh:true,observation:{present:true,iris_x:0.5,iris_y:0.5}},music:{}});
+    return origHook(url,opts,body);
+  };
+  await env.eventListeners["refreshStatus:click"]();
+  await env.eventListeners["calibrate:click"]();
+  doc.activeElement=rightBtn;
+  commands.length=0;
+  assert.equal(keyEvt(" "),false);
+  assert.deepEqual(commands,[]);
+  env.fetchHook=origHook;
+});
+
+test("ArcadeTransport distinguishes paused, detached, and error block reasons",async()=>{
+  let fail=false;
+  const t=new ArcadeTransport(async()=>{if(fail)throw Error("offline");return ok;});
+  await t.suspend();
+  assert.equal(t.blocked,true);assert.equal(t.blockReason,"paused");
+  const pauseErr=await t.call("/api/arcade",{action:"heartbeat"}).catch(e=>e);
+  assert.equal(pauseErr.code,"arcade_blocked");assert.equal(pauseErr.blockReason,"paused");
+
+  await t.call("/api/arcade",{action:"resume"});
+  assert.equal(t.blocked,false);assert.equal(t.blockReason,null);
+
+  t.detach();
+  assert.equal(t.blocked,true);assert.equal(t.blockReason,"detached");
+  const detachErr=await t.call("/api/arcade",{action:"key",key:"a",down:true}).catch(e=>e);
+  assert.equal(detachErr.blockReason,"detached");
+
+  await t.call("/api/arcade",{action:"start"});
+  fail=true;
+  await assert.rejects(t.call("/api/arcade",{action:"heartbeat"}),/offline/);
+  assert.equal(t.blocked,true);assert.equal(t.blockReason,"error");
+  const netErr=await t.call("/api/arcade",{action:"heartbeat"}).catch(e=>e);
+  assert.equal(netErr.blockReason,"error");
+});
+
+test("visibility hide/show separates pause/wait-resume/failure and restores source badge on resume",async()=>{
+  const {createEnvironment}=require("./test_phone_camera_requests.cjs");
+  const okBody=body=>({ok:true,status:200,json:async()=>body});
+  for(const sim of [true,false]){
+    const intervals=new Map(), calls=[];
+    let failHeartbeat=false, gameState=0;
+    const card={dataset:{arcadeId:"1"},classList:{toggle(){},remove(){}},setAttribute(){},removeAttribute(){}};
+    const env=createEnvironment({
+      hash:"#interaction",
+      groups:{"[data-arcade-id]":[card]},
+      setInterval:(fn,ms)=>{intervals.set(ms,fn);return ms;},
+      clearInterval:ms=>intervals.delete(ms),
+      fetchHook:async(url,opts,body)=>{
+        if(url==="/api/status")return okBody({status:"online",is_connected:true,simulated:sim,arcade_service:"svc1"});
+        if(url==="/api/pro/status")return okBody({vision:{running:false},music:{}});
+        if(url==="/api/pro/frame")return okBody({mode:32,pixels:"000000".repeat(256)});
+        if(url==="/api/arcade"){
+          calls.push(body.action);
+          if(body.action==="heartbeat"&&failHeartbeat)throw Error("network down");
+          if(body.action==="start"||body.action==="resume")gameState=1;
+          if(body.action==="pause")gameState=2;
+          const src=sim?"simulator":"esp32_hardware";
+          return okBody({status:"ok",simulated:sim,source:src,mode:32,game_status:{active:true,game_id:1,state:gameState,source:src,service_id:"svc1",selection:1}});
+        }
+      }
+    });
+    const ui=env.elements;
+    await turn();
+    card.onclick({preventDefault(){}});await turn();
+    await ui.marioStartBtn.onclick({preventDefault(){}});
+    const expectedBadge=sim?/离线演示/:/灯板已连接/;
+    assert.match(ui.marioSyncBadge.textContent,expectedBadge);
+
+    // Repeat hide -> show -> resume 3 rounds: no heartbeat sent on return, no false disconnect badge, source badge restores.
+    for(let round=0;round<3;round++){
+      calls.length=0;
+      env.context.document.hidden=true;
+      env.eventListeners["document:visibilitychange"]();
+      await turn();
+      assert.deepEqual(calls,["input","pause"]);
+      assert.match(ui.marioSyncBadge.textContent,/等待恢复/);
+      assert.doesNotMatch(ui.marioSyncBadge.textContent,/连接波动|通信失败/);
+
+      calls.length=0;
+      env.context.document.hidden=false;
+      env.eventListeners["document:visibilitychange"]();
+      await turn();
+      // Auto-resume protection stays intact: no heartbeat sent, still waiting to resume.
+      assert.deepEqual(calls,[]);
+      assert.equal(intervals.has(300),false);
+      assert.match(ui.marioSyncBadge.textContent,/等待恢复/);
+      assert.doesNotMatch(ui.marioSyncBadge.textContent,/连接波动|通信失败/);
+
+      // Manual resume restores running state, heartbeat, and source badge.
+      await ui.arcadePauseBtn.onclick({preventDefault(){}});
+      assert.equal(gameState,1);
+      assert.ok(intervals.has(300));
+      assert.match(ui.marioSyncBadge.textContent,expectedBadge);
+      await intervals.get(300)();
+      assert.match(ui.marioSyncBadge.textContent,expectedBadge);
+    }
+
+    // Explicit manual pause shows active pause distinct from wait-resume and failure.
+    await ui.arcadePauseBtn.onclick({preventDefault(){}});
+    assert.match(ui.marioSyncBadge.textContent,/已主动暂停/);
+    await ui.arcadePauseBtn.onclick({preventDefault(){}});
+    assert.match(ui.marioSyncBadge.textContent,expectedBadge);
+
+    // Real heartbeat failure shows communication failure badge.
+    failHeartbeat=true;
+    await intervals.get(300)();
+    assert.match(ui.marioSyncBadge.textContent,/通信失败/);
+  }
 });

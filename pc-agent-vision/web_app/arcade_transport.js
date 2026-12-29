@@ -99,10 +99,17 @@
   }
 
   class ArcadeTransport {
-    constructor(exchange) { this.exchange=exchange; this.down=0; this.tail=Promise.resolve(); this.pending=0; this.epoch=0; this.blocked=false; this.readBusy=false; this.revision=0; }
+    constructor(exchange) { this.exchange=exchange; this.down=0; this.tail=Promise.resolve(); this.pending=0; this.epoch=0; this.blocked=false; this.blockReason=null; this.suspending=0; this.readBusy=false; this.revision=0; }
+    blockedError() {
+      const reason=this.blockReason||"error";
+      const err=Error(reason==="paused"||reason==="detached"?"游戏已暂停，请点击继续或重新选卡":"连接已中断，请明确继续或重新选卡");
+      err.code="arcade_blocked";
+      err.blockReason=reason;
+      return err;
+    }
     call(path, data={}) {
       let action = path === "/api/arcade" ? data.action : path.replace("/api/arcade/", "");
-      if (this.blocked && ["key","input","heartbeat"].includes(action)) return Promise.reject(Error("连接已中断，请明确继续或重新选卡"));
+      if (this.blocked && ["key","input","heartbeat"].includes(action)) return Promise.reject(this.blockedError());
       if (action === "stop") action="exit";
       if (action === "key") {
         const bit=KEYS[data.key];
@@ -128,7 +135,7 @@
       if (action === "select" && !IDS.has(data.game_id)) return Promise.reject(Error("无效游戏编号"));
       if (action === "players" && ![1,2].includes(data.count)) return Promise.reject(Error("无效对战模式"));
       if (["select","reset","exit","pause","players"].includes(action)) { this.down=0; ++this.epoch; }
-      if (this.blocked && ["input","heartbeat"].includes(action)) return Promise.reject(Error("连接已中断，请明确继续或重新选卡"));
+      if (this.blocked && ["input","heartbeat"].includes(action)) return Promise.reject(this.blockedError());
       // Held state is periodically resynchronized, even if an earlier release was lost.
       if (action === "heartbeat" && this.down) { action="input"; data={down:this.down,pressed:0}; }
       const command = action === "frame" ? {cmd:"frame"} : {cmd:"arcade",action};
@@ -146,15 +153,15 @@
         if (![data.down,data.pressed].every(n => Number.isInteger(n) && n>=0 && n<=255)) return Promise.reject(Error("无效输入掩码"));
         command.down=data.down; command.pressed=data.pressed;
       }
-      if (this.pending >= 64) { this.down=0; this.blocked=true; return Promise.reject(Error("输入队列已满，请重新继续游戏")); }
+      if (this.pending >= 64) { this.down=0; this.blocked=true; this.blockReason="error"; return Promise.reject(Error("输入队列已满，请重新继续游戏")); }
       const epoch=this.epoch, id=requestId();
       ++this.revision;
       const policy = ["input","heartbeat"].includes(action) ? {timeout:200,retries:1} : action === "frame" || action === "status" ? {timeout:400,retries:0} : {timeout:700,retries:2};
       ++this.pending;
       const result=this.tail.then(async () => {
         if (epoch !== this.epoch) throw Error("stale_request");
-        if (this.blocked && ["input","heartbeat"].includes(action)) throw Error("连接已中断，请明确继续或重新选卡");
-        if (["select","start","resume"].includes(action)) this.blocked=false;
+        if (this.blocked && ["input","heartbeat"].includes(action)) throw this.blockedError();
+        if (["select","start","resume"].includes(action)) { this.blocked=false; this.blockReason=null; }
         const reply=await this.exchange(command,id,policy);
         ++this.revision; // Also invalidate reads begun while this control was in flight.
         if (epoch !== this.epoch) throw Error("stale_reply");
@@ -163,7 +170,7 @@
       this.tail=result.catch(() => {});
       return result.catch(error => {
         if (!/^stale_/.test(error.message) && epoch===this.epoch && !this.blocked) {
-          this.down=0; this.blocked=true;
+          this.down=0; this.blocked=true; this.blockReason="error";
           // Best effort release/pause. Never resume automatically; board watchdog
           // remains the final safeguard if the control connection is truly gone.
           this.tail=this.tail.then(async()=>{
@@ -183,24 +190,32 @@
       ++this.epoch;
       this.down=0;
       this.blocked=true;
+      this.blockReason="detached";
     }
     // A confirmed new preview selection replaces the input queue, even
     // when the new cartridge has the same catalogue number.
     adoptSelection() {
       this.detach();
       this.blocked=false;
+      this.blockReason=null;
     }
     async suspend() {
       this.down=0;
       const epoch=this.epoch;
-      try { await this.call("/api/arcade",{action:"input",down:0,pressed:0}); } catch (_) {}
-      if (epoch!==this.epoch) return;
-      const pause=this.call("/api/arcade",{action:"pause"});
-      const pauseEpoch=this.epoch;
-      let reply;
-      try { reply=await pause; } catch (_) {}
-      if (pauseEpoch===this.epoch) this.blocked=true;
-      return reply;
+      ++this.suspending;
+      try {
+        try { await this.call("/api/arcade",{action:"input",down:0,pressed:0}); } catch (_) {}
+        if (epoch!==this.epoch) return;
+        const pause=this.call("/api/arcade",{action:"pause"});
+        const pauseEpoch=this.epoch;
+        let reply, failed=false;
+        try { reply=await pause; } catch (_) { failed=true; }
+        if (pauseEpoch===this.epoch) {
+          this.blocked=true;
+          this.blockReason=failed?"error":"paused";
+        }
+        return reply;
+      } finally { --this.suspending; }
     }
   }
   ArcadeTransport.registeredIds=Object.freeze([...IDS]);

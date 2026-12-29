@@ -77,6 +77,7 @@
     lastMusicError = "",
     libraryDirty = true;
   function notice(message) {
+    if (message === "stale_arcade") message = "对局已切换，本次操作已取消。";
     $("toast").textContent = message;
     $("toast").hidden = false;
     clearTimeout(toastTimer);
@@ -147,22 +148,9 @@
     }
   }
   async function promptPairingToken() {
-    const existing = getAccessToken() || state.general?.pairing_token || "";
-    if (existing) return existing;
-    try {
-      const r = await fetch("/api/status", { cache: "no-store" });
-      if (r.ok) {
-        const st = await r.json();
-        if (st && st.pairing_token) {
-          state.token = st.pairing_token;
-          try { pairStorage.setItem("kurisu_access_token", st.pairing_token); } catch (_) { }
-          return st.pairing_token;
-        }
-      }
-    } catch (_) { }
     const dialog = $("pairDialog"), form = $("pairForm"), input = $("pairTokenInput");
     if (!dialog || typeof dialog.showModal !== "function" || !form || !input) {
-      return window.prompt("请输入电脑服务的配对令牌（见电脑端 web-access-token 文件）");
+      return window.prompt("请输入电脑服务的配对令牌（见电脑端 web-admin-token 文件）");
     }
     return new Promise((resolve) => {
       const finish = (val) => {
@@ -170,10 +158,11 @@
         if ($("closePairDialog")) $("closePairDialog").onclick = null;
         if ($("cancelPairBtn")) $("cancelPairBtn").onclick = null;
         dialog.oncancel = null;
+        input.value = "";
         if (dialog.open) dialog.close();
         resolve(val);
       };
-      input.value = pairStorage.getItem("kurisu_access_token") || "";
+      input.value = "";
       form.onsubmit = (e) => { e.preventDefault(); finish(input.value.trim()); };
       if ($("closePairDialog")) $("closePairDialog").onclick = () => finish("");
       if ($("cancelPairBtn")) $("cancelPairBtn").onclick = () => finish("");
@@ -264,10 +253,6 @@
     weekday: "long",
   }).format(new Date());
   function connection(s) {
-    if (s?.pairing_token) {
-      state.token = s.pairing_token;
-      try { pairStorage.setItem("kurisu_access_token", s.pairing_token); } catch (_) { }
-    }
     // A cached board status must never authorize a microphone after disconnect.
     syncDictation(s);
     if (!nativeMode) {
@@ -284,10 +269,13 @@
         arcadeTransport.detach();
         clearInterval(arcadeHeartbeatTimer);
         resetArcadeButtons.forEach(reset => reset());
+        pressedKeyboardKeys.clear();
+        if (state.arcadeActive) updateArcadeBlockedBadge("detached");
       }
       if (s) {
         arcadeService = service;
         previewService = !!s.simulated;
+        if (!wasOnline && arcadeTransport.blocked && state.arcadeActive) updateArcadeBlockedBadge();
       }
     }
     s = deviceHealth.observe(s);
@@ -1445,12 +1433,38 @@
     try {
       const data = { action: "config", sound_enabled: $("arcadeSoundEnabled").checked, sound_volume: Number($("arcadeSoundVolume").value) };
       if (!$("arcadeDifficulty").disabled) data.difficulty = Number($("arcadeDifficulty").value);
-      const reply = await api("/api/arcade", data); arcadeSettingsDirty = false; updateArcadeHud(reply.game_status);
+      const reply = await api("/api/arcade", data); arcadeSettingsDirty = false; updateArcadeHud(reply.game_status, reply.source);
       notice("设置已保存");
     } catch (error) { notice(error.message); } finally { button.disabled = false; }
   };
 
-  function updateArcadeHud(status) {
+  function updateArcadeSyncBadges(kind, source) {
+    if (!state.arcadeActive) return;
+    const hardware = source ? ["esp32_hardware", "hardware_pwm"].includes(source) : !state.arcadeSimulated;
+    const label = {
+      error: "⚠️ 通信失败 · 请确认状态",
+      waiting: "⏸ 已暂停 · 等待恢复",
+      paused: "⏸ 已主动暂停",
+      detached: "连接已恢复 · 请继续或重选",
+    }[kind];
+    const [rgb, color] = kind === "error" ? ["239, 68, 68", "#ef4444"]
+      : label || !hardware ? ["234, 179, 8", "#eab308"] : ["34, 197, 94", "#22c55e"];
+    const setPill = (el, text, alpha) => {
+      if (!el) return;
+      el.textContent = label || text;
+      el.style.backgroundColor = `rgba(${rgb}, ${alpha})`;
+      el.style.color = color;
+    };
+    setPill($("marioSyncBadge"), hardware ? "🟢 灯板已连接" : "🟡 离线演示", 0.2);
+    setPill($("fsSyncBadge"), hardware ? "🟢 灯板同步" : "🟡 离线模式", 0.18);
+  }
+
+  function updateArcadeBlockedBadge(reason = arcadeTransport.blockReason) {
+    if (!nativeMode && !arcadeOnline) return updateArcadeSyncBadges("error");
+    updateArcadeSyncBadges(reason === "paused" ? "waiting" : reason);
+  }
+
+  function updateArcadeHud(status, source) {
     if (!status) return;
     const difficulty = $("arcadeDifficulty");
     if (difficulty) {
@@ -1522,12 +1536,6 @@
     if ($("arcadePauseBtn")) {
       $("arcadePauseBtn").textContent = stCode === 2 ? "▶ 继续游戏" : "⏸ 暂停游戏";
     }
-    const badge = $("marioSyncBadge");
-    if (badge && state.arcadeActive && status.source === "esp32_hardware") {
-      badge.textContent = "🟢 灯板已连接";
-      badge.style.backgroundColor = "rgba(34, 197, 94, 0.2)";
-      badge.style.color = "#22c55e";
-    }
 
     // 全屏横屏手柄 HUD 同步
     if ($("fsGameTitle")) {
@@ -1551,22 +1559,19 @@
     if ($("fsPauseBtn")) {
       $("fsPauseBtn").textContent = stCode === 2 ? "▶ 继续" : "⏸ 暂停";
     }
-    if ($("fsSyncBadge")) {
-      if (status.source === "esp32_hardware") {
-        $("fsSyncBadge").textContent = "🟢 灯板同步";
-        $("fsSyncBadge").style.backgroundColor = "rgba(34, 197, 94, 0.18)";
-        $("fsSyncBadge").style.color = "#22c55e";
-      } else {
-        $("fsSyncBadge").textContent = "🟡 离线模式";
-        $("fsSyncBadge").style.backgroundColor = "rgba(234, 179, 8, 0.18)";
-        $("fsSyncBadge").style.color = "#eab308";
-      }
+    if (arcadeTransport.blocked && (arcadeTransport.blockReason !== "paused" || [1, 2].includes(stCode))) {
+      updateArcadeBlockedBadge();
+    } else if (stCode === 2) {
+      updateArcadeSyncBadges("paused");
+    } else {
+      updateArcadeSyncBadges("source", source || status.source);
     }
     updateFsGamepadLayout(status.control_type, status.game_id || state.arcadeGid);
   }
 
   function detachGamepad() {
     arcadeTransport.detach();
+    pressedKeyboardKeys.clear();
     resetArcadeButtons.forEach(reset => reset());
     clearInterval(arcadeHeartbeatTimer);
     arcadeBinding = null;
@@ -1671,6 +1676,7 @@
     } : null;
     const gameTitle = ARCADE_TITLE_MAP[gid] || `街机游戏 #${gid}`;
     ++arcadeSelection;
+    pressedKeyboardKeys.clear();
     state.arcadeActive = true;
     state.arcadeSimulated = !!res.simulated;
     state.arcadeGid = gid;
@@ -1680,24 +1686,12 @@
     $("marioContainer").style.display = "flex";
     $$("[data-arcade-id]").forEach(btn => btn.classList.toggle("active", Number(btn.dataset.arcadeId) === gid));
 
-    const badge = $("marioSyncBadge");
-    if (badge) {
-      if (res.source === "esp32_hardware") {
-        badge.textContent = "🟢 灯板已连接";
-        badge.style.backgroundColor = "rgba(34, 197, 94, 0.2)";
-        badge.style.color = "#22c55e";
-      } else {
-        badge.textContent = "🟡 离线演示";
-        badge.style.backgroundColor = "rgba(234, 179, 8, 0.2)";
-        badge.style.color = "#eab308";
-      }
-    }
-    updateArcadeHud(res.game_status);
+    updateArcadeHud(res.game_status, res.source);
     startArcadeHeartbeat();
     return gameTitle;
   }
 
-  async function launchArcadeGame(gameId) {
+  async function launchArcadeGame(gameId, event) {
     const idMap = {
       mario: 1, flappy: 9, stack: 10, pong: 20, breakout: 21,
       space_invaders: 26, snake: 33, pacman: 34, bomberman: 38,
@@ -1718,23 +1712,23 @@
       const res = await api("/api/arcade", { action: "select", game_id: gid });
       if (res && res.status === "ok") {
         const gameTitle = showArcadeGame(gid, res);
+        if (event) focusGameAfterClick(event, "marioCanvas");
         notice(`已载入 ${gameTitle}`);
       } else {
         throw new Error(res?.message || res?.error || "载入游戏失败");
       }
     } catch (e) {
       notice(`街机选卡失败: ${e.message}`);
-      const badge = $("marioSyncBadge");
-      if (badge) {
-        badge.textContent = "🔴 灯板未连接";
-        badge.style.backgroundColor = "rgba(239, 68, 68, 0.2)";
-        badge.style.color = "#ef4444";
-      }
+      if (arcadeTransport.blocked) updateArcadeBlockedBadge();
     }
   }
 
   function startArcadeHeartbeat() {
     if (arcadeHeartbeatTimer) clearInterval(arcadeHeartbeatTimer);
+    if (arcadeTransport.blocked) {
+      updateArcadeBlockedBadge();
+      return;
+    }
     let busy = false;
     arcadeHeartbeatTimer = setInterval(async () => {
       if (busy || document.hidden || state.page !== "interaction") return;
@@ -1742,20 +1736,25 @@
         clearInterval(arcadeHeartbeatTimer);
         return;
       }
+      if (arcadeTransport.blocked || arcadeTransport.suspending) {
+        clearInterval(arcadeHeartbeatTimer);
+        if (arcadeTransport.blocked) updateArcadeBlockedBadge();
+        return;
+      }
       try {
         busy = true;
         const hb = await api("/api/arcade", { action: "heartbeat" });
         if (hb && hb.game_status) {
-          updateArcadeHud(hb.game_status);
+          updateArcadeHud(hb.game_status, hb.source);
         }
       } catch (err) {
         if (/^stale_/.test(err.message) || state.page !== "interaction") return;
-        const badge = $("marioSyncBadge");
-        if (badge && state.arcadeActive) {
-          badge.textContent = "⚠️ 连接波动 · 已自动暂停";
-          badge.style.backgroundColor = "rgba(239, 68, 68, 0.2)";
-          badge.style.color = "#ef4444";
+        if (err.code === "arcade_blocked" && err.blockReason !== "error") {
+          clearInterval(arcadeHeartbeatTimer);
+          updateArcadeBlockedBadge(err.blockReason);
+          return;
         }
+        updateArcadeSyncBadges("error");
       } finally { busy = false; }
     }, 300);
   }
@@ -1763,7 +1762,7 @@
   $$("[data-arcade-id]").forEach((btn) => {
     btn.onclick = (e) => {
       e.preventDefault();
-      launchArcadeGame(btn.dataset.arcadeId);
+      launchArcadeGame(btn.dataset.arcadeId, e);
     };
   });
 
@@ -1771,14 +1770,14 @@
     if (b.hasAttribute("data-arcade-id")) return;
     b.onclick = (e) => {
       e.preventDefault();
-      launchArcadeGame(b.dataset.game);
+      launchArcadeGame(b.dataset.game, e);
     };
   });
 
   if ($("btnMarioGame")) {
     $("btnMarioGame").onclick = (e) => {
       e.preventDefault();
-      launchArcadeGame("001");
+      launchArcadeGame("001", e);
     };
   }
 
@@ -1786,18 +1785,32 @@
     $("heroPlayMario").onclick = (e) => {
       e.preventDefault();
       navigate("interaction");
-      launchArcadeGame("001");
+      launchArcadeGame("001", e);
     };
   }
 
   // 手机触屏手柄按键绑定
   const resetArcadeButtons = [];
+  const pressedKeyboardKeys = new Set();
   function releaseArcadeControls() {
+    pressedKeyboardKeys.clear();
     resetArcadeButtons.forEach(reset => reset());
     clearInterval(arcadeHeartbeatTimer);
-    if (state.arcadeStopping || (!nativeMode && !arcadeOnline)) return Promise.resolve();
+    if (state.arcadeStopping || (!nativeMode && !arcadeOnline)) {
+      if (state.arcadeActive && !state.arcadeStopping && !nativeMode && !arcadeOnline) {
+        arcadeTransport.detach();
+        updateArcadeBlockedBadge("detached");
+      }
+      return Promise.resolve();
+    }
+    const selection = arcadeSelection;
     return arcadeTransport.suspend().then(reply => {
-      if (state.arcadeActive && reply?.game_status) updateArcadeHud(reply.game_status);
+      if (selection !== arcadeSelection) return;
+      if (state.arcadeActive && reply?.game_status) {
+        updateArcadeHud(reply.game_status, reply.source);
+      } else if (state.arcadeActive && arcadeTransport.blocked) {
+        updateArcadeBlockedBadge();
+      }
     });
   }
   function bindArcadeTouchKey(btn, keyName) {
@@ -1807,6 +1820,9 @@
     btn.style.touchAction = "none";
     btn.addEventListener("pointerdown", e => {
       e.preventDefault();
+      if (typeof btn.focus === "function" && document.activeElement !== btn) {
+        btn.focus({ preventScroll: true });
+      }
       if (pointers.has(e.pointerId)) return;
       pointers.add(e.pointerId); btn.setPointerCapture(e.pointerId);
       if (pointers.size !== 1) return;
@@ -1871,7 +1887,7 @@
       try {
         resetArcadeButtons.forEach(reset => reset());
         const reply = await api("/api/arcade", { action: "players", count: state.pongPlayers === 2 ? 1 : 2 });
-        updateArcadeHud(reply.game_status);
+        updateArcadeHud(reply.game_status, reply.source);
         notice(state.pongPlayers === 2 ? "已选择本地双人：P1 ↑/↓，P2 A/B" : "已选择单人 AI");
       } catch (err) {
         notice("Pong 模式切换失败: " + err.message);
@@ -1885,8 +1901,9 @@
       if (navigator.vibrate) try { navigator.vibrate(12); } catch (_) { }
       try {
         const res = await api("/api/arcade", { action: "start" });
-        if (res && res.game_status) updateArcadeHud(res.game_status);
+        if (res && res.game_status) updateArcadeHud(res.game_status, res.source);
         notice("街机已开始游玩");
+        focusGameAfterClick(e, "marioCanvas");
         startArcadeHeartbeat();
       } catch (err) {
         notice(`启动失败: ${err.message}`);
@@ -1900,11 +1917,12 @@
       if (navigator.vibrate) try { navigator.vibrate(12); } catch (_) { }
       try {
         const curTag = $("marioStateTag")?.textContent || "";
-        const isPaused = curTag.includes("PAUSED") || curTag.includes("暂停");
+        const isPaused = curTag.includes("PAUSED") || curTag.includes("暂停") || (arcadeTransport.blocked && (curTag.includes("游戏中") || curTag.includes("PLAYING")));
         const act = isPaused ? "resume" : "pause";
         const res = await api("/api/arcade", { action: act });
-        if (res && res.game_status) updateArcadeHud(res.game_status);
+        if (res && res.game_status) updateArcadeHud(res.game_status, res.source);
         notice(isPaused ? "游戏已恢复继续" : "游戏已暂停");
+        if (isPaused) focusGameAfterClick(e, "marioCanvas");
         startArcadeHeartbeat();
       } catch (err) {
         notice(`操作失败: ${err.message}`);
@@ -1918,7 +1936,7 @@
       if (navigator.vibrate) try { navigator.vibrate(12); } catch (_) { }
       try {
         const res = await api("/api/arcade", { action: "reset" });
-        if (res && res.game_status) updateArcadeHud(res.game_status);
+        if (res && res.game_status) updateArcadeHud(res.game_status, res.source);
         notice("街机已重新开局");
       } catch (err) {
         notice(`重开失败: ${err.message}`);
@@ -1944,6 +1962,7 @@
   function enterFullscreenGamepad() {
     const overlay = $("fullscreenGamepadOverlay");
     if (!overlay) return;
+    if (document.activeElement === $("enterFullscreenPadBtn")) $("enterFullscreenPadBtn")?.blur?.();
     overlay.style.display = "flex";
     overlay.setAttribute("aria-hidden", "false");
     document.body.classList.add("fs-gamepad-active");
@@ -1967,6 +1986,9 @@
   function exitFullscreenGamepad() {
     const overlay = $("fullscreenGamepadOverlay");
     if (!overlay) return;
+    if (typeof overlay.contains === "function" && overlay.contains(document.activeElement)) {
+      document.activeElement?.blur?.();
+    }
     overlay.style.display = "none";
     overlay.setAttribute("aria-hidden", "true");
     document.body.classList.remove("fs-gamepad-active");
@@ -2001,8 +2023,9 @@
       if (navigator.vibrate) try { navigator.vibrate(12); } catch (_) { }
       try {
         const res = await api("/api/arcade", { action: "start" });
-        if (res && res.game_status) updateArcadeHud(res.game_status);
+        if (res && res.game_status) updateArcadeHud(res.game_status, res.source);
         notice("街机已开始游玩");
+        focusGameAfterClick(e, "fsMiniCanvas");
         startArcadeHeartbeat();
       } catch (err) {
         notice(`启动失败: ${err.message}`);
@@ -2015,11 +2038,12 @@
       if (navigator.vibrate) try { navigator.vibrate(12); } catch (_) { }
       try {
         const curTag = $("marioStateTag")?.textContent || $("fsStateStat")?.textContent || "";
-        const isPaused = curTag.includes("PAUSED") || curTag.includes("暂停");
+        const isPaused = curTag.includes("PAUSED") || curTag.includes("暂停") || (arcadeTransport.blocked && (curTag.includes("游戏中") || curTag.includes("PLAYING")));
         const act = isPaused ? "resume" : "pause";
         const res = await api("/api/arcade", { action: act });
-        if (res && res.game_status) updateArcadeHud(res.game_status);
+        if (res && res.game_status) updateArcadeHud(res.game_status, res.source);
         notice(isPaused ? "游戏已恢复继续" : "游戏已暂停");
+        if (isPaused) focusGameAfterClick(e, "fsMiniCanvas");
         startArcadeHeartbeat();
       } catch (err) {
         notice(`操作失败: ${err.message}`);
@@ -2032,7 +2056,7 @@
       if (navigator.vibrate) try { navigator.vibrate(12); } catch (_) { }
       try {
         const res = await api("/api/arcade", { action: "reset" });
-        if (res && res.game_status) updateArcadeHud(res.game_status);
+        if (res && res.game_status) updateArcadeHud(res.game_status, res.source);
         notice("街机已重新开局");
       } catch (err) {
         notice(`重开失败: ${err.message}`);
@@ -2040,9 +2064,33 @@
     };
   }
 
-  // 键盘事件全局适配 (WASD / 十字键 / 1-4 四轨键 / 空格 / Shift / Enter / R)
-  window.addEventListener("keydown", (e) => {
-    if (!state.arcadeActive || document.activeElement?.tagName === "INPUT" || document.activeElement?.tagName === "TEXTAREA" || document.activeElement?.tagName === "SELECT") return;
+  function focusGameAfterClick(event, canvasId) {
+    // A keyboard-activated button retains focus. A pointer returns to the
+    // playfield only if the user hasn't moved elsewhere while awaiting the ACK.
+    if (event.detail > 0 && document.activeElement === event.target?.closest?.("button") &&
+        state.arcadeActive && state.page === "interaction") {
+      $(canvasId)?.focus?.({ preventScroll: true });
+    }
+  }
+
+  function isArcadeControlFocused() {
+    if (!state.arcadeActive || state.page !== "interaction" || document.hidden || targetDot) return false;
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) return false;
+    const tag = active.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active.isContentEditable) return false;
+    const fsOverlay = $("fullscreenGamepadOverlay");
+    const fsOpen = Boolean(fsOverlay && fsOverlay.style?.display && fsOverlay.style.display !== "none");
+    const inMario = typeof $("marioContainer")?.contains === "function" && $("marioContainer").contains(active);
+    const inFs = fsOpen && typeof fsOverlay?.contains === "function" && fsOverlay.contains(active);
+    if (!inMario && !inFs) return false;
+    if (tag === "BUTTON" || tag === "A" || active.getAttribute?.("role") === "button") {
+      return Boolean(active.dataset?.marioKey && active.dataset.marioKey !== "start");
+    }
+    return true;
+  }
+
+  function getArcadeKeyboardKey(rawKey, includeCommands) {
     const trackKeyMap = activeControlType === 4 ? { "1": "left", "2": "down", "3": "up", "4": "right" } : {};
     const keyMap = {
       ...trackKeyMap,
@@ -2052,42 +2100,37 @@
       ArrowDown: "down", s: "down", S: "down",
       " ": "a", j: "a", J: "a",
       Shift: "b", k: "b", K: "b",
-      Enter: "start",
-      r: "reset", R: "reset",
-      p: "pause", P: "pause"
+      ...(includeCommands ? { Enter: "start", r: "reset", R: "reset", p: "pause", P: "pause" } : {})
     };
-    const k = keyMap[e.key];
+    return keyMap[rawKey];
+  }
+
+  // 键盘事件全局适配 (WASD / 十字键 / 1-4 四轨键 / 空格 / Shift / Enter / R)
+  window.addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || !isArcadeControlFocused()) return;
+    const k = getArcadeKeyboardKey(e.key, true);
     if (k) {
       e.preventDefault();
       if (e.repeat) return;
-      if (k === "reset") {
-        api("/api/arcade", { action: "reset" }).catch(() => { });
-      } else if (k === "pause") {
-        api("/api/arcade", { action: "pause" }).catch(() => { });
-      } else if (k === "start") {
-        api("/api/arcade", { action: "start" }).catch(() => { });
+      if (k === "reset" || k === "pause" || k === "start") {
+        api("/api/arcade", { action: k }).then(res => {
+          if (res?.game_status) updateArcadeHud(res.game_status, res.source);
+          if (k === "start") startArcadeHeartbeat();
+        }).catch(() => { });
       } else {
+        pressedKeyboardKeys.add(k);
         api("/api/arcade", { action: "key", key: k, down: true }).catch(() => { });
       }
     }
   });
 
   window.addEventListener("keyup", (e) => {
-    if (!state.arcadeActive || document.activeElement?.tagName === "INPUT" || document.activeElement?.tagName === "TEXTAREA" || document.activeElement?.tagName === "SELECT") return;
-    const trackKeyMap = activeControlType === 4 ? { "1": "left", "2": "down", "3": "up", "4": "right" } : {};
-    const keyMap = {
-      ...trackKeyMap,
-      ArrowLeft: "left", a: "left", A: "left",
-      ArrowRight: "right", d: "right", D: "right",
-      ArrowUp: "up", w: "up", W: "up",
-      ArrowDown: "down", s: "down", S: "down",
-      " ": "a", j: "a", J: "a",
-      Shift: "b", k: "b", K: "b"
-    };
-    const k = keyMap[e.key];
-    if (k) {
-      api("/api/arcade", { action: "key", key: k, down: false }).catch(() => { });
-    }
+    if (!state.arcadeActive || state.page !== "interaction") return;
+    const k = getArcadeKeyboardKey(e.key, false);
+    if (!k) return;
+    const wasPressed = pressedKeyboardKeys.delete(k);
+    if (!wasPressed) return;
+    api("/api/arcade", { action: "key", key: k, down: false }).catch(() => { });
   });
 
   // Disposable 4 Hz preview: prioritize commands over full-frame telemetry.
@@ -2129,7 +2172,7 @@
             drawMarioFrame($("fsMiniCanvas"), res.hex);
           }
         }
-        if (res?.game_status || (res?.status && typeof res.status === "object")) updateArcadeHud(res.game_status || res.status);
+        if (res?.game_status || (res?.status && typeof res.status === "object")) updateArcadeHud(res.game_status || res.status, res.source);
       } catch (error) {
         if (!/^stale_|telemetry_busy/.test(error.message)) $("arcadePreviewStatus").textContent = "画面同步中…";
       } finally { arcadeFrameBusy = false; }
@@ -2222,18 +2265,15 @@
       if (generation !== previewGeneration || pcPreviewBusy || !wrapper || wrapper.style.display === "none") return;
       pcPreviewBusy = true;
       try {
-        const tok = getAccessToken() || state.general?.pairing_token || "";
+        const tok = getAccessToken();
         const vtok = activeVisionToken || "";
-        const qs = [`t=${Date.now()}`];
-        if (vtok) qs.push(`vision_token=${encodeURIComponent(vtok)}`);
-        if (tok) qs.push(`token=${encodeURIComponent(tok)}`);
         const headers = {};
         if (vtok) headers["X-Vision-Token"] = vtok;
         if (tok) {
           headers["Authorization"] = `Bearer ${tok}`;
           headers["X-Access-Token"] = tok;
         }
-        const resp = await fetch(`/api/pro/camera/frame?${qs.join("&")}`, {
+        const resp = await fetch(`/api/pro/camera/frame?t=${Date.now()}`, {
           method: "GET",
           headers,
           cache: "no-store",
@@ -2989,7 +3029,19 @@ bind("sampleGaze", async () => {
     throw Error("请正对摄像头以识别人脸与视线");
   samples.push([o.iris_x, o.iris_y, ...targets[samples.length]]);
   if (samples.length === 9) {
-    const r = await api("/api/pro/calibrate", { samples });
+    // The phone's calibration belongs to its upload session, including when
+    // the browser has a stale admin credential from an earlier installation.
+    const r = currentVisionSessionId && activeVisionToken && !nativeMode
+      ? await pairedHttp("/api/pro/calibrate", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Vision-Token": activeVisionToken,
+          "X-Vision-Session": currentVisionSessionId,
+        },
+        body: JSON.stringify({ samples }),
+      })
+      : await api("/api/pro/calibrate", { samples });
     notice(
       `视线校准已完成（误差 ${Number(r.rms_training_error).toFixed(4)}）`,
     );
@@ -3293,7 +3345,10 @@ document.addEventListener("visibilitychange", () => {
     state.socket?.close();
   } else {
     lastGeneral = lastPro = 0;
-    if (state.arcadeActive) startArcadeHeartbeat();
+    if (state.arcadeActive) {
+      if (arcadeTransport.blocked || arcadeTransport.suspending) updateArcadeBlockedBadge(arcadeTransport.suspending ? "paused" : arcadeTransport.blockReason);
+      else startArcadeHeartbeat();
+    }
     poll();
   }
 });

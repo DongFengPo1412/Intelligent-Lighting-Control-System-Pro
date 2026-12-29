@@ -634,7 +634,7 @@
                 <span id="marioSyncBadge" class="mario-sync-pill">🟢 灯板已连接</span>
               </div>
               <div class="mario-screen-housing">
-                <canvas id="marioCanvas" width="320" height="320" aria-label="16×16 街机画面预览"></canvas>
+                <canvas id="marioCanvas" tabindex="-1" width="320" height="320" aria-label="16×16 街机画面预览"></canvas>
               </div>
               <p id="arcadePreviewStatus" class="field-help" aria-live="polite">准备就绪</p>
               <div class="mario-progress-track">
@@ -956,9 +956,9 @@
         </button>
       </div>
       <p class="muted">
-        首次从局域网手机／APK连接电脑服务时，请输入电脑端的配对令牌（见电脑页面“设置 → 连接与设备”或 web-access-token 文件）。
+        此操作需要配对。请输入电脑端的管理员令牌，默认保存在 %LOCALAPPDATA%\KurisuPro\web-admin-token。若已指定 KURISU_ACCESS_TOKEN，请使用配置的值。
       </p>
-      <label class="stack-label">配对令牌<input id="pairTokenInput" type="text" placeholder="粘贴或输入配对令牌" autocomplete="off" required /></label>
+      <label class="stack-label">配对令牌<input id="pairTokenInput" type="password" placeholder="粘贴或输入配对令牌" autocomplete="off" required /></label>
       <div class="button-row">
         <button type="submit" class="primary">确认配对</button><button type="button" class="quiet" id="cancelPairBtn">取消</button>
       </div>
@@ -1023,7 +1023,7 @@
       <!-- 中央实机画面同显与操作提示 -->
       <section class="fs-center-display">
         <div class="fs-screen-bezel">
-          <canvas id="fsMiniCanvas" width="160" height="160" aria-label="16×16 点阵屏实时同显"></canvas>
+          <canvas id="fsMiniCanvas" tabindex="-1" width="160" height="160" aria-label="16×16 点阵屏实时同显"></canvas>
           <div class="fs-scanlines"></div>
         </div>
         <div class="fs-screen-label" id="fsScreenStatus">16×16 WS2812B 硬件实时同步</div>
