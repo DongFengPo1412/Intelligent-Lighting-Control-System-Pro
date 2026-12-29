@@ -441,7 +441,10 @@ class VoiceListener:
             self._music_monitor = self.music_wake_ready
             self.controller.enable_mic(self._music_monitor)
             return
+        generation = self._session_generation
         time.sleep(0.25) # 等待房间声学混响自然衰减
+        if not self.is_listening or self._stop_event.is_set() or generation != self._session_generation:
+            return
         echo = getattr(self.controller, 'echo_canceller', None)
         if echo is not None and hasattr(echo, 'reset'):
             echo.reset()
@@ -501,7 +504,9 @@ class VoiceListener:
 
     def _worker_loop(self):
         """专属单任务 ASR 消费线程：保证先进先出且不堆积，杜绝延迟积压"""
-        if not self._ready_event.wait(timeout=10.0) or self._stop_event.is_set() or not self.is_listening:
+        # The owner opens this gate on success, rollback or cancellation.
+        self._ready_event.wait()
+        if self._stop_event.is_set() or not self.is_listening:
             return
         while self.is_listening and not self._stop_event.is_set():
             try:
@@ -719,11 +724,7 @@ class VoiceListener:
                             return
                         print(f"[即时指令]: 提取到伴随指令 -> \"{stripped_cmd}\"")
                         self._update_board_led("thinking")
-                        self.pause()
-                        try:
-                            self._dispatch_command(stripped_cmd)
-                        finally:
-                            self._finish_turn(stripped_cmd)
+                        self._start_command_turn(stripped_cmd)
                         return
 
                     # 情况 2: 仅呼唤了名字 (例如: "克里斯" / "牧濑红莉栖")
@@ -787,27 +788,31 @@ class VoiceListener:
                     print(f"[执行指令]: \"{cmd_to_exec}\"")
                     self.last_awake_time = time.time()
                     self._update_board_led("thinking")
-                    self.pause()
-                    is_async = bool(getattr(self.callback, 'is_async_turn', False))
-                    if is_async:
-                        self._active_turn_id += 1
-                        self._turn_in_flight = True
-                        cur_turn = self._active_turn_id
-                        try:
-                            self._dispatch_command(cmd_to_exec, turn_id=cur_turn)
-                        except Exception:
-                            self._turn_in_flight = False
-                            self._finish_turn(cmd_to_exec)
-                            raise
-                    else:
-                        try:
-                            self._dispatch_command(cmd_to_exec)
-                        finally:
-                            self._finish_turn(cmd_to_exec)
+                    self._start_command_turn(cmd_to_exec)
 
             except Exception as e:
                 print(f"[VoiceListener 处理异常]: {e}")
                 self._update_board_led("listening")
+
+    def _start_command_turn(self, text):
+        """A command attached to a wake word has the same lifetime as a follow-up."""
+        if not getattr(self.callback, 'is_async_turn', False):
+            self.pause()
+            try:
+                self._dispatch_command(text)
+            finally:
+                self._finish_turn(text)
+            return
+        # A Web turn can arrive while the hardware pause is still in progress.
+        self._active_turn_id += 1
+        self._turn_in_flight = True
+        try:
+            self.pause()
+            self._dispatch_command(text, turn_id=self._active_turn_id)
+        except Exception:
+            self._turn_in_flight = False
+            self._finish_turn(text)
+            raise
 
     def _dispatch_command(self, text, turn_id=None):
         # Recognition owns _work_lock, but inference/playback must not hold it:
@@ -914,7 +919,7 @@ class VoiceListener:
         self.resume()
         self._update_board_led('listening')
 
-    def _finish_turn(self, text):
+    def _finish_turn(self, text, *, resume_capture=True):
         if getattr(self, '_barge_woke', False) and self.duplex:
             # The wake worker already acknowledged and reopened capture. An old
             # turn must not flush the newly captured question or close its session.
@@ -934,6 +939,9 @@ class VoiceListener:
         self._barge_pending=None;self._barge_woke=False
         self.last_awake_time = time.time()
         self._pending_prefix = ''
+        if not resume_capture:
+            # The shared coordinator releases the microphone after the final owner.
+            return
         self.resume()
         if pending:
             try:self._utterance_queue.put_nowait(pending)
@@ -941,7 +949,7 @@ class VoiceListener:
         self._update_board_led('active' if self.is_awake else 'listening')
         print('[语音状态] ' + ('listening: 回答结束，继续收音' if self.is_awake else 'standby: 会话结束，等待唤醒'))
 
-    def finish_turn(self, turn_id: Optional[int] = None, text: str = ""):
+    def finish_turn(self, turn_id: Optional[int] = None, text: str = "", *, resume_capture=True, preempted=False):
         """从异步链路（思考完成或打断清理）收尾本轮会话"""
         with self._work_lock:
             if turn_id is not None and turn_id != self._active_turn_id:
@@ -950,11 +958,17 @@ class VoiceListener:
             if turn_id is not None and not self._turn_in_flight:
                 return
             self._turn_in_flight = False
-            self._finish_turn(text)
+            if preempted:
+                # A newer Web reply owns the controller's end-of-turn flag.
+                # Retire this command without consuming that reply or flushing audio.
+                return
+            self._finish_turn(text, resume_capture=resume_capture)
 
     def _watchdog_loop(self):
         """后台看门狗：空闲超时检测，以及核心工作线程存活监测与受控自愈"""
-        if not self._ready_event.wait(timeout=10.0) or self._stop_event.is_set() or not self.is_listening:
+        # The owner opens this gate on success, rollback or cancellation.
+        self._ready_event.wait()
+        if self._stop_event.is_set() or not self.is_listening:
             return
         while self.is_listening and not self._stop_event.is_set():
             if self._stop_event.wait(1.0):
@@ -1126,7 +1140,9 @@ class VoiceListener:
         ambient_energy = 1000.0  # 动态环境声能基线
         warmup_frames = 20  # 启动前 600ms 用于麦克风硬件稳定与 DC 校准
 
-        if not self._ready_event.wait(timeout=10.0) or self._stop_event.is_set() or not self.is_listening:
+        # The owner opens this gate on success, rollback or cancellation.
+        self._ready_event.wait()
+        if self._stop_event.is_set() or not self.is_listening:
             return
 
         while self.is_listening and not self._stop_event.is_set():
@@ -1391,7 +1407,12 @@ class VoiceListener:
     def start(self, ready_callback=None) -> bool:
         with self._lifecycle_lock:
             if self.is_listening:
-                return True
+                if self.is_healthy():
+                    return True
+                # Do not overlap a partially live group or a pending teardown.
+                if self.has_live_threads():
+                    return False
+                self.is_listening = False
             if not self.check_stopped():
                 print(f"[VoiceListener] 拒绝重复启动：上一组线程或硬件收尾仍在退出中 ({self.stop_pending_threads})")
                 return False
@@ -1405,6 +1426,7 @@ class VoiceListener:
             self.last_start_error = None
             self._stop_event.clear()
             self._ready_event.clear()
+            self._start_cancel = threading.Event()
             self.is_listening = False
             self.controller._voice_listener = self
             self.is_paused = False
@@ -1412,7 +1434,6 @@ class VoiceListener:
             self._pending_prefix = ""
             self._is_processing = False
             self.turn_cancelled = None
-            self._active_turn_id = 0
             self._turn_in_flight = False
             self._barge_woke = False
             self._barge_pending = None
@@ -1462,8 +1483,12 @@ class VoiceListener:
                 if ready_callback is not None:
                     if not self._startup_pcm_event.wait(1.5):
                         raise RuntimeError('未收到板载麦克风PCM，不播放就绪提示音')
+                    if self._start_cancel.is_set():
+                        raise RuntimeError('语音启动已取消')
                     if ready_callback() is False:
                         raise RuntimeError('语音就绪提示未完成，监听未放行')
+                if self._start_cancel.is_set() or not all(th.is_alive() for th in started_threads):
+                    raise RuntimeError('语音启动已取消或工作线程提前退出')
                 while not self._pcm_queue.empty():
                     try:self._pcm_queue.get_nowait()
                     except queue.Empty:break
@@ -1471,6 +1496,8 @@ class VoiceListener:
                 self.is_listening = True
                 self._starting_capture = False
                 self._ready_event.set()
+                if self._start_cancel.is_set() or not self.is_healthy():
+                    raise RuntimeError('语音监听未能进入就绪状态')
                 print('[语音状态] standby: 初始化完成，等待唤醒词；唤醒后才接收问题')
                 return True
             except Exception as start_ex:
@@ -1504,8 +1531,22 @@ class VoiceListener:
                 if not self.stop_pending and getattr(self.controller, '_voice_listener', None) is self:
                     self.controller._voice_listener = None
                 return False
+            finally:
+                self._start_cancel = None
+
+    def cancel_start(self):
+        """Signal the owner before stop waits for an in-flight hardware call."""
+        cancel = getattr(self, '_start_cancel', None)
+        if cancel is not None:
+            cancel.set()
+            self._stop_event.set()
+            self._ready_event.set()
+            first_pcm = getattr(self, '_startup_pcm_event', None)
+            if first_pcm is not None:
+                first_pcm.set()
 
     def stop(self, timeout: float = 2.0) -> bool:
+        self.cancel_start()
         start_time = time.monotonic()
         budget = max(0.0, float(timeout))
         deadline = start_time + budget

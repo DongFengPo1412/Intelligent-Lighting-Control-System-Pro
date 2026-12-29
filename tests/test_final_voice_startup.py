@@ -168,6 +168,88 @@ class VoiceStartupTests(unittest.TestCase):
                 self.assert_rolled_back(listener)
                 self.assertNotIn(True, self.mic_calls)
 
+    def test_real_workers_do_not_expire_while_the_owner_is_announcing(self):
+        listener = self.make_listener(connected=True)
+        waiting = threading.Barrier(4, timeout=3)
+        gate = threading.Event()
+        original_wait = gate.wait
+
+        def wait(timeout=None):
+            waiting.wait()
+            # Reproduce a long startup without sleeping ten seconds per test.
+            return original_wait(None if timeout is None else 0)
+
+        gate.wait = wait
+        listener._ready_event = gate
+        for name in ('_process_loop', '_worker_loop', '_watchdog_loop'):
+            delattr(listener, name)
+
+        def ready():
+            waiting.wait()
+            self.assertFalse(listener.is_listening)
+            return True
+
+        self.assertTrue(listener.start(ready))
+        self.assertTrue(listener.is_healthy())
+        self.assertTrue(listener.stop(1))
+
+    def test_worker_loss_rolls_back_before_reporting_ready(self):
+        listener = self.make_listener(connected=True)
+        listener._worker_loop = lambda: None
+
+        def ready():
+            listener._worker_thread.join(1)
+            return True
+
+        self.assertFalse(listener.start(ready))
+        self.assert_rolled_back(listener)
+        del listener._worker_loop
+        self.assertTrue(listener.start(lambda: True))
+        self.assertTrue(listener.is_healthy())
+
+    def test_slow_announcement_cancellation_and_retry(self):
+        import asyncio
+        import web_server
+        for mode in ("stop", "timeout", "cancel"):
+            with self.subTest(mode=mode):
+                listener = self.make_listener(connected=True)
+                entered, release = threading.Event(), threading.Event()
+
+                def ready():
+                    entered.set()
+                    return release.wait(4)
+
+                async def exercise():
+                    abort = threading.Event()
+                    task = asyncio.create_task(web_server._start_voice_capture(
+                        listener, ready, abort, timeout=0.15 if mode == "timeout" else 5))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                        self.assertFalse(task.done())
+                        self.assertIn(listener._startup_thread, web_server._live_service_threads(None, listener))
+                        self.assertFalse(await web_server._start_voice_capture(listener, ready, abort))
+                        if mode == "stop":
+                            self.assertFalse(await asyncio.to_thread(listener.stop, 0.01))
+                            release.set()
+                        if mode == "cancel":
+                            task.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await task
+                        else:
+                            self.assertFalse(await asyncio.wait_for(task, 2))
+                    finally:
+                        release.set()
+                        await asyncio.to_thread(listener._startup_thread.join, 2)
+                    self.assertFalse(listener.has_live_threads())
+                    self.assertFalse(listener.is_listening)
+                    self.assertIsNone(listener.controller.on_mic_data)
+                    self.assertTrue(await web_server._start_voice_capture(listener, lambda: True, abort))
+                    self.assertTrue(listener.is_healthy())
+                    self.assertTrue(await asyncio.to_thread(listener.stop, 1))
+
+                with patch.object(web_server, 'shutting_down', False):
+                    asyncio.run(exercise())
+
     def test_real_boot_helper_requires_audio_and_propagates_ready_sound_failure(self):
         from light_controller import LightController
         for audio, sound in [(False, True), (True, False), (True, True)]:

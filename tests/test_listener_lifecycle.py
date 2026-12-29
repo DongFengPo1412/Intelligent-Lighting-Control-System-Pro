@@ -2936,6 +2936,104 @@ class ListenerLifecycleTests(unittest.TestCase):
         self.assertIn("listening", led_mode_recorded, "LED mode must be restored to 'listening'")
         self.assertFalse(listener.is_paused, "Listener must NOT be hung in paused state")
 
+    def test_web_arrives_before_voice_coroutine_and_finishes_in_either_order(self):
+        for web_first in (True, False):
+            listener = self._create_isolated_listener()
+            listener.is_paused = listener.is_listening = listener._turn_in_flight = True
+            listener._active_turn_id = 42
+            calls = []
+            listener.resume = lambda: calls.append("resume")
+            coord = web_server.ChatPauseCoordinator()
+            self.assertEqual(coord.prepare_pause(listener, 1), (True, False))
+            if web_first:
+                self.assertFalse(coord.release(listener, 1))
+                self.assertFalse(calls)
+            self.assertTrue(coord.adopt_voice_pause(listener, 42, 2))
+            listener.finish_turn(42, "hello", resume_capture=False)
+            self.assertEqual(coord.release(listener, 2), web_first)
+            if not web_first:
+                self.assertFalse(calls)
+                self.assertTrue(coord.release(listener, 1))
+            self.assertEqual(calls, ["resume"])
+            self.assertFalse(coord._active_owners)
+
+    def test_cancelled_voice_does_not_consume_the_next_web_farewell(self):
+        listener = self._create_isolated_listener()
+        listener._active_turn_id = 3
+        listener._turn_in_flight = listener.is_paused = listener.is_awake = True
+        listener.controller._last_turn_should_end = True
+        listener.finish_turn(3, "天气怎么样", resume_capture=False, preempted=True)
+        self.assertFalse(listener._turn_in_flight)
+        self.assertTrue(listener.is_paused)
+        self.assertTrue(listener.is_awake)
+        self.assertTrue(listener.controller._last_turn_should_end)
+
+    def test_web_inherits_prepaused_voice_until_both_workers_finish(self):
+        async def exercise(attached, finish_voice_first):
+            listener = self._create_isolated_listener()
+            del listener.resume
+            listener.is_listening = True
+            listener.is_awake = not attached
+            listener.callback = web_server.on_voice_detected
+            listener.session = ConversationSession(continuous=True)
+            listener._probe_wake = lambda pcm: '助手'
+            listener._acknowledge_wake = lambda keyword: None
+            text = ('助手，' if attached else '') + '现在的温度是多少'
+            listener.whisper_model.transcribe = lambda *a, **k: ([types.SimpleNamespace(text=text)], None)
+            started = [threading.Event(), threading.Event()]
+            finish = [threading.Event(), threading.Event()]
+            resumed = threading.Event()
+            mic = []
+
+            def set_mic(value):
+                mic.append(value)
+                if value:
+                    resumed.set()
+
+            def chat(message, cancelled):
+                index = int(message == "web")
+                started[index].set()
+                if not finish[index].wait(5):
+                    raise TimeoutError("Test worker was not released")
+                return "ok"
+
+            listener.controller.enable_mic = set_mic
+            coordinator = web_server.ChatPauseCoordinator()
+            with patch.multiple(web_server, server_loop=asyncio.get_running_loop(),
+                                active_chat_turn_task=None, active_chat_turn_cancel=None,
+                                chat_pause_coordinator=coordinator, listener=listener,
+                                agent=types.SimpleNamespace(chat=chat), pro_api=None):
+                try:
+                    await asyncio.to_thread(listener._process_utterance, bytes(1600))
+                    self.assertTrue(await asyncio.to_thread(started[0].wait, 2))
+                    replacement = asyncio.create_task(web_server.run_chat("web"))
+                    self.assertTrue(await asyncio.to_thread(started[1].wait, 2))
+                    first = 0 if finish_voice_first else 1
+                    finish[first].set()
+                    # Wait for cancellation cleanup and exactly one remaining worker.
+                    for _ in range(200):
+                        if not listener._turn_in_flight and len(web_server.get_active_chat_jobs()) == 1:
+                            break
+                        await asyncio.sleep(.01)
+                    self.assertFalse(listener._turn_in_flight)
+                    self.assertEqual(len(web_server.get_active_chat_jobs()), 1)
+                    self.assertTrue(listener.is_paused)
+                    self.assertTrue(listener.is_awake)
+                    self.assertEqual(mic, [False])
+                    finish[1-first].set()
+                    self.assertEqual((await replacement)['reply'], 'ok')
+                    self.assertTrue(await asyncio.to_thread(resumed.wait, 2))
+                    self.assertEqual(mic, [False, True])
+                    self.assertFalse(coordinator._active_owners)
+                finally:
+                    for event in finish:
+                        event.set()
+
+        for attached in (False, True):
+            for voice_first in (False, True):
+                with self.subTest(attached=attached, voice_first=voice_first):
+                    asyncio.run(exercise(attached, voice_first))
+
     def test_8g_event_loop_closed_cleans_listener_turn(self):
         """When server_loop is closed/unavailable, on_voice_detected must cleanly finish turn on listener."""
         import web_server

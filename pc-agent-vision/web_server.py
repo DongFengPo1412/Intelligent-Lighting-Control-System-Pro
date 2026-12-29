@@ -165,6 +165,7 @@ class ChatPauseCoordinator:
         self._released_order: deque = deque()
         self._resume_pending: bool = False
         self._resume_in_progress: bool = False
+        self._voice_turn = None
         self._transition_seq: int = 0
 
     def _mark_retired_locked(self, turn_id: int):
@@ -180,6 +181,7 @@ class ChatPauseCoordinator:
         lid = id(target_listener) if target_listener is not None else None
         if lid != self._listener_id:
             self._listener_id = lid
+            self._voice_turn = None
             self._active_owners.clear()
             self._released_turns.clear()
             self._released_order.clear()
@@ -191,6 +193,22 @@ class ChatPauseCoordinator:
     def _on_before_resume_handoff(self):
         """Hook invoked after releasing _lock and before acquiring _hw_lock (no-op in production)."""
         pass
+
+    def adopt_voice_pause(self, target_listener, voice_turn: int, owner: int) -> bool:
+        # Only a live async command can transfer a pause. Never take ownership
+        # of a manual stop, a music pause or a wake interrupt.
+        with self._lock:
+            if (voice_turn is None or not getattr(target_listener, '_turn_in_flight', False)
+                    or voice_turn != target_listener._active_turn_id
+                    or not target_listener.is_listening or not target_listener.is_paused
+                    or getattr(target_listener, '_music_suspended', False)):
+                return False
+            self._sync_listener_locked(target_listener)
+            self._active_owners.add(owner)
+            self._voice_turn = voice_turn
+            self._transition_seq += 1
+            self._resume_pending = False
+            return True
 
     def prepare_pause(self, target_listener, turn_id: int) -> tuple:
         """Register turn_id as a pause owner if pause is free or already owned/handing-off by chat.
@@ -225,8 +243,10 @@ class ChatPauseCoordinator:
                 self._transition_seq += 1
                 return True, True
             if getattr(target_listener, 'is_paused', False):
-                # Paused externally (music playback or manual stop); chat must not steal resume rights.
-                return False, False
+                # The ASR thread has already paused but its coroutine may still
+                # be queued. Share this pause only with the matching live turn.
+                voice_turn = getattr(target_listener, '_active_turn_id', None)
+                return self.adopt_voice_pause(target_listener, voice_turn, turn_id), False
             self._active_owners.add(turn_id)
             self._released_turns.discard(turn_id)
             self._transition_seq += 1
@@ -270,13 +290,11 @@ class ChatPauseCoordinator:
             if self._active_owners:
                 # Newer/concurrent chat turn still owns pause; wait until the final owner finishes.
                 return False
-            if is_shutting_down:
-                self._resume_pending = False
-                return False
-            if getattr(target_listener, '_music_suspended', False):
-                self._resume_pending = False
-                return False
-            if not getattr(target_listener, 'is_listening', True):
+            if (is_shutting_down or getattr(target_listener, '_music_suspended', False)
+                    or not getattr(target_listener, 'is_listening', True)
+                    or (self._voice_turn is not None and
+                        (not target_listener.is_paused or target_listener._turn_in_flight))):
+                self._voice_turn = None
                 self._resume_pending = False
                 return False
             self._transition_seq += 1
@@ -294,14 +312,22 @@ class ChatPauseCoordinator:
                     or self._transition_seq != my_seq
                     or getattr(target_listener, '_music_suspended', False)
                     or not getattr(target_listener, 'is_listening', True)
+                    or (self._voice_turn is not None and target_listener._turn_in_flight)
                 ):
-                    if not self._active_owners and id(target_listener) == self._listener_id:
+                    if (not self._active_owners and id(target_listener) == self._listener_id
+                            and self._transition_seq == my_seq):
                         self._resume_pending = False
                     return False
                 self._resume_pending = False
+                voice_turn, self._voice_turn = self._voice_turn, None
+                if voice_turn is not None and not target_listener.is_paused:
+                    return False
                 self._resume_in_progress = True
             try:
                 target_listener.resume()
+                if (voice_turn is not None and voice_turn == target_listener._active_turn_id
+                        and target_listener.is_listening and not target_listener.is_paused):
+                    target_listener._update_board_led('active' if target_listener.is_awake else 'listening')
                 return True
             finally:
                 with self._lock:
@@ -326,7 +352,7 @@ def _live_service_threads(api, voice_listener):
     """Use the same worker set for shutdown and restart eligibility."""
     candidates = [getattr(voice_listener, name, None) for name in (
         '_process_thread', '_worker_thread', '_watchdog_thread',
-        '_teardown_thread', '_barge_thread',
+        '_teardown_thread', '_barge_thread', '_startup_thread',
     )]
     for name in ('vision', 'music'):
         worker = getattr(getattr(api, name, None), 'thread', None)
@@ -408,6 +434,8 @@ async def run_chat(message: str, cancelled=None):
                     jobs_dict.pop(job.job_id, None)
 
     owns_pause = False
+    pause_target = listener
+    coordinator = chat_pause_coordinator
     worker_started = False
     this_turn_id = 0
     loop = asyncio.get_running_loop()
@@ -464,24 +492,24 @@ async def run_chat(message: str, cancelled=None):
             active_chat_turn_id += 1
             this_turn_id = active_chat_turn_id
 
-            owns_pause, need_pause_call = chat_pause_coordinator.prepare_pause(listener, this_turn_id)
+            owns_pause, need_pause_call = coordinator.prepare_pause(pause_target, this_turn_id)
             if job:
                 job.owns_pause = owns_pause
             if need_pause_call:
-                pause_fut = loop.run_in_executor(None, chat_pause_coordinator.execute_pause, listener)
+                pause_fut = loop.run_in_executor(None, coordinator.execute_pause, pause_target)
                 try:
                     await asyncio.shield(pause_fut)
                 except asyncio.CancelledError:
                     try:
                         await pause_fut
                     except Exception:
-                        chat_pause_coordinator.rollback_failed_pause(listener, this_turn_id)
+                        coordinator.rollback_failed_pause(pause_target, this_turn_id)
                         owns_pause = False
                         if job:
                             job.owns_pause = False
                     raise
                 except Exception:
-                    chat_pause_coordinator.rollback_failed_pause(listener, this_turn_id)
+                    coordinator.rollback_failed_pause(pause_target, this_turn_id)
                     owns_pause = False
                     if job:
                         job.owns_pause = False
@@ -490,7 +518,7 @@ async def run_chat(message: str, cancelled=None):
             if globals().get('shutting_down', False):
                 if owns_pause:
                     try:
-                        chat_pause_coordinator.release(listener, this_turn_id, is_shutting_down=True)
+                        coordinator.release(pause_target, this_turn_id, is_shutting_down=True)
                     except Exception:
                         pass
                     owns_pause = False
@@ -505,12 +533,12 @@ async def run_chat(message: str, cancelled=None):
             active_chat_turn_cancel = turn_cancel
 
             def _release_pause_safely():
-                if owns_pause and listener:
+                if owns_pause and pause_target:
                     try:
-                        chat_pause_coordinator.release(
-                            listener,
+                        coordinator.release(
+                            pause_target,
                             this_turn_id,
-                            is_shutting_down=globals().get('shutting_down', False),
+                            is_shutting_down=shutting_down or listener is not pause_target,
                         )
                     except Exception as resume_ex:
                         print(f"[WebServer] 恢复收音异常: {resume_ex}")
@@ -594,12 +622,12 @@ async def run_chat(message: str, cancelled=None):
         if job and not worker_started and not job.is_done():
             cancel_st = "queued_cancelled" if job.state == "queued_cancelled" else "unsubmitted_cancelled"
             _finish_job(cancel_st if isinstance(outer_ex, asyncio.CancelledError) else "failed", str(outer_ex))
-            if owns_pause and listener:
+            if owns_pause and pause_target:
                 try:
-                    chat_pause_coordinator.release(
-                        listener,
+                    coordinator.release(
+                        pause_target,
                         this_turn_id,
-                        is_shutting_down=globals().get('shutting_down', False),
+                        is_shutting_down=shutting_down or listener is not pause_target,
                     )
                 except Exception:
                     pass
@@ -838,7 +866,8 @@ async def handle_retry_warmup(request: web.Request):
     if app.get("simulate"):
         return web.json_response({"status": "skipped", "message": "模拟模式无需预热模型"})
     existing_task = app.get('warmup_task')
-    if existing_task and not existing_task.done():
+    startup = getattr(listener, '_startup_thread', None)
+    if (existing_task and not existing_task.done()) or (startup and startup.is_alive()):
         return web.json_response({"status": "busy", "message": "Warmup is already in progress"}, status=409)
 
     app['warmup_task'] = asyncio.create_task(background_model_warmup(app, max_retries=3, initial_backoff=0.5))
@@ -910,6 +939,9 @@ async def handle_status(request: web.Request):
         if "mode" in probe:
             wifi_info["last_mode"] = probe["mode"]
     local_ip = get_local_ip(wifi_info.get("board_sta_ip"))
+    startup_state = request.app.get('voice_startup_state', 'disabled')
+    if startup_state == 'waiting_wake' and not (listener and listener.is_listening and listener_healthy):
+        startup_state = 'error'
 
     return web.json_response({
         "status": "online",
@@ -940,7 +972,7 @@ async def handle_status(request: web.Request):
         "listener_listening": bool(listener and listener.is_listening and listener_healthy),
         "listener_healthy": listener_healthy,
         "listener_start_error": getattr(listener, 'last_start_error', None) if listener else None,
-        "voice_startup_state": request.app.get('voice_startup_state', 'disabled'),
+        "voice_startup_state": startup_state,
         "listener_threads": listener_threads,
         "listener_threads_alive": bool(listener and listener.has_live_threads()),
         "listener_paused": bool(listener and listener.is_paused),
@@ -1154,8 +1186,18 @@ async def process_voice_interaction(speech_text: str, turn_id: Optional[int] = N
             listener.finish_turn(turn_id=turn_id, text=speech_text)
         return
 
+    # Hold the original pre-pause through voice cleanup. The worker and any
+    # replacement Web turns take separate claims, even if cancellation arrives
+    # before an executor worker has completed.
+    global active_chat_turn_id
+    target = listener
+    coordinator = chat_pause_coordinator
+    active_chat_turn_id += 1
+    voice_owner = active_chat_turn_id
+    adopted = coordinator.adopt_voice_pause(target, turn_id, voice_owner)
+    preempted = False
     try:
-        cancel = cancel_event or (getattr(listener, 'turn_cancelled', None) if listener else None)
+        cancel = cancel_event or (getattr(target, 'turn_cancelled', None) if target else None)
         result = await run_chat(speech_text, cancelled=cancel)
         if cancel is not None and cancel.is_set():
             print('[语音状态] cancelled: 不广播已取消的旧回复')
@@ -1175,11 +1217,29 @@ async def process_voice_interaction(speech_text: str, turn_id: Optional[int] = N
             "text": reply,
             "music_attempt": result.get("music_attempt"),
         })
+    except asyncio.CancelledError:
+        preempted = True
+        raise
     except Exception as e:
         print(f"[免触语音交互异常]: {e}")
     finally:
-        if listener and hasattr(listener, 'finish_turn'):
-            listener.finish_turn(turn_id=turn_id, text=speech_text)
+        if adopted:
+            def finish_voice():
+                try:
+                    target.finish_turn(turn_id=turn_id, text=speech_text, resume_capture=False,
+                                       preempted=preempted)
+                finally:
+                    interrupted = turn_id != target._active_turn_id or not target.is_paused
+                    coordinator.release(target, voice_owner,
+                                        shutting_down or interrupted or target is not listener)
+            finishing = asyncio.create_task(asyncio.to_thread(finish_voice))
+            try:
+                await asyncio.shield(finishing)
+            except asyncio.CancelledError:
+                await finishing
+                raise
+        elif target and hasattr(target, 'finish_turn'):
+            target.finish_turn(turn_id=turn_id, text=speech_text)
 
 # ==========================================
 # 主启动器
@@ -1301,6 +1361,52 @@ async def _start_services(app: web.Application):
         app['warmup_task'] = asyncio.create_task(background_model_warmup(app))
         print("[WebServer] 后台模型预热任务已创建，Web 路由已就绪（降级运行模式就绪）。")
 
+async def _start_voice_capture(target, ready_callback, abort_event, timeout=30.0):
+    """Keep slow capture setup off the event loop and visible to cleanup."""
+    cancelled = threading.Event()
+    result = []
+
+    def stopping():
+        return cancelled.is_set() or (abort_event and abort_event.is_set()) or shutting_down
+
+    def start():
+        if stopping():
+            return
+        try:
+            if target.is_listening and not target.is_healthy():
+                if not target.stop(2.0) or stopping():
+                    return
+            ok = target.start(ready_callback=ready_callback)
+            if stopping():
+                if ok:
+                    target.stop(2.0)
+                return
+            result.append(ok and getattr(target, 'is_healthy', lambda: True)())
+        except Exception as exc:
+            target.last_start_error = str(exc)
+            print(f'[WebServer] 语音启动失败: {exc}')
+
+    previous = getattr(target, '_startup_thread', None)
+    if previous and previous.is_alive():
+        return False
+    thread = threading.Thread(target=start, daemon=True, name='kurisu_voice_startup')
+    target._startup_thread = thread
+    thread.start()
+    deadline = time.monotonic() + timeout
+    try:
+        while thread.is_alive():
+            if stopping() or time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.02)
+        return bool(result and result[0] and not stopping())
+    finally:
+        if thread.is_alive():
+            cancelled.set()
+            cancel = getattr(target, 'cancel_start', None)
+            if cancel:
+                cancel()
+
+
 async def background_model_warmup(app: web.Application, max_retries: int = 5, initial_backoff: float = 1.0):
     """后台解耦预热语义模型，并在失败时受控重试；成功后自动使能语音监听"""
     global listener, agent, controller
@@ -1358,7 +1464,7 @@ async def background_model_warmup(app: web.Application, max_retries: int = 5, in
             if listener:
                 if getattr(listener, 'is_paused', False):
                     print("[WebServer] 模型已就绪，但语音监听处于暂停状态，保持暂停。")
-                elif not listener.is_listening:
+                elif not listener.is_listening or not listener.is_healthy():
                     if not app.get('no_audio') and not app.get('xiaozhi_bridge') and not getattr(listener, 'wake_reply_pcm', None):
                         app['voice_startup_state'] = 'error'
                         print('[WebServer] 唤醒应答未准备好，不播放成功音、不放行自动语音；网页灯控仍可用。')
@@ -1366,15 +1472,16 @@ async def background_model_warmup(app: web.Application, max_retries: int = 5, in
                             await asyncio.get_running_loop().run_in_executor(None, controller.set_board_led, 'off')
                         return
                     app['voice_startup_state'] = 'starting_capture'
-                    # Keep startup under the existing lifecycle owner; do not
-                    # leave an untracked start thread behind on app shutdown.
-                    started = listener.start(ready_callback=controller.run_boot_ceremony)
+                    started = await _start_voice_capture(listener, controller.run_boot_ceremony, abort_event)
+                    if shutting_down or (abort_event and abort_event.is_set()):
+                        return
                     app['voice_startup_state'] = 'waiting_wake' if started else 'error'
                     if started:
                         print("[WebServer] 语音监听已随模型就绪自动启动。")
                     else:
                         print("[WebServer] 语音监听自动启动失败 (上组线程退出中或硬件忙)。")
-                        if controller:
+                        startup = getattr(listener, '_startup_thread', None)
+                        if controller and not (startup and startup.is_alive()):
                             await asyncio.get_running_loop().run_in_executor(None, controller.set_board_led, 'off')
                 else:
                     app['voice_startup_state'] = 'waiting_wake'
@@ -1384,9 +1491,11 @@ async def background_model_warmup(app: web.Application, max_retries: int = 5, in
         except (asyncio.CancelledError, InterruptedError):
             print("[WebServer] 后台模型预热任务被取消/中断。")
             agent.model_status = "cancelled"
-            if controller and not (listener and getattr(listener, 'is_listening', False)):
+            startup = getattr(listener, '_startup_thread', None)
+            if (controller and not shutting_down and not (startup and startup.is_alive())
+                    and not (listener and getattr(listener, 'is_listening', False))):
                 try:
-                    controller.set_board_led('off')
+                    await asyncio.to_thread(controller.set_board_led, 'off')
                 except Exception:
                     pass
             raise asyncio.CancelledError()
