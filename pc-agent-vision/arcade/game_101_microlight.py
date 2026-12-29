@@ -628,14 +628,15 @@ class Game101MicroLight(BatchCartridge):
     def progress(self):
         return self.visited_biome_count() * 100 // 7
 
+    def get_status(self):
+        status = super().get_status()
+        status["lives"] = max(0, self.hp)
+        return status
+
     @property
     def status(self):
-        return dict(
-            game_id=self.game_id, name=self.name, state=self.state, score=self.score,
-            high_score=self.high_score, lives=self.hp, progress=min(100, max(0, self.progress())),
-            control_type=self.control_type, difficulty=self.difficulty,
-            difficulty_supported=self.difficulty_supported,
-        )
+        return dict(self.get_status(), name=self.name, control_type=self.control_type,
+                    difficulty=self.difficulty, difficulty_supported=self.difficulty_supported)
 
     def draw(self, fb):
         phase = (self.day_clock % 180.0) / 180.0

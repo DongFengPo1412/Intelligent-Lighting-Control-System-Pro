@@ -62,15 +62,13 @@ class PcWebcamAuthAndSessionOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     )
 
                 # 2. Local admin starts PC camera ("camera") -> 200 & issues vision token
-                def fake_cam_start(mode="pet", camera=0, *, ticket):
-                    self.assertEqual(ticket, pro.vision.camera_start_ticket())
-                    pro.vision.stop_event.clear()
-                    pro.vision.started = True
-                    pro.vision.source = "camera"
-                    pro.vision.active_session_id = "pc_cam_1"
-                    return pro.vision.active_session_id
+                # Exercise the production session and stop paths. Only the camera
+                # loop and board acknowledgement are replaced by offline doubles.
+                def capture():
+                    pro.vision.stop_event.wait(10)
 
-                with patch.object(pro.vision, "start", side_effect=fake_cam_start):
+                with patch.object(pro.vision, "_capture", side_effect=capture), \
+                     patch.object(pro.vision, "_request_vision_mode", return_value=True):
                     start_cam = await client.post("/api/pro/vision", json={"enabled": True, "source": "camera"})
                     self.assertEqual(start_cam.status, 200)
                     cam_data = await start_cam.json()
@@ -93,17 +91,9 @@ class PcWebcamAuthAndSessionOwnershipTests(unittest.IsolatedAsyncioTestCase):
                         )
 
                 # 4. Admin can stop PC camera cleanly
-                def fake_cam_stop():
-                    stopped_session = pro.vision.active_session_id
-                    pro.vision.stop_event.set()
-                    pro.vision.started = False
-                    pro.vision.source = "none"
-                    pro.vision.active_session_id = None
-                    return stopped_session
-
-                with patch.object(pro.vision, "stop", side_effect=fake_cam_stop):
-                    stop_admin = await client.post("/api/pro/vision", json={"enabled": False})
-                    self.assertEqual(stop_admin.status, 200)
+                stop_admin = await client.post("/api/pro/vision", json={"enabled": False})
+                self.assertEqual(stop_admin.status, 200)
+                self.assertFalse(pro.vision.thread.is_alive())
 
                 # 5. Hotspot peer CAN start phone remote camera without admin token,
                 #    cannot hijack it without owning token, and owner CAN stop it.
@@ -229,6 +219,30 @@ class F16Semantic101Tests(unittest.TestCase):
 
 
 class F17F18MicroLightTests(unittest.TestCase):
+    def test_status_reports_actual_health_during_damage_healing_and_restart(self):
+        game = Game101MicroLight()
+        game.set_replay_seed(36)
+        game.init()
+        game.start()
+
+        def check(health):
+            self.assertEqual(game.get_status()["lives"], health)
+            self.assertEqual(game.status["lives"], health)
+            self.assertEqual(game.status["high_score"], game.get_status()["high_score"])
+
+        check(5)
+        game.apply_damage(1)
+        check(4)
+        game.inv["berry"] = 2
+        game.update(1.0 / 30.0, g101.KEY_DOWN, g101.KEY_A)
+        check(5)
+        game.hurt_cd = 0
+        game.apply_damage(5)
+        game.update(1.0 / 30.0, 0, 0)
+        check(0)
+        game.start()
+        check(5)
+
     def test_negative_biome_floor_division(self):
         g = Game101MicroLight()
         g.set_replay_seed(2026)

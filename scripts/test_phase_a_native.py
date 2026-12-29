@@ -84,6 +84,8 @@ def main():
         hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (comparison, snapshot)}
         comparison.with_suffix('.sha256.json').write_text(json.dumps(hashes), encoding='utf-8')
     run([executable,'reopen',work/'nvs-host.txt'],work)
+    run([executable,'records',work/'records-host.txt'],work)
+    run([executable,'reopen_records',work/'records-host.txt'],work)
     if args.capture_dir:run([executable,'capture',work/'visual-nvs-host.txt'],work,render_env)
     java = Path(args.java_home)/'bin'
     harness = work/'BridgePolicyTest.java'

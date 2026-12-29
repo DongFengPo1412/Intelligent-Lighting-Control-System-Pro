@@ -36,6 +36,7 @@ private:
     void SpawnPiece();
     void LockPiece();
     void ClearLines();
+    void AddScore(uint32_t points);
 
     uint8_t field_[16][16]; // 0: empty, 1..7: piece color
     int piece_type_;

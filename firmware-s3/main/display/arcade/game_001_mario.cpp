@@ -36,7 +36,7 @@ void Game001Mario::Start() {
         game_.update(0.016f, in);
     } else if (s.state == mario16::ST_PAUSE) {
         Resume();
-    } else if (s.state == mario16::ST_GAMEOVER) {
+    } else if (s.state == mario16::ST_GAMEOVER || s.state == mario16::ST_WIN) {
         Reset();
         mario16::Input in{mario16::KEY_A, mario16::KEY_A};
         game_.update(0.016f, in);

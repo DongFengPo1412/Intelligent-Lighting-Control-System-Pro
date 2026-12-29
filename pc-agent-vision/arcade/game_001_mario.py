@@ -174,8 +174,8 @@ class Game001Mario(BaseCartridge):
     def start(self) -> None:
         """从待命或结算状态启动游戏 (幂等)"""
         st = self._status["state"]
-        if st in (STATE_TITLE, STATE_GAMEOVER):
-            if st == STATE_GAMEOVER:
+        if st in (STATE_TITLE, STATE_GAMEOVER, STATE_VICTORY):
+            if st in (STATE_GAMEOVER, STATE_VICTORY):
                 self.reset()
             self.update(0.02, KEY_A, KEY_A)
         elif st == STATE_PAUSED:

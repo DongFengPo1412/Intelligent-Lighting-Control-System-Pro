@@ -67,6 +67,14 @@ class TestArcade001Mario(unittest.TestCase):
         st = self.game.get_status()
         self.assertEqual(st["state"], STATE_PLAYING)
 
+    def test_start_during_victory_restarts_the_round(self):
+        self.game._status.update(state=STATE_VICTORY, score=220)
+        self.game._high_score = 220
+        self.game.start()
+        result = self.game.get_status()
+        self.assertEqual(result["state"], STATE_PLAYING)
+        self.assertEqual((result["score"], result["high_score"]), (0, 220))
+
     def test_05_reset(self):
         self.game.update(0.02, KEY_A, KEY_A)
         for _ in range(100):

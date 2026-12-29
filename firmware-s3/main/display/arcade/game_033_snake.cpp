@@ -210,7 +210,10 @@ void Game033Snake::Step()
     // 进食检测
     if (new_hx == food_x_ && new_hy == food_y_) {
         score_ += 10;
-        if (score_ > high_score_) high_score_ = score_;
+        if (score_ > high_score_) {
+            high_score_ = score_;
+            ArcadeScoreStore::SaveHighScore(GetId(), high_score_);
+        }
         if (snake_len_ < kMaxSnakeLen) {
             snake_x_[snake_len_] = tail_x;
             snake_y_[snake_len_] = tail_y;
@@ -264,8 +267,8 @@ CartridgeStatus Game033Snake::GetStatus() const
     st.high_score = high_score_;
     st.lives = (state_ == STATE_GAMEOVER) ? 0 : 1;
     st.state = state_;
-    st.progress = (snake_len_ * 100) / 64;
-    if (st.progress > 100) st.progress = 100;
+    // Saturate before conversion to the 8-bit status field.
+    st.progress = snake_len_ >= 64 ? 100 : (snake_len_ * 100) / 64;
     return st;
 }
 

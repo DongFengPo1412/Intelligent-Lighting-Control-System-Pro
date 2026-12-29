@@ -13,6 +13,9 @@
 #define private public
 #include "arcade_manager.h"
 #include "game_001_mario.h"
+#include "game_009_flappy_bird.h"
+#include "game_033_snake.h"
+#include "game_041_tetris.h"
 #include "game_020_pong.h"
 #undef private
 #include "arcade_protocol.h"
@@ -77,6 +80,71 @@ static void test_protocol() {
 #include "phase_c_native_test.h"
 #include "final_closure_host.h"
 
+// Keep the extra game starts out of the shared Phase C random stream.
+static void test_records_and_restart(const char* path) {
+    file=path;
+    initialized=true;
+    using Store=arcade::ArcadeScoreStore;
+    Store::SetReady(true);
+    auto& manager=arcade::ArcadeManager::GetInstance();
+    manager.Init();
+    // Drive the production score cache through each score-producing path.
+    assert(manager.SelectGame(33));
+    manager.Start();
+    auto* snake=static_cast<arcade::Game033Snake*>(manager.current_game_);
+    snake->food_x_=6;snake->food_y_=7;
+    int baseline=commits;
+    for(int i=0;i<12;++i)manager.Update(1.f/30);
+    assert(manager.GetCurrentStatus().score==10 && Store::HasPending() && commits==baseline);
+    for(int i=0;i<200 && manager.GetCurrentStatus().state==arcade::STATE_PLAYING;++i)
+        manager.Update(1.f/30);
+    assert(manager.GetCurrentStatus().state==arcade::STATE_GAMEOVER);
+    assert(durable["hs_033"]==manager.GetCurrentStatus().score);
+    for(int length:{63,64,163,164,256}){
+        snake->snake_len_=length;
+        assert(snake->GetStatus().progress==(length<64?98:100));
+    }
+    manager.Reset();
+    assert(manager.SelectGame(41));
+    manager.Start();
+    auto* tetris=static_cast<arcade::Game041Tetris*>(manager.current_game_);
+    manager.HandleInput(arcade::KEY_DOWN,0);
+    for(int i=0;i<2;++i)manager.Update(1.f/30);
+    assert(tetris->GetStatus().score==1 && tetris->GetStatus().high_score==1);
+    baseline=commits;
+    for(int x=3;x<=12;++x)tetris->field_[15][x]=(x<6 || x>9) ? 1 : 0;
+    tetris->piece_type_=1;tetris->piece_rot_=0;tetris->piece_y_=14;tetris->piece_x_=6;
+    tetris->drop_timer_=1.f;
+    manager.HandleInput(0,0);
+    manager.Update(1.f/30);
+    assert(tetris->lines_cleared_==1);
+    assert(tetris->GetStatus().score==101 && tetris->GetStatus().high_score==101);
+    assert(Store::HasPending() && commits==baseline);
+    fail_commit=true;manager.Pause();fail_commit=false;
+    assert(Store::HasPending() && !durable.count("hs_041"));
+    assert(manager.SelectGame(9));
+    assert(!Store::HasPending() && durable["hs_041"]==101);
+    auto* bird=static_cast<arcade::Game009FlappyBird*>(manager.current_game_);
+    for(unsigned score:{0u,1u,19u,20u,100u,120u}){
+        bird->score_=score;
+        assert(bird->GetStatus().progress==(score<20?score*5:100));
+    }
+    assert(manager.SelectGame(41) && manager.GetCurrentStatus().high_score==101);
+    assert(manager.SelectGame(33) && manager.GetCurrentStatus().high_score>=10);
+    assert(manager.SelectGame(1));
+    manager.Start();
+    auto* mario=static_cast<arcade::Game001Mario*>(manager.current_game_);
+    mario->game_.state_=mario16::ST_WIN;
+    mario->game_.score_=500;
+    manager.Update(.001f);
+    assert(manager.GetCurrentStatus().state==arcade::STATE_VICTORY);
+    manager.Start();
+    assert(manager.GetCurrentStatus().state==arcade::STATE_PLAYING);
+    assert(manager.GetCurrentStatus().score==0 && manager.GetCurrentStatus().high_score==500);
+    manager.Exit();
+    std::cout<<"C++ record updates, progress and victory restart passed\n";
+}
+
 int main(int argc,char** argv) {
     TestFinalClosure();
     assert(opens==0); // Production static constructors must not touch NVS.
@@ -84,11 +152,21 @@ int main(int argc,char** argv) {
         file=argv[2];initialized=true;arcade::ArcadeScoreStore::SetReady(true);
         arcade::ArcadeManager::GetInstance().Init();capture_phase_c();return 0;
     }
-    if(argc==3 && std::string(argv[1])=="reopen") {
+    if(argc==3 && std::string(argv[1])=="records") {
+        test_records_and_restart(argv[2]);
+        return 0;
+    }
+    if(argc==3 && (std::string(argv[1])=="reopen" || std::string(argv[1])=="reopen_records")) {
         file=argv[2];std::ifstream in(file);std::string key;uint32_t value;
         while(in>>key>>value)durable[key]=value;
         initialized=true;arcade::ArcadeScoreStore::SetReady(true);
-        assert(arcade::ArcadeScoreStore::LoadHighScore(74)==900);
+        if(std::string(argv[1])=="reopen_records") {
+            assert(arcade::ArcadeScoreStore::LoadHighScore(33)>=10);
+            assert(arcade::ArcadeScoreStore::LoadHighScore(41)==101);
+            assert(arcade::ArcadeScoreStore::LoadHighScore(1)==500);
+        } else {
+            assert(arcade::ArcadeScoreStore::LoadHighScore(74)==900);
+        }
         std::cout<<"C++ fresh-process persisted score reload passed (host NVS adapter)\n";return 0;
     }
     assert(argc==2);file=argv[1];

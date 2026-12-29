@@ -130,6 +130,15 @@ void Game041Tetris::LockPiece()
     SpawnPiece();
 }
 
+void Game041Tetris::AddScore(uint32_t points)
+{
+    score_ += points;
+    if (score_ > high_score_) {
+        high_score_ = score_;
+        ArcadeScoreStore::SaveHighScore(GetId(), high_score_);
+    }
+}
+
 void Game041Tetris::ClearLines()
 {
     int cleared = 0;
@@ -157,8 +166,7 @@ void Game041Tetris::ClearLines()
 
     if (cleared > 0) {
         lines_cleared_ += cleared;
-        score_ += (cleared * cleared * 100);
-        if (score_ > high_score_) high_score_ = score_;
+        AddScore(cleared * cleared * 100);
         drop_interval_ = 0.60f - lines_cleared_ * 0.03f;
         if (drop_interval_ < 0.10f) drop_interval_ = 0.10f;
     }
@@ -223,7 +231,7 @@ void Game041Tetris::Update(float dt, uint16_t keys_down, uint16_t keys_pressed)
         drop_timer_ = 0.0f;
         if (!CheckCollision(piece_type_, piece_rot_, piece_x_, piece_y_ + 1)) {
             piece_y_++;
-            if (keys_down & (KEY_DOWN | KEY_B)) score_ += 1;
+            if (keys_down & (KEY_DOWN | KEY_B)) AddScore(1);
         } else {
             LockPiece();
         }

@@ -317,7 +317,7 @@ CartridgeStatus Game009FlappyBird::GetStatus() const {
     st.high_score = high_score_;
     st.lives = (state_ == STATE_GAMEOVER) ? 0 : 1;
     st.state = (uint8_t)state_;
-    st.progress = (uint8_t)(score_ > 255 ? 255 : score_);
+    st.progress = score_ >= 20 ? 100 : score_ * 5;
     return st;
 }
 

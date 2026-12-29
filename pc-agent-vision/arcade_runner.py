@@ -470,15 +470,23 @@ class ArcadeSession:
                 return {"status": "error", "error": "device_offline", "message": "ESP32 硬件灯板未连接或网络离线", "simulated": False}
             res = self._send_esp32_command({"cmd": "arcade", "action": "start"})
             if res.get("status") == "ok":
-                arc_data = res.get("arcade", {})
-                if arc_data:
-                    self._update_status_from_hardware(arc_data)
+                arc_data = res.get("arcade") or {}
+                selected = self.status.get("game_id")
+                if not isinstance(arc_data, dict) or not arc_data.get("game_id"):
+                    return {"status": "error", "error": "missing_game_id", "simulated": False, "hardware_reply": res}
+                self._update_status_from_hardware(arc_data)
+                if selected and arc_data["game_id"] != selected:
+                    return {"status": "error", "error": "cartridge_mismatch", "simulated": False, "hardware_reply": res}
+                if arc_data.get("state") != STATE_PLAYING or not self.is_running:
+                    return {"status": "error", "error": "not_running", "simulated": False, "hardware_reply": res}
                 return {"status": "ok", "source": "esp32_hardware", "simulated": False, "game_status": self.status, "hardware_reply": res}
             return {"status": "error", "error": res.get("error", "send_failed"), "simulated": False, "hardware_reply": res}
 
         if self.current_cartridge:
             self.current_cartridge.start()
             self._refresh_simulator_status()
+            if self.status.get("state") != STATE_PLAYING:
+                return {"status": "error", "error": "not_running", "simulated": True}
             self._activate_simulator()
             return {"status": "ok", "source": "simulator", "simulated": True, "game_status": self.status}
         return {"status": "error", "error": "no_cartridge_selected"}
