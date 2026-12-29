@@ -50,8 +50,11 @@ Pairing key creation/commit failure fails closed. No key is printed at boot.
 
 ## PC Web, MCP and WebSocket access
 
-Default startup listens on `127.0.0.1`. Local scripts and same-origin localhost
-pages remain usable. To allow paired phones on the LAN, explicitly start:
+Normal service listens on `0.0.0.0` by default. Simulation defaults to `127.0.0.1`.
+On a trusted hotspot, discovery, status and basic controls work without a code.
+Remote PC camera access and administration require pairing. A phone camera
+session gets its own short-lived permission. Use `KURISU_TRUST_PRIVATE=0` to
+require pairing for ordinary remote controls too. Example for silent LAN startup:
 
 ```powershell
 python pc-agent-vision/web_server.py --host 0.0.0.0 --no-audio
@@ -61,10 +64,16 @@ The normal audio-enabled startup is still supported; `--no-audio` above is only
 an example for silent administration. No audio gain, model, voice or LED mapping
 was changed by this phase.
 
-At CLI startup a persistent `web-access-token` file is created in the runtime data
-directory unless `KURISU_ACCESS_TOKEN` (at least 32 characters) is configured.
-Read it locally and enter it when the remote webpage asks. This web token is
-separate from the board token. Non-browser clients use `Authorization: Bearer ...`.
+The service creates `web-admin-token` in `KURISU_DATA_DIR` (Windows default
+`%LOCALAPPDATA%\KurisuPro`) unless `KURISU_ACCESS_TOKEN` (at least 32 characters)
+is configured. Read it locally when prompted for pairing. Discovery and status
+never provide this credential. The board uses a separate key.
+
+After upgrading, restart the service and reload the page. The earlier generated
+`web-access-token` file is left intact and ignored, so sessions using that value
+must pair again. If the previous service used an explicit `KURISU_ACCESS_TOKEN`
+on a shared network, replace it before restarting. Non-browser clients use
+`Authorization: Bearer ...`.
 `POST /api/pair` exchanges that header for an HttpOnly, SameSite=Strict cookie, so
 the browser's WebSocket can authenticate without putting secrets in URLs.
 

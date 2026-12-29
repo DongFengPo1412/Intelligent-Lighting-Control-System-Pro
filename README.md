@@ -68,7 +68,11 @@ python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086
 
 Open `http://127.0.0.1:8086/`. Preview binds to loopback by default unless you specify `--host`. It skips hardware discovery, sensor capture, audio output and model warmup, including manual retries. Chat makes no model or weather requests. Browser dictation stays off in preview and until the regular service is confirmed online. Build the WASM engine and set `KURISU_RENDERER_WASM` for animated previews. Otherwise only static samples are available.
 
-In preview, chat, mode selection and the game menu share one simulation loop. Leaving the **互动** (Interaction) tab pauses play. Starting the same game again binds the gamepad and keyboard to the new round. Status queries leave a stopped game idle. The page clears the previous controls and frame when the service restarts or switches between preview and regular mode.
+On a trusted hotspot, discovery, status and basic controls work without a code. Remote PC camera access and administrative actions require [explicit pairing](docs/PHASE_A_NETWORK.md#pc-web-mcp-and-websocket-access). Status responses never include the admin token. Phone camera permissions apply only to the originating device and session. When another page requests a switch to the PC camera, the service checks the mode, reads the first frame and waits for any required board acknowledgement before releasing the phone stream.
+
+In preview, chat, mode selection and the game menu share one simulation loop. Game shortcuts apply only in the game area of the **互动** (Interaction) tab. Leaving play pauses the game. Select Resume to restore controls and the source indicator. A service restart or a switch between preview and regular mode clears the old controls and frame.
+
+Each selection identifies a new round, even for the same game. Switching games or confirming an exit invalidates pending starts and frames from the previous round. A simulated start requires a simulated selection. An unconfirmed exit preserves the last known board state. If the board rejects a switch from preview, the simulation continues.
 
 Static preview tests run separately from WASM frame tests. The [display tests](tests/test_display_engines.py) use local timer and random-number stubs with `ESP_PLATFORM` defined.
 
