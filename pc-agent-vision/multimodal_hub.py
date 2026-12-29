@@ -95,6 +95,7 @@ class MultimodalHub:
         self.features = VisualFeatures()
         self.stop_event = threading.Event()
         self.thread = None
+        self._pending_capture = None
         self.mode = "pet"
         self.last_observation = {}
         self.error = None
@@ -206,7 +207,14 @@ class MultimodalHub:
                 return self.latest_jpeg
         return None
 
-    def _prepare_mode_and_takeover(self, mode, target_source="camera", target_camera=0, target_rotation=None, target_mirrored=None):
+    def _validate_vision_mode(
+        self,
+        mode,
+        target_source="camera",
+        target_camera=0,
+        target_rotation=None,
+        target_mirrored=None,
+    ):
         if mode not in self.MODES:
             raise ValueError(f"不支持的视觉交互模式: {mode}")
 
@@ -241,24 +249,29 @@ class MultimodalHub:
                 if gaze is not None:
                     if gaze.coefficients is None:
                         raise ValueError("视线游戏需要先完成视线校准，请先在视线校准区域完成校准。")
-                    # Check source compatibility if the calibration has an explicit source profile bound
+                    # Check source compatibility without mutating active session state prior to commit.
                     if getattr(gaze, "profile", None) is not None:
-                        ok, reason = self._check_calibration_compatibility(
-                            self.current_calibration_profile(
-                                source=target_source,
-                                camera_id=target_camera,
-                                rotation=target_rotation,
-                                mirrored=target_mirrored,
-                                width=0,
-                                height=0,
-                            )
+                        target_profile = self.current_calibration_profile(
+                            source=target_source,
+                            camera_id=target_camera,
+                            rotation=target_rotation,
+                            mirrored=target_mirrored,
+                            width=0,
+                            height=0,
                         )
+                        ok, reason = gaze.is_compatible_with(target_profile)
                         if not ok:
                             raise ValueError(f"摄像头来源或几何配置已变更（{reason}），旧视线校准已失效，请重新完成视线校准。")
 
-        desired = {"pet": 17, "identity": 17, "fingertip": 26, "sandbox": 27}.get(mode)
+        return {"pet": 17, "identity": 17, "fingertip": 26, "sandbox": 27}.get(mode)
+
+    def _request_vision_mode(self, desired):
         if desired is not None:
-            if not self._record_device_command(self.controller.send_json({"cmd": "mode", "val": desired})):
+            ok = bool(self.controller.send_json({"cmd": "mode", "val": desired}))
+            if not ok:
+                with self._state_lock:
+                    if not self.started:
+                        self._record_device_command(False)
                 raise ConnectionError(f"视觉显示模式切换失败 (mode {desired})，未收到板端回执")
 
     def _set_restore_target(self, mode):
@@ -379,6 +392,44 @@ class MultimodalHub:
                 if camera != self.camera:
                     raise ValueError("Stop the camera before changing its index")
 
+    @contextmanager
+    def _camera_handoff(self, camera):
+        """Only replace a live phone stream after the camera worker has a frame."""
+        if self.source != "remote":
+            yield None
+            return
+        ready, decision = threading.Event(), threading.Event()
+        errors = []
+
+        def admit():
+            ready.set()
+            decision.wait()
+            return self.thread is threading.current_thread()
+
+        def prepare():
+            try:
+                self._capture(camera, admit)
+            except Exception as exc:
+                errors.append(str(exc))
+            finally:
+                ready.set()
+
+        worker = threading.Thread(target=prepare, daemon=True)
+        self._pending_capture = worker
+        worker.start()
+        try:
+            if not ready.wait(4):
+                raise ConnectionError("等待电脑摄像头首帧超时")
+            if errors or not worker.is_alive():
+                raise ConnectionError(errors[0] if errors else "电脑摄像头启动失败")
+            yield worker
+        finally:
+            # An aborted worker releases its own capture and models without
+            # publishing frames or resetting the still-active phone session.
+            decision.set()
+            if self.thread is not worker:
+                worker.join(timeout=0.5)
+
     def start(self, mode="pet", camera=0, *, ticket=None, page=None, switching=False):
         if camera in ("remote", -1, "phone"):
             return self.start_remote(mode=mode, ticket=ticket)
@@ -386,32 +437,58 @@ class MultimodalHub:
             raise ValueError("Invalid vision mode/camera")
         if ticket is None:
             ticket = self.camera_start_ticket()
+        old_remote_handle = None
         with self.display_lock:
             self._check_camera_start(ticket, camera, page, switching)
-            if self.source == "remote":
-                self.stop_remote()
-            self._prepare_mode_and_takeover(mode, target_source="camera", target_camera=camera, target_rotation=0, target_mirrored=True)
-            # Stop can run while waiting for the board. Publish the session and
-            # launch its worker atomically with respect to stop's thread snapshot.
-            with self._state_lock:
+            desired_mode = self._validate_vision_mode(
+                mode,
+                target_source="camera",
+                target_camera=camera,
+                target_rotation=0,
+                target_mirrored=True,
+            )
+            if self._pending_capture and self._pending_capture is not self.thread and self._pending_capture.is_alive():
+                raise RuntimeError("Camera has not released yet")
+            phone_id = self.active_session_id
+            with self._camera_handoff(camera) as candidate:
                 self._check_camera_start(ticket, camera, page, switching)
-                self._begin_session(mode)
-                self.active_session_id = f"cam_{self.session_epoch}_{int(time.time())}"
-                self._pc_owner = page[0] if page else None
-                if page:
-                    self._record_pc_order(*page)
-                self.source = "camera"
-                self.input_rotation = 0
-                self.input_mirrored = True
-                self.started = True
-                self.camera = camera
-                self._check_calibration_compatibility()
-                if not (self.thread and self.thread.is_alive()):
-                    self.error = None
-                    self.stop_event.clear()
-                    self.thread = threading.Thread(target=self._capture, daemon=True)
-                    self.thread.start()
-                return self.active_session_id
+                if candidate and self.active_session_id != phone_id:
+                    raise RuntimeError("Phone session ended during camera handoff")
+                self._request_vision_mode(desired_mode)
+                # Stop may have arrived while opening the camera or awaiting the board.
+                with self._state_lock:
+                    self._check_camera_start(ticket, camera, page, switching)
+                    if candidate and self.active_session_id != phone_id:
+                        raise RuntimeError("Phone session ended during camera handoff")
+                    prev_source = self.source
+                    if prev_source == "remote":
+                        old_remote_handle = self._take_remote_mp()
+                    self._begin_session(mode)
+                    if desired_mode is not None:
+                        self._record_device_command(True)
+                    self.active_session_id = f"cam_{self.session_epoch}_{int(time.time())}"
+                    self._pc_owner = page[0] if page else None
+                    if page:
+                        self._record_pc_order(*page)
+                    self.source = "camera"
+                    self.input_rotation = 0
+                    self.input_mirrored = True
+                    if prev_source != "camera":
+                        self.input_width = 0
+                        self.input_height = 0
+                    self.started = True
+                    self.camera = camera
+                    self._check_calibration_compatibility()
+                    if not (self.thread and self.thread.is_alive()):
+                        self.error = None
+                        self.stop_event.clear()
+                        self.thread = candidate or threading.Thread(target=self._capture, daemon=True)
+                        if candidate is None:
+                            self.thread.start()
+                    session_id = self.active_session_id
+        if old_remote_handle is not None:
+            old_remote_handle.request_close()
+        return session_id
 
     def start_remote(self, mode="pet", rotation=0, mirrored=True, *, ticket=None, on_expire=None):
         if mode not in self.MODES:
@@ -422,13 +499,22 @@ class MultimodalHub:
         with self.display_lock:
             # A PC start may have published its worker while we waited for the display.
             self._check_camera_start(ticket, None)
-            self._prepare_mode_and_takeover(mode, target_source="remote", target_camera=None, target_rotation=rotation, target_mirrored=mirrored)
+            desired_mode = self._validate_vision_mode(
+                mode,
+                target_source="remote",
+                target_camera=None,
+                target_rotation=rotation,
+                target_mirrored=mirrored,
+            )
+            self._request_vision_mode(desired_mode)
             with self._state_lock:
                 # A full stop can invalidate either source while waiting for the board.
                 self._check_camera_start(ticket, None)
                 handle = self._take_remote_mp()
                 self.stop_event.clear()
                 self._begin_session(mode)
+                if desired_mode is not None:
+                    self._record_device_command(True)
                 session_id = f"remote_{self.session_epoch}_{int(time.time())}"
                 self.active_session_id = session_id
                 self.source = "remote"
@@ -861,20 +947,24 @@ class MultimodalHub:
                 with self._state_lock:
                     self._remote_pending_frames = max(0, self._remote_pending_frames - 1)
 
-    def _capture(self):
+    def _capture(self, camera=None, admit=None):
         cap = None
+        published = admit is None
         try:
             import cv2
             import mediapipe as mp
             import sys
 
+            if camera is None:
+                camera = self.camera
             # Use DirectShow on Windows to avoid MSMF capture failures
             if sys.platform == "win32":
-                cap = cv2.VideoCapture(self.camera, cv2.CAP_DSHOW)
+                cap = cv2.VideoCapture(camera, cv2.CAP_DSHOW)
                 if not cap.isOpened():
-                    cap = cv2.VideoCapture(self.camera)
+                    cap.release()
+                    cap = cv2.VideoCapture(camera)
             else:
-                cap = cv2.VideoCapture(self.camera)
+                cap = cv2.VideoCapture(camera)
 
             if not cap.isOpened():
                 raise RuntimeError("Cannot open selected camera")
@@ -883,14 +973,25 @@ class MultimodalHub:
             ) as hands, mp.solutions.face_mesh.FaceMesh(
                 max_num_faces=1, refine_landmarks=True
             ) as face:
+                first_frame = None
+                if admit is not None:
+                    ok, first_frame = cap.read()
+                    if not ok or first_frame is None:
+                        raise RuntimeError("Cannot read first camera frame")
+                    if not admit():
+                        return
+                    published = True
                 while not self.stop_event.is_set():
                     with self._state_lock:
                         if not self.started or self.source != "camera" or self.stop_event.is_set():
                             break
                         meta = ("camera", self.active_session_id, self.session_epoch)
-                    ok, image = cap.read()
-                    if not ok:
-                        raise RuntimeError("Camera stream ended")
+                    if first_frame is not None:
+                        image, first_frame = first_frame, None
+                    else:
+                        ok, image = cap.read()
+                        if not ok:
+                            raise RuntimeError("Camera stream ended")
                     self._process_cv_frame(
                         image,
                         hands,
@@ -904,15 +1005,18 @@ class MultimodalHub:
                     )
                     self.stop_event.wait(0.04)
         except Exception as exc:
+            if not published:
+                raise
             self.error = str(exc)
         finally:
-            if cap:
+            if cap is not None:
                 cap.release()
-            self.started = False
-            self._record_face(None)
-            if hasattr(self, "frame_lock"):
-                with self.frame_lock:
-                    self.latest_jpeg = None
+            if published:
+                self.started = False
+                self._record_face(None)
+                if hasattr(self, "frame_lock"):
+                    with self.frame_lock:
+                        self.latest_jpeg = None
 
     def process(self, observation, now=None, frame_meta=None):
         with self._state_lock:
