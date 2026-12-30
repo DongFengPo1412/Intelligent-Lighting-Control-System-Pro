@@ -937,7 +937,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         cancelPendingCameraRequest("destroyed");
-        if (frontCameraBridge != null) frontCameraBridge.stopForLifecycle();
+        if (frontCameraBridge != null) frontCameraBridge.destroy();
         releaseDeviceInput();
         destroyed=true;
         bridgeTrusted=false;

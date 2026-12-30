@@ -15,6 +15,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Direct hardware front-camera bridge for Android APK.
@@ -27,7 +29,8 @@ public class FrontCameraBridge {
     private Camera mCamera;
     private SurfaceTexture mSurface;
     private volatile boolean mRunning = false;
-    private volatile boolean mUploading = false;
+    private final AtomicBoolean uploading = new AtomicBoolean();
+    private final AtomicReference<HttpURLConnection> activeUpload = new AtomicReference<>();
     private volatile int mRotation = 270; // Default: 270 degrees clockwise for Android front camera upright orientation
     private volatile String mAuthorizedOrigin = null;
     private volatile String mCurrentSessionId = null;
@@ -87,6 +90,7 @@ public class FrontCameraBridge {
     }
 
     public synchronized boolean start(final String uploadUrl, final String mode, final String authorizedOrigin, final String visionToken) {
+        if (uploadExecutor.isShutdown()) return false;
         stop();
         if (authorizedOrigin == null || authorizedOrigin.trim().isEmpty() || uploadUrl == null || uploadUrl.trim().isEmpty()) {
             return false;
@@ -200,14 +204,16 @@ public class FrontCameraBridge {
                     });
 
                     // Upload frame to PC server in background thread (single-slot concurrency guard)
-                    if (!mUploading && finalUploadUrl != null && !finalUploadUrl.isEmpty()) {
-                        mUploading = true;
+                    if (finalUploadUrl != null && !finalUploadUrl.isEmpty()
+                            && uploading.compareAndSet(false, true)) {
                         uploadExecutor.execute(() -> {
                             HttpURLConnection conn = null;
                             try {
                                 if (!mRunning || sessionEpoch.get() != myEpoch) return;
                                 URL u = new URL(finalUploadUrl);
                                 conn = (HttpURLConnection) u.openConnection();
+                                activeUpload.set(conn);
+                                if (!mRunning || sessionEpoch.get() != myEpoch) return;
                                 conn.setInstanceFollowRedirects(false); // Security: prohibit following cross-origin redirects
                                 conn.setRequestMethod("POST");
                                 conn.setDoOutput(true);
@@ -225,10 +231,13 @@ public class FrontCameraBridge {
                                 }
                                 conn.setConnectTimeout(1500);
                                 conn.setReadTimeout(1500);
-                                OutputStream os = conn.getOutputStream();
-                                os.write(finalJpeg);
-                                os.flush();
-                                os.close();
+                                try (OutputStream os = conn.getOutputStream()) {
+                                    // Connection setup may have outlived a stop or camera switch.
+                                    if (!mRunning || sessionEpoch.get() != myEpoch) return;
+                                    os.write(finalJpeg);
+                                    os.flush();
+                                }
+                                if (!mRunning || sessionEpoch.get() != myEpoch) return;
                                 int responseCode = conn.getResponseCode();
                                 if (!mRunning || sessionEpoch.get() != myEpoch) {
                                     return;
@@ -238,12 +247,15 @@ public class FrontCameraBridge {
                                     return;
                                 }
                                 if (responseCode == 200) {
-                                    InputStream is = conn.getInputStream();
                                     ByteArrayOutputStream resp = new ByteArrayOutputStream();
-                                    byte[] buf = new byte[1024];
-                                    int len;
-                                    while ((len = is.read(buf)) != -1) resp.write(buf, 0, len);
-                                    is.close();
+                                    try (InputStream is = conn.getInputStream()) {
+                                        byte[] buf = new byte[1024];
+                                        int len;
+                                        while ((len = is.read(buf)) != -1) {
+                                            if (!mRunning || sessionEpoch.get() != myEpoch) return;
+                                            resp.write(buf, 0, len);
+                                        }
+                                    }
                                     if (!mRunning || sessionEpoch.get() != myEpoch) return;
                                     final String json = resp.toString("UTF-8");
                                     activity.runOnUiThread(() -> {
@@ -258,8 +270,11 @@ public class FrontCameraBridge {
                                     emitStatus(myEpoch, parsedSessionId, "upload_error", uploadErr.getMessage());
                                 }
                             } finally {
-                                if (conn != null) conn.disconnect();
-                                mUploading = false;
+                                try {
+                                    if (conn != null && activeUpload.compareAndSet(conn, null)) conn.disconnect();
+                                } finally {
+                                    uploading.set(false);
+                                }
                             }
                         });
                     }
@@ -287,6 +302,12 @@ public class FrontCameraBridge {
         }
     }
 
+    /** Final activity teardown. Ordinary pause and navigation remain restartable. */
+    public synchronized void destroy() {
+        stopForLifecycle();
+        uploadExecutor.shutdownNow();
+    }
+
     public synchronized void stop(final String sessionId) {
         if (sessionId != null && !sessionId.trim().isEmpty()) {
             if (mCurrentSessionId != null && !mCurrentSessionId.equals(sessionId.trim())) {
@@ -302,6 +323,13 @@ public class FrontCameraBridge {
         mRunning = false;
         mCurrentSessionId = null;
         mVisionToken = "";
+        // Only the worker releases the single slot, even across a quick restart.
+        HttpURLConnection pending = activeUpload.getAndSet(null);
+        if (pending != null) {
+            new Thread(() -> {
+                try { pending.disconnect(); } catch (Exception ignored) {}
+            }, "FrontCameraDisconnect").start();
+        }
         if (mCamera != null) {
             Camera camera = mCamera;
             mCamera = null;
