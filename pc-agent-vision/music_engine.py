@@ -246,6 +246,9 @@ class MusicPlayer:
         self._explicit_stop = False
         self.stop_pending = False
         self.operations = threading.RLock()
+        # Serialize the microphone handoff only. Never hold this across a join
+        # or while waiting for the recognizer to finish a turn.
+        self.capture_lock = threading.RLock()
         # Keep display writes independent of stop/join and frame telemetry.
         # The simulator already serializes commands under its own reentrant lock.
         hub = getattr(controller, "_vision_hub", None)
@@ -302,34 +305,35 @@ class MusicPlayer:
         # until a replacement thread actually exists.
         worker = threading.Thread(target=play_when_ready, daemon=True)
         try:
-            if listener and listener.is_listening:
-                if hasattr(listener, "prepare_music"):
-                    listener.prepare_music()
-                if not listener.is_paused:
-                    resume_listener = listener
-                    listener.pause()
-            worker.start()
-            # No display change until a worker exists. A rejected command
-            # releases the waiting worker without publishing or sending PCM.
-            with self.display_lock:
-                # A queue transition needs no mode write. Another client or a
-                # lost ACK can leave our local ownership token out of date.
-                # Carry it only for the board-checked restore at queue end.
-                if not automatic and not self.controller.set_mode(30 if fluid else 15):
-                    raise ConnectionError("Board rejected music mode")
-                owns_display = not automatic or self.display_owner is self.cancel
-                self.display_owner = cancel if owns_display else None
-                self.thread = worker
-                self._full_pcm = pcm
-                self.cancel = cancel
-                self._explicit_stop = self.paused = False
-                self.error = None
-                self.features = {}
-                self.duration = duration
-                self._start_offset = self._position = start_offset
-                self.analysis_stats = dict(frames=0, skipped_frames=0, max_dispatch_lag_ms=0)
-                self.visual_fluid = fluid
-                self.running = True
+            with self.capture_lock:
+                if listener and listener.is_listening:
+                    if hasattr(listener, "prepare_music"):
+                        listener.prepare_music()
+                    if not listener.is_paused:
+                        resume_listener = listener
+                        listener.pause()
+                worker.start()
+                # No display change until a worker exists. A rejected command
+                # releases the waiting worker without publishing or sending PCM.
+                with self.display_lock:
+                    # A queue transition needs no mode write. Another client or a
+                    # lost ACK can leave our local ownership token out of date.
+                    # Carry it only for the board-checked restore at queue end.
+                    if not automatic and not self.controller.set_mode(30 if fluid else 15):
+                        raise ConnectionError("Board rejected music mode")
+                    owns_display = not automatic or self.display_owner is self.cancel
+                    self.display_owner = cancel if owns_display else None
+                    self.thread = worker
+                    self._full_pcm = pcm
+                    self.cancel = cancel
+                    self._explicit_stop = self.paused = False
+                    self.error = None
+                    self.features = {}
+                    self.duration = duration
+                    self._start_offset = self._position = start_offset
+                    self.analysis_stats = dict(frames=0, skipped_frames=0, max_dispatch_lag_ms=0)
+                    self.visual_fluid = fluid
+                    self.running = True
         except Exception:
             ready.set()
             if worker.is_alive():
@@ -557,10 +561,12 @@ class MusicPlayer:
                 self.paused = False
             quiet["audio_time"] = self._position
             self.features = quiet
-            self.running = False
-            self.controller._music_wake_active = False
-            listener = getattr(self.controller, "_voice_listener", None)
-            if listener and getattr(listener, "_music_suspended", False):
+            with self.capture_lock:
+                self.running = False
+                self.controller._music_wake_active = False
+                listener = getattr(self.controller, "_voice_listener", None)
+                suspended = listener and getattr(listener, "_music_suspended", False)
+            if suspended:
                 listener.finish_music()
             elif resume_listener and resume_listener.is_listening:
                 resume_listener.resume()

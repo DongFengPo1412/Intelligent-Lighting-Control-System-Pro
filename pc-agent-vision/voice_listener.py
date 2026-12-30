@@ -10,6 +10,7 @@ import re
 import time
 import queue
 import threading
+from contextlib import nullcontext
 import collections
 import json
 import wave
@@ -30,6 +31,10 @@ from conversation_session import ConversationSession
 if not os.environ.get("HTTP_PROXY") and not os.environ.get("http_proxy"):
     os.environ["HTTP_PROXY"] = "http://127.0.0.1:7890"
     os.environ["HTTPS_PROXY"] = "http://127.0.0.1:7890"
+
+class _AcknowledgedWake(bytes):
+    """Only this queued utterance already received the duplex greeting."""
+
 
 class VoiceListener:
     INCOMPLETE_PREFIXES = {"我想看", "想看", "要看", "我要看", "帮我开", "帮我换", "换成", "改成", "把灯", "切换到", "显示", "展示"}
@@ -366,6 +371,13 @@ class VoiceListener:
             self._update_board_led('active')
             print('[语音状态] listening: 唤醒应答结束，等待下一句话')
 
+    def _interrupt_enabled(self):
+        # General speech interruption must never override the music opt-out.
+        music = getattr(self.controller, '_music_player', None)
+        if getattr(music, 'running', False) or getattr(self, '_music_suspended', False):
+            return self._music_monitor
+        return self.duplex or self._music_monitor
+
     def _on_board_pcm(self, pcm_bytes: bytes):
         """来自 ESP32-S3 板载 INMP441 麦克风的原始 16kHz PCM 帧回调"""
         if not self.is_listening or getattr(self, '_starting_capture', False):
@@ -384,7 +396,7 @@ class VoiceListener:
                 and getattr(audio, 'playback_active', False)):
             pcm_bytes=self.controller.echo_canceller.process(pcm_bytes)
         if self.is_paused:
-            if (self.duplex or getattr(self, '_music_monitor', False)) and not getattr(self, '_wake_ack_active', False):
+            if self._interrupt_enabled() and not getattr(self, '_wake_ack_active', False):
                 self._barge_audio.extend(pcm_bytes)
                 self._barge_audio=self._barge_audio[-64000:]
                 if len(self._barge_audio)>=16000 and time.monotonic()-self._barge_last>.3 and not(self._barge_thread and self._barge_thread.is_alive()):
@@ -433,18 +445,24 @@ class VoiceListener:
         """恢复收音 (播报完毕后重新开启麦克风监听)"""
         if not self.is_listening:
             return
-        music = getattr(self.controller, '_music_player', None)
-        if music and music.running:
-            self._music_suspended = True
-            self.is_paused = True
-            self.is_awake = False
-            self._music_monitor = self.music_wake_ready
-            self.controller.enable_mic(self._music_monitor)
-            return
         generation = self._session_generation
-        time.sleep(0.25) # 等待房间声学混响自然衰减
-        if not self.is_listening or self._stop_event.is_set() or generation != self._session_generation:
-            return
+        player = getattr(self.controller, '_music_player', None)
+        if not (player and player.running):
+            time.sleep(0.25)  # Let room echo decay without blocking music startup.
+        player = getattr(self.controller, '_music_player', None)
+        with getattr(player, 'capture_lock', nullcontext()):
+            if not self.is_listening or self._stop_event.is_set() or generation != self._session_generation:
+                return
+            if player and player.running:
+                self._music_suspended = True
+                self.is_paused = True
+                self.is_awake = False
+                self._music_monitor = self.music_wake_ready
+                self.controller.enable_mic(self._music_monitor)
+                return
+            self._resume_capture()
+
+    def _resume_capture(self):
         echo = getattr(self.controller, 'echo_canceller', None)
         if echo is not None and hasattr(echo, 'reset'):
             echo.reset()
@@ -742,7 +760,10 @@ class VoiceListener:
                         acoustic_keyword = detector.detect(pcm_bytes) if detector else ''
                         text = self._normalize_acoustic_name(text, acoustic_keyword)
                     is_wake, stripped_cmd = self._check_wake_word(text)
-                    if is_wake:
+                    if is_wake and isinstance(pcm_bytes, _AcknowledgedWake):
+                        if not stripped_cmd.strip('，,。！？!? '):
+                            return
+                    elif is_wake:
                         if not stripped_cmd.strip('，,。！？!? '):
                             detector = getattr(self, 'wake_detector', None)
                             if not acoustic_keyword and detector is not None:
@@ -797,11 +818,14 @@ class VoiceListener:
     def _start_command_turn(self, text):
         """A command attached to a wake word has the same lifetime as a follow-up."""
         if not getattr(self.callback, 'is_async_turn', False):
+            turn = self._active_turn_id
             self.pause()
             try:
                 self._dispatch_command(text)
             finally:
-                self._finish_turn(text)
+                # An interrupt can reopen capture while the callback is blocked.
+                if turn == self._active_turn_id:
+                    self._finish_turn(text)
             return
         # A Web turn can arrive while the hardware pause is still in progress.
         self._active_turn_id += 1
@@ -836,7 +860,7 @@ class VoiceListener:
         # The experimental duplex path keeps the same two-stage wake gate.
         if (not self.is_listening or self._stop_event.is_set() or not self.is_paused
                 or getattr(self, '_wake_ack_active', False)
-                or not (self.duplex or getattr(self, '_music_monitor', False))
+                or not self._interrupt_enabled()
                 or self.wake_detector is None):return
         if not self._work_lock.acquire(blocking=False):return
         try:
@@ -864,7 +888,9 @@ class VoiceListener:
             except Exception:return
             if (not confirmed or keyword not in text or not self.is_paused
                     or not self.is_listening or self._stop_event.is_set()):return
-            if music is not getattr(self.controller, '_music_player', None):
+            if (not self._interrupt_enabled()
+                    or music is not getattr(self.controller, '_music_player', None)
+                    or attempt is not getattr(music, 'cancel', None)):
                 return
             was_music = bool(getattr(self, '_music_monitor', False)
                              or getattr(self, '_music_suspended', False)
@@ -880,11 +906,12 @@ class VoiceListener:
                     return
             match = re.search(r'牧濑红莉栖|克里斯蒂娜|红莉栖|克里斯|助手', text)
             matched_keyword = match.group() if match else keyword
-            self._barge_keyword = matched_keyword
-            self._barge_woke=True
-            # Retain an acoustically AND text-confirmed attached command, as in
-            # the existing music wake path. Standalone wake opens a new turn.
-            self._barge_pending=pcm if len(command)>=2 else None
+            pending = pcm if len(command) >= 2 else None
+            # Only the music worker defers acknowledgement until stream drain.
+            if was_music:
+                self._barge_keyword = matched_keyword
+                self._barge_woke = True
+                self._barge_pending = pending
             self._active_turn_id += 1
             self._turn_in_flight = False
             cancel = getattr(self, 'turn_cancelled', None)
@@ -906,8 +933,8 @@ class VoiceListener:
             if self.duplex and not was_music:
                 self.is_awake = True
                 self._acknowledge_wake(matched_keyword)
-                if self._barge_pending:
-                    try:self._utterance_queue.put_nowait(self._barge_pending)
+                if pending and self.is_listening and not self.is_paused:
+                    try:self._utterance_queue.put_nowait(_AcknowledgedWake(pending))
                     except queue.Full:pass
 
     def _barge_failed(self, reason):
@@ -920,13 +947,6 @@ class VoiceListener:
         self._update_board_led('listening')
 
     def _finish_turn(self, text, *, resume_capture=True):
-        if getattr(self, '_barge_woke', False) and self.duplex:
-            # The wake worker already acknowledged and reopened capture. An old
-            # turn must not flush the newly captured question or close its session.
-            self._barge_woke = False
-            self._barge_pending = None
-            print('[语音状态] cancelled: 旧轮次收尾，保留新监听缓冲')
-            return
         ctrl_ended = (getattr(self.controller, '_last_turn_should_end', False) is True)
         if hasattr(self.controller, '_last_turn_should_end'):
             try:
@@ -934,18 +954,12 @@ class VoiceListener:
             except Exception:
                 pass
         self.is_awake = self.session.after_reply() and not self.session.should_end(text) and not ctrl_ended
-        if getattr(self,'_barge_woke',False):self.is_awake=True
-        pending=getattr(self,'_barge_pending',None)
-        self._barge_pending=None;self._barge_woke=False
         self.last_awake_time = time.time()
         self._pending_prefix = ''
         if not resume_capture:
             # The shared coordinator releases the microphone after the final owner.
             return
         self.resume()
-        if pending:
-            try:self._utterance_queue.put_nowait(pending)
-            except queue.Full:pass
         self._update_board_led('active' if self.is_awake else 'listening')
         print('[语音状态] ' + ('listening: 回答结束，继续收音' if self.is_awake else 'standby: 会话结束，等待唤醒'))
 

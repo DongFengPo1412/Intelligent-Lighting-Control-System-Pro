@@ -180,6 +180,81 @@ class ListenerLifecycleTests(unittest.TestCase):
         finally:
             memory.close()
 
+    def test_music_started_during_resume_delay_owns_capture(self):
+        for monitor in (False, True):
+            listener = self._create_isolated_listener()
+            del listener.resume
+            listener.is_listening = listener.is_paused = True
+            listener.music_wake_ready = monitor
+            player = types.SimpleNamespace(running=False, capture_lock=threading.RLock())
+            listener.controller._music_player = player
+            mic = []
+            listener.controller.enable_mic = mic.append
+            with patch('voice_listener.time.sleep', lambda _: setattr(player, 'running', True)):
+                listener.resume()
+            listener._on_board_pcm(bytes(960))
+            self.assertEqual(mic, [monitor])
+            self.assertTrue(listener.is_paused and listener._music_suspended)
+            self.assertEqual(listener._music_monitor, monitor)
+            self.assertTrue(listener._pcm_queue.empty())
+            player.running = False
+            with patch('voice_listener.time.sleep'):
+                listener.finish_music()
+            self.assertFalse(listener.is_paused)
+            self.assertEqual(mic, [monitor, True])
+
+    def test_duplex_cannot_override_disabled_music_wake(self):
+        listener = self._create_isolated_listener()
+        listener.duplex = listener.is_listening = listener.is_paused = True
+        listener.controller._music_player = types.SimpleNamespace(running=True)
+        probes = []
+        listener._probe_wake = lambda *args, **kwargs: probes.append(1)
+        listener._on_board_pcm(bytes(960))
+        listener._check_barge(bytes(32000))
+        self.assertEqual(listener._barge_audio, b'')
+        self.assertEqual(probes, [])
+        listener._music_monitor = True
+        listener._check_barge(bytes(32000))
+        self.assertEqual(probes, [1])
+
+    def test_duplex_interrupt_acknowledges_once_and_retires_only_the_old_turn(self):
+        for attached in (True, False):
+            for command, awake in [('结束对话', False), ('不要结束对话', True)]:
+                with self.subTest(attached=attached, command=command):
+                    listener = self._create_isolated_listener()
+                    listener.session = ConversationSession(continuous=True)
+                    listener.is_listening = listener.is_paused = listener.duplex = True
+                    listener._turn_in_flight = True
+                    listener._active_turn_id = 4
+                    listener.controller.playback_cancel = threading.Event()
+                    listener.controller.send_json = lambda payload: True
+                    listener.wake_detector.detect = lambda pcm: '助手'
+                    text = '助手，' + command if attached else '助手'
+                    listener.whisper_model.transcribe = lambda *a, **k: (
+                        [types.SimpleNamespace(text=text)], object())
+                    calls, greetings = [], []
+                    def callback(message, turn_id):
+                        calls.append((message, turn_id))
+                    callback.is_async_turn = True
+                    listener.callback = callback
+                    def acknowledge(keyword):
+                        listener.is_paused = False
+                        greetings.append(keyword)
+                    listener._acknowledge_wake = acknowledge
+                    listener._check_barge(bytes(32000))
+                    listener.finish_turn(4, "old turn")
+                    if attached:
+                        pcm = listener._utterance_queue.get_nowait()
+                    else:
+                        text = command
+                        pcm = bytes(32000)
+                    listener._process_utterance(pcm)
+                    self.assertEqual(calls, [(command, 6)])
+                    self.assertEqual(greetings, ['助手'])
+                    listener.finish_turn(6, command, resume_capture=False)
+                    self.assertEqual(listener.is_awake, awake)
+                    self.assertTrue(listener._utterance_queue.empty())
+
     def test_wake_interrupts_blocked_callback_and_preserves_fresh_question(self):
         listener = self._create_isolated_listener()
         listener.is_listening = listener.is_awake = listener.duplex = True
