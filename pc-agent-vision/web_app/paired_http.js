@@ -39,7 +39,13 @@
           reply=await exchange(path,{...options,headers:headers(options,token())},abort.signal);
         }
         const body=await reply.json();
-        if(!reply.ok || body.status==="error")throw Error(body.error||body.message||`请求失败 (${reply.status})`);
+        if (!reply.ok || body.status==="error") {
+          const error = Error(body.error || body.message || ("请求失败 (" + reply.status + ")"));
+          // Distinguish a parsed refusal from an ambiguous timeout or broken reply.
+          error.rejected = (reply.ok && body.status === "error") ||
+            ([400, 401, 403, 409, 503].includes(reply.status) && !!body.error);
+          throw error;
+        }
         return body;
       } catch(error) {
         if(error.name==="AbortError" || error instanceof TypeError) {

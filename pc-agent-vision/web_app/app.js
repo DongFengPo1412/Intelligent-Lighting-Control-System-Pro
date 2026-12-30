@@ -268,8 +268,7 @@
         // status from the same round is not permission to resume input.
         arcadeTransport.detach();
         clearInterval(arcadeHeartbeatTimer);
-        resetArcadeButtons.forEach(reset => reset());
-        pressedKeyboardKeys.clear();
+        clearArcadeInputSources();
         if (state.arcadeActive) updateArcadeBlockedBadge("detached");
       }
       if (s) {
@@ -1491,9 +1490,10 @@
       4: "通关胜利",
     };
     const stCode = Number(status.state !== undefined ? status.state : 0);
+    const stateLabel = status.state_name || stateLabels[stCode] || "待机";
     const tag = $("marioStateTag");
     if (tag) {
-      tag.textContent = status.state_name || stateLabels[stCode] || "待机";
+      tag.textContent = stateLabel;
       tag.classList.remove("state-code-0", "state-code-1", "state-code-2", "state-code-3", "state-code-4");
       tag.classList.add(`state-code-${[0, 1, 2, 3, 4].includes(stCode) ? stCode : 0}`);
       tag.style.backgroundColor = "";
@@ -1542,7 +1542,7 @@
       $("fsGameTitle").textContent = ARCADE_TITLE_MAP[status.game_id || state.arcadeGid] || `街机 #${status.game_id || state.arcadeGid || 1}`;
     }
     if ($("fsStateStat")) {
-      $("fsStateStat").textContent = stCode === 2 ? "⏸ 暂停" : (stCode === 1 ? "🟢 游玩中" : "待机");
+      $("fsStateStat").textContent = stateLabel;
     }
     if ($("fsScoreStat")) {
       $("fsScoreStat").textContent = `得分: ${String(status.score || 0).padStart(5, "0")}`;
@@ -1571,8 +1571,7 @@
 
   function detachGamepad() {
     arcadeTransport.detach();
-    pressedKeyboardKeys.clear();
-    resetArcadeButtons.forEach(reset => reset());
+    clearArcadeInputSources();
     clearInterval(arcadeHeartbeatTimer);
     arcadeBinding = null;
     state.arcadeActive = false;
@@ -1684,7 +1683,7 @@
     } : null;
     const gameTitle = ARCADE_TITLE_MAP[gid] || `街机游戏 #${gid}`;
     ++arcadeSelection;
-    pressedKeyboardKeys.clear();
+    clearArcadeInputSources();
     state.arcadeActive = true;
     state.arcadeSimulated = !!res.simulated;
     state.arcadeGid = gid;
@@ -1799,10 +1798,43 @@
 
   // 手机触屏手柄按键绑定
   const resetArcadeButtons = [];
-  const pressedKeyboardKeys = new Set();
-  function releaseArcadeControls() {
-    pressedKeyboardKeys.clear();
+  const arcadeKeySources = new Map();
+  const keyboardSourceToKey = new Map();
+  let arcadeInputSeq = 0;
+
+  function getKeyboardSourceId(e) {
+    if (e?.code) return `code:${e.code}`;
+    const raw = typeof e?.key === "string" && e.key.length === 1 ? e.key.toLowerCase() : e?.key;
+    return `key:${raw}`;
+  }
+
+  function pressArcadeKeySource(keyName, sourceId) {
+    let sources = arcadeKeySources.get(keyName);
+    if (!sources) {
+      sources = new Set();
+      arcadeKeySources.set(keyName, sources);
+    }
+    const wasEmpty = sources.size === 0;
+    sources.add(sourceId);
+    return wasEmpty;
+  }
+
+  function releaseArcadeKeySource(keyName, sourceId, shouldNotify = true) {
+    const sources = arcadeKeySources.get(keyName);
+    if (!sources || !sources.delete(sourceId)) return false;
+    if (sources.size > 0) return false;
+    arcadeKeySources.delete(keyName);
+    return shouldNotify;
+  }
+
+  function clearArcadeInputSources() {
+    arcadeKeySources.clear();
+    keyboardSourceToKey.clear();
     resetArcadeButtons.forEach(reset => reset());
+  }
+
+  function releaseArcadeControls() {
+    clearArcadeInputSources();
     clearInterval(arcadeHeartbeatTimer);
     // A single transition can produce blur, visibilitychange and pagehide.
     if (arcadeTransport.suspending || arcadeTransport.blockReason === "paused") return Promise.resolve();
@@ -1826,7 +1858,13 @@
   function bindArcadeTouchKey(btn, keyName) {
     if (!btn) return;
     const pointers = new Set();
-    resetArcadeButtons.push(() => { pointers.clear(); btn.classList.remove("pressed", "active"); });
+    const sourceId = Symbol(`touch:${keyName}`);
+    let pressToken = 0;
+    resetArcadeButtons.push(() => {
+      pointers.clear();
+      ++pressToken;
+      btn.classList.remove("pressed", "active");
+    });
     btn.style.touchAction = "none";
     btn.addEventListener("pointerdown", e => {
       e.preventDefault();
@@ -1838,14 +1876,22 @@
       if (pointers.size !== 1) return;
       btn.classList.add("pressed", "active");
       if (navigator.vibrate) navigator.vibrate(10);
+      const token = ++pressToken;
+      if (!pressArcadeKeySource(keyName, sourceId)) return;
       api("/api/arcade", { action: "key", key: keyName, down: true }).catch(error => {
-        pointers.clear(); btn.classList.remove("pressed", "active"); notice(error.message);
+        if (pressToken !== token) return;
+        pointers.clear();
+        btn.classList.remove("pressed", "active");
+        releaseArcadeKeySource(keyName, sourceId, false);
+        notice(error.message);
       });
     });
     const release = e => {
       e.preventDefault();
       if (!pointers.delete(e.pointerId) || pointers.size) return;
+      ++pressToken;
       btn.classList.remove("pressed", "active");
+      if (!releaseArcadeKeySource(keyName, sourceId, true)) return;
       api("/api/arcade", { action: "key", key: keyName, down: false }).catch(error => notice(error.message));
     };
     btn.addEventListener("pointerup", release);
@@ -1895,7 +1941,7 @@
     $("pongAiToggleBtn").onclick = async (e) => {
       e.preventDefault();
       try {
-        resetArcadeButtons.forEach(reset => reset());
+        clearArcadeInputSources();
         const reply = await api("/api/arcade", { action: "players", count: state.pongPlayers === 2 ? 1 : 2 });
         updateArcadeHud(reply.game_status, reply.source);
         notice(state.pongPlayers === 2 ? "已选择本地双人：P1 ↑/↓，P2 A/B" : "已选择单人 AI");
@@ -1962,7 +2008,7 @@
       if (navigator.vibrate) try { navigator.vibrate(12); } catch (_) { }
       if (arcadeHeartbeatTimer) clearInterval(arcadeHeartbeatTimer);
       try { await api("/api/arcade", { action: "stop" }); }
-      catch (error) { resetArcadeButtons.forEach(reset => reset()); notice("本地按键已清除，设备退出未确认，请检查连接后重试。" + error.message); return; }
+      catch (error) { clearArcadeInputSources(); notice("本地按键已清除，设备退出未确认，请检查连接后重试。" + error.message); return; }
       finally { state.arcadeStopping = false; }
       detachGamepad();
       notice("已安全退出街机系统");
@@ -2128,19 +2174,29 @@
           if (k === "start") startArcadeHeartbeat();
         }).catch(() => { });
       } else {
-        pressedKeyboardKeys.add(k);
-        api("/api/arcade", { action: "key", key: k, down: true }).catch(() => { });
+        const sourceId = getKeyboardSourceId(e);
+        if (keyboardSourceToKey.has(sourceId)) return;
+        const token = ++arcadeInputSeq;
+        keyboardSourceToKey.set(sourceId, { key: k, token });
+        if (!pressArcadeKeySource(k, sourceId)) return;
+        api("/api/arcade", { action: "key", key: k, down: true }).catch(() => {
+          if (keyboardSourceToKey.get(sourceId)?.token === token) {
+            keyboardSourceToKey.delete(sourceId);
+            releaseArcadeKeySource(k, sourceId, false);
+          }
+        });
       }
     }
   });
 
   window.addEventListener("keyup", (e) => {
     if (!state.arcadeActive || state.page !== "interaction") return;
-    const k = getArcadeKeyboardKey(e.key, false);
-    if (!k) return;
-    const wasPressed = pressedKeyboardKeys.delete(k);
-    if (!wasPressed) return;
-    api("/api/arcade", { action: "key", key: k, down: false }).catch(() => { });
+    const sourceId = getKeyboardSourceId(e);
+    const entry = keyboardSourceToKey.get(sourceId);
+    if (!entry) return;
+    keyboardSourceToKey.delete(sourceId);
+    if (!releaseArcadeKeySource(entry.key, sourceId, true)) return;
+    api("/api/arcade", { action: "key", key: entry.key, down: false }).catch(() => { });
   });
 
   // Disposable 4 Hz preview: prioritize commands over full-frame telemetry.
@@ -2167,7 +2223,7 @@
           // A repeated PLAYING frame must not undo a blur/pause or a failed input.
           if (!sameSelection(game) && (!arcadeBinding || game.selection > arcadeBinding.selection)) {
             arcadeTransport.adoptSelection();
-            resetArcadeButtons.forEach(reset => reset());
+            clearArcadeInputSources();
             arcadeSettingsDirty = false;
             showArcadeGame(gid, { ...res, game_status: game });
           }
@@ -2210,7 +2266,7 @@
       sessionStorage.removeItem(pcKey);
     }
   } catch (_) { /* Storage may be disabled. */ }
-  function rememberPc(order, active) {
+  function rememberPc(order, active, confirmed = false) {
     if (!pcIntent) {
       const bytes = new Uint8Array(16);
       window.crypto.getRandomValues(bytes);
@@ -2218,6 +2274,7 @@
     }
     pcIntent.order = order;
     pcIntent.active = active;
+    pcIntent.confirmed = Boolean(active && confirmed);
     try { sessionStorage.setItem(pcKey, JSON.stringify(pcIntent)); } catch (_) {}
     return { pc_page: pcIntent.page, pc_order: order };
   }
@@ -2227,6 +2284,8 @@
   let pendingPhoneStop = null;
   // Only a successful start on this page can supply a PC stop target.
   let pagePcSessionId = null;
+  let pcIntentUncertain = Boolean(pcIntent?.active);
+  const pendingPcStarts = new Set();
   // UI selections may be rejected before they create a replacement session.
   let confirmedStart = 0;
   let rejectedMode = 0;
@@ -2399,7 +2458,7 @@
     // A nonempty target also keeps an older server from treating cancellation
     // of a pending start as a global stop. Late cleanup always uses the exact ID.
     const command = { enabled: false, source: "camera", session_id: sessionId || "pending" };
-    if (order && pcIntent?.active) Object.assign(command, rememberPc(order, true));
+    if (order && pcIntent?.active) Object.assign(command, rememberPc(order, true, Boolean(sessionId || pcIntent?.confirmed)));
     try {
       return await api("/api/pro/vision", command);
     } catch (err) {
@@ -2407,18 +2466,42 @@
     }
   }
 
+  function clearRejectedPcIntent(operation) {
+    if (pcIntent?.active && !pagePcSessionId && !pcIntentUncertain &&
+        pendingPcStarts.size === 0 && operation >= lastVisionStop) {
+      rememberPc(Math.max(visionOperation, operation), false, false);
+    }
+  }
+
   async function requestPcStart(mode, operation, switching = false) {
-    const res = await api("/api/pro/vision", {
-      enabled: true, source: "camera", mode, camera: Number($("camera").value),
-      ...rememberPc(operation, true),
-      ...(switching ? { pc_switch: true } : {}),
-    });
+    rememberPc(operation, true, Boolean(pagePcSessionId || pcIntent?.confirmed));
+    pendingPcStarts.add(operation);
+    let res;
+    try {
+      res = await api("/api/pro/vision", {
+        enabled: true, source: "camera", mode, camera: Number($("camera").value),
+        pc_page: pcIntent.page, pc_order: operation,
+        ...(switching ? { pc_switch: true } : {}),
+      });
+    } catch (err) {
+      pendingPcStarts.delete(operation);
+      const rejected = nativeMode || err?.rejected === true;
+      if (rejected) {
+        clearRejectedPcIntent(operation);
+      } else if (operation >= lastVisionStop) {
+        pcIntentUncertain = true;
+      }
+      throw err;
+    }
+    pendingPcStarts.delete(operation);
     if (res?.running === true && res.source === "camera" && res.session_id && !res.error) {
       if (operation > lastVisionStop && operation > confirmedStart) {
         // Track only this page's successful starts, even if a later selection
         // is still being checked. Polling alone never grants stop ownership.
         confirmedStart = operation;
         pagePcSessionId = res.session_id;
+        pcIntentUncertain = false;
+        rememberPc(Math.max(operation, pcIntent.order), true, true);
         activeVisionSource = "camera";
         activeVisionMode = mode;
         activeVisionToken = res.vision_token || "";
@@ -2434,6 +2517,8 @@
         if (update) {
           confirmedStart = operation;
           pagePcSessionId = res.session_id;
+          pcIntentUncertain = false;
+          rememberPc(visionOperation, true, true);
         }
         const result = await requestPcStop(res.session_id);
         if (update && visionOperation === lastVisionStop && pagePcSessionId === res.session_id) {
@@ -2443,6 +2528,10 @@
           showVisionStopResult(result);
         }
       }
+    } else if (res?.running === false || res?.error) {
+      clearRejectedPcIntent(operation);
+    } else if (operation >= lastVisionStop) {
+      pcIntentUncertain = true;
     }
     return res;
   }
@@ -2537,7 +2626,8 @@
     currentVisionSessionId = sessionId;
     confirmedStart = operation;
     pagePcSessionId = null;
-    if (pcIntent) rememberPc(operation, false);
+    pcIntentUncertain = false;
+    if (pcIntent) rememberPc(operation, false, false);
     activeVisionSource = "remote";
     activeVisionMode = mode;
     activeVisionToken = vRes.vision_token || "";
@@ -2888,7 +2978,7 @@ bind("visionStart", async () => {
     const res = await requestPcStart(selectedMode, operation);
     if (operation !== visionOperation) return;
     if (!res || res.error || res.running !== true || res.source !== "camera" || !res.session_id) {
-      if (!currentVisionSessionId) activeVisionSource = null;
+      if (!currentVisionSessionId && !pagePcSessionId) activeVisionSource = null;
       notice("摄像头启动提示: " + (res?.error || "电脑摄像头会话未确认"));
     } else {
       notice("已开启电脑摄像头互动");
@@ -2951,6 +3041,7 @@ bind("visionStop", async () => {
   // A pending phone request is not a handoff. Stop the confirmed PC session first.
   const pcTarget = pagePcSessionId;
   const isPhone = currentVisionSessionId || (!pcTarget && !pcIntent?.active && pendingPhoneStart);
+  const wasPcConfirmed = Boolean(pcTarget || pcIntent?.confirmed);
   const res = isPhone ? await stopPhoneCamera() : await requestPcStop(pcTarget, operation);
   // A late PC start can already have triggered a more recent, scoped stop.
   if (operation !== visionOperation || (!isPhone && pcTarget !== pagePcSessionId)) return;
@@ -2958,10 +3049,10 @@ bind("visionStop", async () => {
   cancelCalibration();
   lastPro = 0;
 
-  showVisionStopResult(res);
+  showVisionStopResult(res, !isPhone && !wasPcConfirmed);
 });
 
-function showVisionStopResult(res) {
+function showVisionStopResult(res, pcPendingCancel = false) {
   if (res?.cancelled) {
     // No phone session was assigned. Do not report a server-side stop.
     if (!pagePcSessionId && !state.vision?.running) $("visionBadge").textContent = "未启用";
@@ -2970,13 +3061,14 @@ function showVisionStopResult(res) {
   }
   if (stopped(res)) {
     pagePcSessionId = null;
-    if (pcIntent) rememberPc(visionOperation, false);
+    pcIntentUncertain = false;
+    if (pcIntent) rememberPc(visionOperation, false, false);
     activeVisionToken = "";
     activeVisionSource = null;
     state.vision = res;
     $("visionBadge").textContent = "未启用";
     $("visionSummary").textContent = "摄像头未启用";
-    notice("摄像头已停止");
+    notice(pcPendingCancel ? "已取消电脑摄像头启动请求" : "摄像头已停止");
   } else {
     const running = res?.running === true && !res.error;
     notice(running ? "停止未确认，服务端仍在运行" : "停止未确认");

@@ -586,6 +586,7 @@ class ArcadeSession:
 
         if not self.simulated_mode:
             if not self.is_hardware_available():
+                self.keys_down = self.keys_pressed = 0
                 return {"status": "error", "error": "device_offline", "message": "ESP32 硬件灯板未连接或网络离线", "simulated": False}
             cmd = {
                 "cmd": "arcade",
@@ -599,6 +600,7 @@ class ArcadeSession:
             if res.get("status") == "ok":
                 self._update_status_from_hardware(res.get("arcade", {}))
                 return {"status": "ok", "source": "esp32_hardware", "simulated": False, "game_status": self.status}
+            self.keys_down = 0
             return {"status": "error", "error": res.get("error", "send_failed"), "simulated": False}
 
         # 模拟模式按键

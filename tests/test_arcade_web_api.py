@@ -106,6 +106,22 @@ class MockOfflineController:
 
 
 class TestArcadeWebApi(unittest.TestCase):
+    def test_legacy_key_failure_clears_held_and_edge_bits(self):
+        for offline in (True, False):
+            for key, mask in [('a', 16), ('right', 2)]:
+                board = MockOnlineEsp32Controller()
+                session = ArcadeSession(board)
+                session.select_game(1)
+                session.start()
+                board.control_connected = not offline
+                with patch.object(board, 'command_result', return_value={'status': 'error'}):
+                    self.assertEqual(session.key('right', True)['status'], 'error')
+                self.assertEqual((session.keys_down, session.keys_pressed), (0, 0))
+                board.control_connected = True
+                self.assertEqual(session.key(key, True)['status'], 'ok')
+                event = board.sent_payloads[-1]
+                self.assertEqual((event['down'], event['pressed']), (mask, mask))
+
     def test_hardware_selection_stops_incompatible_vision_after_manual_hold(self):
         from multimodal_hub import MultimodalHub
 

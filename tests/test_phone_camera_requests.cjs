@@ -1216,7 +1216,180 @@ async function runTests() {
     assert.strictEqual(eventsSent[2].mode,'fingertip');
     await events['visionStop:click']();
   }
-  console.log("ALL 32 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
+  console.log("Test 33: PC camera explicit rejection clears intent and distinguishes not-started, cancelled and stopped...");
+  {
+    // 33a. Never started -> Stop sends nothing and does not claim stopped.
+    const idleEnv = gameEnvironment(null, { cameraSource: 'pc' });
+    await idleEnv.eventListeners['visionStop:click']();
+    assert.strictEqual(idleEnv.visionCalls().length, 0);
+    assert.strictEqual(idleEnv.elements.toast.textContent, '本页没有待停止的视觉会话');
+
+    // 33b. Explicit HTTP rejection, HTTP 200 error & status:error NACK -> intent cleared before and after reload.
+    for (const rejectMode of ['http400', 'http200error', 'http200statusError']) {
+      const storage = new Map();
+      const sessionStorage = {
+        getItem: k => storage.get(k),
+        setItem: (k, v) => storage.set(k, v),
+        removeItem: k => storage.delete(k),
+      };
+      const env = gameEnvironment(null, {
+        cameraSource: 'pc',
+        sessionStorage,
+        fetchHook: async (url, opts, body) => {
+          if (url !== '/api/pro/vision') return;
+          if (body.enabled) {
+            if (rejectMode === 'http400') return { ok: false, status: 400, json: async () => ({ error: 'camera busy' }) };
+            if (rejectMode === 'http200statusError') return ok({ status: 'error', running: false, error: 'camera busy' });
+            return ok({ running: false, error: 'camera busy' });
+          }
+        },
+      });
+      await env.eventListeners['visionStart:click']();
+      assert.strictEqual(JSON.parse(storage.get('kurisu.pc.intent')).active, false, rejectMode);
+      await env.eventListeners['visionStop:click']();
+      assert.strictEqual(env.visionCalls().length, 1, rejectMode);
+      assert.strictEqual(env.elements.toast.textContent, '本页没有待停止的视觉会话', rejectMode);
+
+      const reload = gameEnvironment(null, { cameraSource: 'pc', sessionStorage, navigation: 'reload' });
+      await reload.eventListeners['visionStop:click']();
+      assert.strictEqual(reload.visionCalls().length, 0, rejectMode + ' reload');
+      assert.strictEqual(reload.elements.toast.textContent, '本页没有待停止的视觉会话', rejectMode + ' reload');
+    }
+
+    // 33c. Network timeout / unreadable reply preserves targeted pending cancellation and distinguishes cancelled vs another-page running.
+    for (const [failKind, otherRunning] of [
+      ['timeout', false],
+      ['timeout', true],
+      ['network', false],
+      ['truncated200', false],
+    ]) {
+      const storage = new Map();
+      const sessionStorage = {
+        getItem: k => storage.get(k),
+        setItem: (k, v) => storage.set(k, v),
+        removeItem: k => storage.delete(k),
+      };
+      const timeoutErr = Error('timed out');
+      timeoutErr.name = 'AbortError';
+      const env = gameEnvironment(null, {
+        cameraSource: 'pc',
+        sessionStorage,
+        fetchHook: async (url, opts, body) => {
+          if (url !== '/api/pro/vision') return;
+          if (body.enabled) {
+            if (failKind === 'timeout') throw timeoutErr;
+            if (failKind === 'network') throw new TypeError('Failed to fetch');
+            return { ok: true, status: 200, json: async () => { throw new SyntaxError('truncated'); } };
+          }
+          return otherRunning
+            ? ok({ running: true, source: 'camera', session_id: 'other-tab' })
+            : ok({ running: false, source: 'none', session_id: null });
+        },
+      });
+      await env.eventListeners['visionStart:click']();
+      assert.strictEqual(JSON.parse(storage.get('kurisu.pc.intent')).active, true, failKind);
+      await env.eventListeners['visionStop:click']();
+      const stops = env.visionCalls().filter(c => !c.enabled);
+      assert.strictEqual(stops.length, 1, failKind);
+      assert.strictEqual(stops[0].session_id, 'pending', failKind);
+      if (otherRunning) {
+        assert.ok(env.elements.toast.textContent.includes('停止未确认'));
+        assert.strictEqual(env.elements.visionBadge.textContent, '运行中');
+      } else {
+        assert.strictEqual(env.elements.toast.textContent, '已取消电脑摄像头启动请求', failKind);
+        assert.strictEqual(env.elements.visionBadge.textContent, '未启用', failKind);
+      }
+    }
+
+    // 33d. Existing confirmed session or earlier pending request keeps intent when a newer request is rejected.
+    {
+      const storage = new Map();
+      const sessionStorage = {
+        getItem: k => storage.get(k),
+        setItem: (k, v) => storage.set(k, v),
+        removeItem: k => storage.delete(k),
+      };
+      const gate = deferred();
+      let calls = 0;
+      const env = gameEnvironment(null, {
+        cameraSource: 'pc',
+        sessionStorage,
+        fetchHook: async (url, opts, body) => {
+          if (url !== '/api/pro/vision') return;
+          if (body.enabled) {
+            calls++;
+            if (calls === 1) {
+              await gate.promise;
+              return { ok: false, status: 400, json: async () => ({ error: 'first failed' }) };
+            }
+            return { ok: false, status: 400, json: async () => ({ error: 'second failed' }) };
+          }
+          return ok({ running: false });
+        },
+      });
+      const first = env.eventListeners['visionStart:click']();
+      await tick();
+      env.elements.visionMode.value = 'fingertip';
+      env.elements.visionStart.disabled = false;
+      delete env.elements.visionStart.dataset.busy;
+      // Second start while first is still pending gets rejected immediately; intent stays active for first.
+      await env.eventListeners['visionStart:click']();
+      assert.strictEqual(JSON.parse(storage.get('kurisu.pc.intent')).active, true);
+      // Once first also rejects and no session/pending remains, intent clears.
+      gate.resolve();
+      await first;
+      assert.strictEqual(JSON.parse(storage.get('kurisu.pc.intent')).active, false);
+      await env.eventListeners['visionStop:click']();
+      assert.strictEqual(env.visionCalls().filter(c => !c.enabled).length, 0);
+    }
+
+    // 33e. Stopping while PC start is pending sends pending and reports cancelled (not stopped).
+    {
+      const gate = deferred();
+      const env = gameEnvironment(null, {
+        cameraSource: 'pc',
+        fetchHook: async (url, opts, body) => {
+          if (url !== '/api/pro/vision') return;
+          if (body.enabled) {
+            await gate.promise;
+            return { ok: false, status: 400, json: async () => ({ error: 'aborted' }) };
+          }
+          return ok({ running: false, source: 'none', session_id: null });
+        },
+      });
+      const starting = env.eventListeners['visionStart:click']();
+      await tick();
+      await env.eventListeners['visionStop:click']();
+      assert.strictEqual(env.elements.toast.textContent, '已取消电脑摄像头启动请求');
+      gate.resolve();
+      await starting;
+      await env.eventListeners['visionStop:click']();
+      assert.strictEqual(env.elements.toast.textContent, '本页没有待停止的视觉会话');
+    }
+
+    // 33f. Confirmed PC start followed by rejected switch keeps confirmed stop semantics ("摄像头已停止").
+    {
+      let calls = 0;
+      const env = gameEnvironment(null, {
+        cameraSource: 'pc',
+        fetchHook: async (url, opts, body) => {
+          if (url !== '/api/pro/vision') return;
+          if (body.enabled) {
+            calls++;
+            if (calls === 1) return ok({ ...phoneSession('pc-confirmed'), source: 'camera' });
+            return { ok: false, status: 400, json: async () => ({ error: 'switch rejected' }) };
+          }
+          return ok({ running: false });
+        },
+      });
+      await env.eventListeners['visionStart:click']();
+      env.elements.visionMode.value = 'fingertip';
+      await env.eventListeners['visionMode:change']();
+      await env.eventListeners['visionStop:click']();
+      assert.strictEqual(env.elements.toast.textContent, '摄像头已停止');
+    }
+  }
+  console.log("ALL 33 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
 }
 
 module.exports = { createEnvironment };

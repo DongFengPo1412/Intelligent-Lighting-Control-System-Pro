@@ -608,3 +608,217 @@ test("visibility hide/show separates pause/wait-resume/failure and restores sour
     assert.match(ui.marioSyncBadge.textContent,/通信失败/);
   }
 });
+
+test("same direction held by multiple sources only clears on the last release and resets on blur or navigation",async()=>{
+  const {createEnvironment}=require("./test_phone_camera_requests.cjs");
+  const okBody=body=>({ok:true,status:200,json:async()=>body});
+  const commands=[];
+  const button=dataset=>({dataset,tagName:"BUTTON",classList:{toggle(){},remove(){}},setAttribute(){},removeAttribute(){},hasAttribute:()=>false});
+  const overview=button({page:"overview"}),games=button({page:"interaction"}),card=button({arcadeId:"20"});
+  const padListeners={};
+  const makePadBtn=(id,marioKey)=>{
+    const btn={
+      id,tagName:"BUTTON",dataset:{marioKey},style:{},
+      classList:{add(){},remove(){}},setPointerCapture(){},
+      hasAttribute:attr=>attr==="data-mario-key",
+      addEventListener:(ev,fn)=>{(padListeners[marioKey]??={})[ev]=fn;},
+    };
+    return btn;
+  };
+  const upBtn=makePadBtn("marioKeyUp","up");
+  const leftBtn=makePadBtn("marioKeyLeft","left");
+  let env;
+  upBtn.focus=()=>{env.context.document.activeElement=upBtn;};
+  leftBtn.focus=()=>{env.context.document.activeElement=leftBtn;};
+  env=createEnvironment({
+    hash:"#interaction",
+    groups:{"[data-page]":[overview,games],"[data-arcade-id]":[card],"[data-mario-id]":[],"[data-mario-key]":[upBtn,leftBtn]},
+    fetchHook:async(url,opts,body)=>{
+      if(url==="/api/status")return okBody({status:"online",is_connected:true,simulated:true,arcade_service:"svc1"});
+      if(url==="/api/pro/status")return okBody({vision:{running:false,source:"none"},music:{}});
+      if(url==="/api/pro/frame")return okBody({mode:32,pixels:"000000".repeat(256)});
+      if(url==="/api/arcade"){
+        commands.push(body);
+        const st=body.action==="pause"?2:1;
+        return okBody({status:"ok",simulated:true,source:"simulator",game_status:{active:true,game_id:20,state:st,service_id:"svc1",selection:1}});
+      }
+    }
+  });
+  const ui=env.elements;
+  const doc=env.context.document;
+  doc.getElementById("marioContainer");
+  doc.getElementById("marioCanvas");
+  ui.marioContainer.contains=el=>el===upBtn||el===leftBtn||el===ui.marioCanvas||el===ui.marioContainer;
+  await turn();
+  card.onclick({preventDefault(){}});await turn();
+  await ui.marioStartBtn.onclick({preventDefault(){}});
+  doc.activeElement=ui.marioCanvas;
+
+  const keyDown=(key,code)=>env.eventListeners["window:keydown"]({key,code,preventDefault(){}});
+  const keyUp=(key,code)=>env.eventListeners["window:keyup"]({key,code,preventDefault(){}});
+  const inputs=()=>commands.filter(c=>c.action==="input").map(c=>c.down);
+
+  // Up/Down + W/S (including Shift changing case while held via physical code)
+  commands.length=0;
+  keyDown("ArrowUp","ArrowUp");
+  keyDown("w","KeyW");
+  await turn();
+  assert.deepEqual(inputs(),[4]);
+  keyUp("ArrowUp","ArrowUp");
+  await turn();
+  assert.deepEqual(inputs(),[4]);
+  keyUp("W","KeyW");
+  await turn();
+  assert.deepEqual(inputs(),[4,0]);
+
+  commands.length=0;
+  keyDown("s","KeyS");
+  keyDown("ArrowDown","ArrowDown");
+  await turn();
+  assert.deepEqual(inputs(),[8]);
+  keyUp("s","KeyS");
+  await turn();
+  assert.deepEqual(inputs(),[8]);
+  keyUp("ArrowDown","ArrowDown");
+  await turn();
+  assert.deepEqual(inputs(),[8,0]);
+
+  // Left/Right + A/D
+  commands.length=0;
+  keyDown("ArrowLeft");
+  keyDown("a");
+  await turn();
+  assert.deepEqual(inputs(),[1]);
+  keyUp("ArrowLeft");
+  await turn();
+  assert.deepEqual(inputs(),[1]);
+  keyUp("a");
+  await turn();
+  assert.deepEqual(inputs(),[1,0]);
+
+  commands.length=0;
+  keyDown("d");
+  keyDown("ArrowRight");
+  await turn();
+  assert.deepEqual(inputs(),[2]);
+  keyUp("d");
+  await turn();
+  assert.deepEqual(inputs(),[2]);
+  keyUp("ArrowRight");
+  await turn();
+  assert.deepEqual(inputs(),[2,0]);
+
+  // Pointer + Keyboard overlap
+  commands.length=0;
+  padListeners.up.pointerdown({pointerId:11,preventDefault(){}});
+  keyDown("ArrowUp","ArrowUp");
+  await turn();
+  assert.deepEqual(inputs(),[4]);
+  padListeners.up.pointerup({pointerId:11,preventDefault(){}});
+  await turn();
+  assert.deepEqual(inputs(),[4]);
+  keyUp("ArrowUp","ArrowUp");
+  await turn();
+  assert.deepEqual(inputs(),[4,0]);
+
+  commands.length=0;
+  keyDown("ArrowLeft","ArrowLeft");
+  padListeners.left.pointerdown({pointerId:12,preventDefault(){}});
+  await turn();
+  assert.deepEqual(inputs(),[1]);
+  keyUp("ArrowLeft","ArrowLeft");
+  await turn();
+  assert.deepEqual(inputs(),[1]);
+  padListeners.left.pointerup({pointerId:12,preventDefault(){}});
+  await turn();
+  assert.deepEqual(inputs(),[1,0]);
+
+  // Page switch and blur must clear all held sources without leaving stale counts
+  for(const trigger of ["navigate","blur"]){
+    commands.length=0;
+    keyDown("ArrowUp","ArrowUp");
+    keyDown("w","KeyW");
+    padListeners.up.pointerdown({pointerId:20,preventDefault(){}});
+    await turn();
+    assert.deepEqual(inputs(),[4]);
+    commands.length=0;
+    if(trigger==="navigate")overview.onclick();
+    else env.eventListeners["window:blur"]();
+    await turn();
+    assert.deepEqual(commands.map(c=>[c.action,c.down]),[["input",0],["pause",undefined]]);
+    if(trigger==="navigate")games.onclick();
+    await ui.arcadePauseBtn.onclick({preventDefault(){}});
+    commands.length=0;
+    // Late physical releases from before blur/navigation must be ignored, and fresh single-key press/release works cleanly.
+    keyUp("ArrowUp","ArrowUp");
+    keyUp("w","KeyW");
+    padListeners.up.pointerup({pointerId:20,preventDefault(){}});
+    await turn();
+    assert.deepEqual(inputs(),[]);
+    doc.activeElement=ui.marioCanvas;
+    keyDown("w","KeyW");
+    await turn();
+    assert.deepEqual(inputs(),[4]);
+    keyUp("w","KeyW");
+    await turn();
+    assert.deepEqual(inputs(),[4,0]);
+  }
+});
+
+test("normal and full-screen HUD share complete five-state labels and fallback",async()=>{
+  const {createEnvironment}=require("./test_phone_camera_requests.cjs");
+  const button=dataset=>({dataset,classList:{toggle(){},remove(){}},setAttribute(){},removeAttribute(){}});
+  const okBody=body=>({status:200,ok:true,json:async()=>body});
+  const click={preventDefault(){}};
+  const expected=[
+    [0,"待机"],
+    [1,"游戏中"],
+    [2,"已暂停"],
+    [3,"游戏结束"],
+    [4,"通关胜利"],
+  ];
+  for(const gid of [1,101]){
+    const card=button({arcadeId:String(gid)});
+    const intervals=new Map();
+    let currentState=0,score=120;
+    const env=createEnvironment({
+      hash:"#interaction",
+      groups:{"[data-arcade-id]":[card]},
+      setInterval:(fn,ms)=>{intervals.set(ms,fn);return ms;},
+      clearInterval:ms=>intervals.delete(ms),
+      fetchHook:async(url,opts,body)=>{
+        if(url==="/api/status")return okBody({status:"online",is_connected:true});
+        if(url==="/api/pro/status")return okBody({vision:{running:false},music:{}});
+        if(url==="/api/pro/frame")return okBody({mode:32,pixels:"000000".repeat(256)});
+        if(url!=="/api/arcade")return;
+        if(body.action==="pause")currentState=2;
+        if(body.action==="resume")currentState=1;
+        if(body.action==="reset")currentState=0;
+        const game={game_id:gid,active:true,state:currentState,score,lives:3};
+        return okBody({status:"ok",source:"esp32_hardware",game_status:game,mode:32,hardware_reply:{mode:32,arcade:game}});
+      }
+    });
+    await turn();
+    card.onclick(click);await turn();
+    const ui=env.elements;
+    for(const [st,label] of expected){
+      currentState=st;
+      await intervals.get(300)();
+      assert.equal(ui.marioStateTag.textContent,label,`gid=${gid} state=${st} normal`);
+      assert.equal(ui.fsStateStat.textContent,label,`gid=${gid} state=${st} fullscreen`);
+    }
+    // Fallback for unknown state code and resume/reset regression from fullscreen controls.
+    currentState=99;
+    await intervals.get(300)();
+    assert.equal(ui.marioStateTag.textContent,"待机");
+    assert.equal(ui.fsStateStat.textContent,"待机");
+    currentState=1;
+    await intervals.get(300)();
+    await ui.fsPauseBtn.onclick(click);
+    assert.equal(ui.fsStateStat.textContent,"已暂停");
+    await ui.fsPauseBtn.onclick(click);
+    assert.equal(ui.fsStateStat.textContent,"游戏中");
+    await ui.fsResetBtn.onclick(click);
+    assert.equal(ui.fsStateStat.textContent,"待机");
+  }
+});
