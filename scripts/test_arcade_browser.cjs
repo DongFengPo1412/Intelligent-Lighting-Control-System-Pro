@@ -150,6 +150,25 @@ async function main() {
         if(!b3||!layout.help.includes(b3.help)||b3.control!==expected.control)throw Error("B3 help/control mismatch: "+gid);
         if(b3.control===3 && (layout.a!==b3.a || (b3.b?layout.b==="none":layout.b!=="none")))throw Error("B3 action labels mismatch: "+gid);
       }
+      const controls = await evaluate(`(() => {
+        const id = key => document.getElementById(key);
+        const keys = root => [...new Set([...id(root).querySelectorAll("[data-mario-key]")]
+          .filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== "hidden")
+          .map(el => el.dataset.marioKey))].sort();
+        const normal = keys("marioContainer");
+        id("enterFullscreenPadBtn").click();
+        const full = keys("fullscreenGamepadOverlay");
+        const b = id("fsKeyBSub").textContent;
+        const stale = ["marioKeyA","marioKeyB","fsKeyA","fsKeyB"]
+          .some(key => id(key).hasAttribute("aria-label"));
+        id("fsExitPadBtn").click();
+        return {normal, full, b, stale};
+      })()`);
+      if (controls.stale || controls.normal.join() !== controls.full.join())
+        throw Error("Button layout or accessible name mismatch: "+gid);
+      if (gid===74 && (!controls.full.includes("down") || !controls.full.includes("b") || controls.b!=="减速"))
+        throw Error("Missing brake control");
+      if (gid===38 && controls.full.includes("b")) throw Error("Unexpected acceleration button");
       batchLayouts.push(layout);
     }
     await evaluate('document.getElementById("marioStartBtn").click()');

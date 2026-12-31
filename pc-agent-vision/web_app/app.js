@@ -1237,6 +1237,13 @@
   if ($("arcadeSearchInput")) $("arcadeSearchInput").oninput = filterArcadeCatalog;
   filterArcadeCatalog();
 
+  // Both layouts use the visible text as the accessible button name.
+  function setPadActions(guide, labelA, labelB, buttonB, display) {
+    if (labelA) labelA.textContent = guide?.a || "确认";
+    if (labelB) labelB.textContent = guide?.b || "";
+    if (buttonB) buttonB.style.display = guide?.b ? display : "none";
+  }
+
   function updateGamepadLayout(controlType, gid) {
     const tapStage = $("arcadeTapStage");
     const dpad = $("arcadeDpad");
@@ -1294,48 +1301,6 @@
     } else if (ct === 2) {
       // CTRL_DPAD_4WAY
       if (actions) actions.style.display = "none";
-    } else if (ct === 3) {
-      // CTRL_ARCADE_AB
-      if (gNum === 41 || gNum === 42) {
-        if (btnA_sub) btnA_sub.textContent = "旋转";
-        if (btnB_sub) btnB_sub.textContent = "快降";
-      } else if (gNum === 55) {
-        if (btnA_sub) btnA_sub.textContent = "旋转/预览";
-        if (btnB_sub) btnB_sub.textContent = "发射/停止";
-      } else if (gNum === 57) {
-        if (btnA_sub) btnA_sub.textContent = "下一辆";
-        if (btnB_sub) btnB_sub.textContent = "上一辆";
-      } else if (gNum === 58) {
-        if (btnA_sub) btnA_sub.textContent = "执行程序";
-        if (btnB_sub) btnB_sub.textContent = "撤销/中止";
-      } else if (gNum === 81) {
-        if (btnA_sub) btnA_sub.textContent = "开/关画线";
-        if (keyB) keyB.style.display = "none";
-      } else if (gNum === 98) {
-        if (btnA_sub) btnA_sub.textContent = "喷气";
-        if (keyB) keyB.style.display = "none";
-      } else if (gNum === 85) {
-        if (btnA_sub) btnA_sub.textContent = "分配技能";
-        if (btnB_sub) btnB_sub.textContent = "切换技能";
-      } else if (gNum === 92) {
-        if (btnA_sub) btnA_sub.textContent = "挥刀";
-        if (btnB_sub) btnB_sub.textContent = "斜挥刀";
-      } else if (gNum === 38) {
-        if (btnA_sub) btnA_sub.textContent = "炸弹";
-        if (btnB_sub) btnB_sub.textContent = "动作";
-      } else if (gNum === 22) {
-        if (btnA_sub) btnA_sub.textContent = "左挡";
-        if (btnB_sub) btnB_sub.textContent = "右挡";
-      } else if (gNum === 92) {
-        if (btnA_sub) btnA_sub.textContent = "挥刀";
-        if (btnB_sub) btnB_sub.textContent = "旋斩";
-      } else if ([26, 27, 28, 29, 30, 31, 32].includes(gNum)) {
-        if (btnA_sub) btnA_sub.textContent = "开火";
-        if (btnB_sub) btnB_sub.textContent = "副武";
-      } else {
-        if (btnA_sub) btnA_sub.textContent = "确认/A";
-        if (btnB_sub) btnB_sub.textContent = "切换/B";
-      }
     } else if (ct === 4) {
       // CTRL_MULTI_TRACK (#015 Simon, #017 Rhythm Lanes, #070 Flood-It)
       if (dpad) dpad.style.display = "none";
@@ -1359,10 +1324,10 @@
       if (actions) actions.style.display = "none";
       if (versus) versus.style.display = "flex";
     }
-    const b3 = selectedGuide;
-    if (b3 && [1, 3].includes(ct)) { if (btnA_sub) btnA_sub.textContent = b3.a || "确认"; if (btnB_sub) btnB_sub.textContent = b3.b || ""; if (keyB) keyB.style.display = b3.b ? "inline-flex" : "none"; }
-    if (b3 && ct === 0 && tapBtn && b3.a) tapBtn.textContent = b3.a;
-
+    if (ct === 1 || ct === 3) {
+      setPadActions(selectedGuide, btnA_sub, btnB_sub, keyB, "inline-flex");
+    }
+    if (ct === 0 && tapBtn && selectedGuide?.a) tapBtn.textContent = selectedGuide.a;
   }
 
   function updateFsGamepadLayout(controlType, gid) {
@@ -1402,12 +1367,12 @@
       if (tapBigL) tapBigL.textContent = label;
       if (tapBigR) tapBigR.textContent = label;
     } else if (ct === 1) {
-      if (lrStage) lrStage.style.display = "flex";
-      if (guide?.a) {
-        if (actions) actions.style.display = "flex";
-        if (btnB) btnB.style.display = "none";
-        if (keyASub) keyASub.textContent = guide.a;
+      if (gNum === 74) {
+        if (dpad) dpad.style.display = "grid";
+      } else if (lrStage) {
+        lrStage.style.display = "flex";
       }
+      if (actions && guide?.a) actions.style.display = "flex";
     } else if (ct === 2) {
       if (dpad) dpad.style.display = "grid";
     } else if (ct === 4) {
@@ -1418,9 +1383,9 @@
     } else {
       if (dpad) dpad.style.display = "grid";
       if (actions) actions.style.display = "flex";
-      if (btnB) btnB.style.display = "flex";
-      if (keyASub) keyASub.textContent = guide?.a || "跳跃";
-      if (keyBSub) keyBSub.textContent = guide?.b || "加速";
+    }
+    if (ct === 1 || ct === 3) {
+      setPadActions(guide, keyASub, keyBSub, btnB, "flex");
     }
   }
 
