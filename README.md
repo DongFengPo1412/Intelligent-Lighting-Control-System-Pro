@@ -82,7 +82,7 @@ In preview, chat, mode selection and the game menu share one simulation loop. Ga
 
 Each selection identifies a new round, even for the same game. Switching games or confirming an exit invalidates pending starts and frames from the previous round. A simulated start requires a simulated selection. An unconfirmed exit preserves the last known board state. If the board rejects a switch from preview, the simulation continues.
 
-Game 1 can restart from the victory screen. Game 9 adds five percentage points per point scored, and Game 33 reaches 100% at 64 segments. Both indicators stop at 100%. Snake food and Tetris soft drops and line clears update the high score in RAM. The board saves pending records at pause, round end or cartridge change. Game 101 reports current health. The gamepad builds torches or bridges over water. See the [win conditions](docs/ARCADE_101_MICROLIGHT_INTEGRATION.md).
+Game 1 can restart from the victory screen. Game 9 adds five percentage points per point scored, and Game 33 reaches 100% at 64 segments. Both indicators stop at 100%. Snake food and Tetris soft drops and line clears update the high score in RAM. The board saves pending records at pause, round end or cartridge change. Game 101 reports current health. The gamepad builds torches or bridges over water. The simulator ignores floating-point drift on a return to the starting tile when counting biome visits. See the [win conditions](docs/ARCADE_101_MICROLIGHT_INTEGRATION.md).
 
 Static preview tests run separately from WASM frame tests. The [display tests](tests/test_display_engines.py) use local timer and random-number stubs with `ESP_PLATFORM` defined.
 
