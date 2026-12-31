@@ -3032,6 +3032,125 @@ class ListenerLifecycleTests(unittest.TestCase):
             self.assertEqual(calls, ["resume"])
             self.assertFalse(coord._active_owners)
 
+    def test_replaced_web_turn_completes_http_without_replaying_or_broadcasting(self):
+        async def exercise(wake):
+            listener = self._create_isolated_listener()
+            del listener.resume
+            listener.is_listening = listener.duplex = True
+            listener.controller.playback_cancel = threading.Event()
+            listener.controller.send_json = lambda data: True
+            listener.controller.play_beep = lambda: True
+            listener.wake_detector.detect = lambda pcm: "助手"
+            listener.whisper_model.transcribe = lambda *a, **k: (
+                [types.SimpleNamespace(text="助手，打开蓝灯")], None)
+            started, finish, returned = (threading.Event() for _ in range(3))
+            calls, actions, replies = [], [], []
+
+            def chat(msg, cancelled):
+                calls.append(msg)
+                if msg == "red":
+                    started.set()
+                    finish.wait(5)
+                    returned.set()
+                if not cancelled.is_set():
+                    actions.append(msg)
+                return msg
+
+            async def broadcast(event):
+                replies.append(event["user"])
+
+            app = web.Application()
+            app.router.add_post("/api/chat", web_server.handle_chat)
+            with patch.multiple(web_server, listener=listener, pro_api=None, shutting_down=False,
+                                chat_pause_coordinator=web_server.ChatPauseCoordinator(),
+                                active_chat_turn_task=None, active_chat_turn_cancel=None,
+                                agent=types.SimpleNamespace(chat=chat), broadcast_ws=broadcast):
+                async with TestClient(TestServer(app)) as client:
+                    first = asyncio.ensure_future(client.post("/api/chat", json={"message": "red"}))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                        if wake:
+                            await asyncio.to_thread(listener._check_barge, bytes(16000))
+                            listener._on_board_pcm(bytes(960))
+                        else:
+                            for _ in range(2):
+                                response = await client.post("/api/chat", json={"message": "blue"})
+                                self.assertEqual(response.status, 200)
+                        old = await asyncio.wait_for(first, 2)
+                        self.assertEqual(old.status, 409)
+                        self.assertTrue((await old.json())["cancelled"])
+                    finally:
+                        finish.set()
+                        self.assertTrue(await asyncio.to_thread(returned.wait, 2))
+                        for job in web_server.get_active_chat_jobs():
+                            self.assertTrue(await asyncio.to_thread(job.wait, 2))
+                    expected = [] if wake else ["blue", "blue"]
+                    self.assertEqual(actions, expected)
+                    self.assertEqual(replies, expected)
+                    self.assertEqual(calls, ["red"] + expected)
+                    if wake:
+                        self.assertEqual(listener._pcm_queue.qsize(), 1)
+                        self.assertEqual(listener._utterance_queue.qsize(), 1)
+
+        for wake in (False, True):
+            with self.subTest(wake=wake):
+                asyncio.run(exercise(wake))
+
+    def test_web_farewell_ends_continuous_capture_without_inventing_device_actions(self):
+        async def exercise():
+            listener = self._create_isolated_listener()
+            listener.is_listening = listener.is_awake = True
+            listener.controller.port = "SIMULATION"
+            listener.session = ConversationSession(continuous=True)
+            spoken, prompts = [], []
+            voice = types.SimpleNamespace(chinese_first=True, speak=lambda text, **kw: spoken.append(text))
+            memory = types.SimpleNamespace(append_turn=lambda *a: None, recent_turns=lambda: [], search=lambda q: [])
+            agent = KurisuAgent(controller=listener.controller, voice=voice, memory=memory,
+                                api_key="test", backend="ollama")
+            def complete(request, **kwargs):
+                prompts.append(json.loads(request.data)["messages"])
+                return io.BytesIO(json.dumps({"message": {"content": "好，下次见。"}}).encode())
+
+            opener = types.SimpleNamespace(open=complete)
+            with patch.multiple(web_server, listener=listener, pro_api=None, shutting_down=False,
+                                active_chat_turn_task=None, active_chat_turn_cancel=None, agent=agent,
+                                chat_pause_coordinator=web_server.ChatPauseCoordinator()), \
+                    patch("urllib.request.build_opener", return_value=opener):
+                result = await web_server.run_chat("结束对话")
+            self.assertEqual(result["reply"], "好，下次见。")
+            self.assertEqual(spoken, ["好，下次见。"])
+            self.assertEqual(prompts[0][-1]["content"], "结束对话")
+            self.assertNotIn("已实测完成硬件操作", prompts[0][0]["content"])
+            self.assertFalse(listener.is_awake)
+            self.assertFalse(listener.controller._last_turn_should_end)
+
+        asyncio.run(exercise())
+
+    def test_late_farewell_classification_cannot_end_a_new_turn(self):
+        controller = types.SimpleNamespace(port="SIMULATION")
+        memory = types.SimpleNamespace(append_turn=lambda *a: None, recent_turns=lambda: [])
+        agent = KurisuAgent(controller=controller, voice=types.SimpleNamespace(), memory=memory)
+        waiting, finish = threading.Event(), threading.Event()
+
+        def classify(text):
+            waiting.set()
+            finish.wait(4)
+            return True
+
+        with patch.object(agent.semantic, "is_farewell", side_effect=classify):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                old = pool.submit(agent.chat, "我要先去休息一会", speak=False)
+                try:
+                    self.assertTrue(waiting.wait(2))
+                    with patch.object(agent.semantic, "is_farewell", return_value=False), \
+                            patch.object(agent.semantic, "plan", return_value={"kind": "clarify"}):
+                        agent.chat("我想看灯光", speak=False)
+                finally:
+                    finish.set()
+                self.assertEqual(old.result(2), "")
+        self.assertFalse(controller._last_turn_should_end)
+        self.assertFalse(agent.last_turn_should_end)
+
     def test_cancelled_voice_does_not_consume_the_next_web_farewell(self):
         listener = self._create_isolated_listener()
         listener._active_turn_id = 3

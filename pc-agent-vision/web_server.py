@@ -264,6 +264,18 @@ class ChatPauseCoordinator:
                     return
             target_listener.pause()
 
+    def interrupt_web(self, target_listener, owner):
+        # Wake acknowledgement now owns capture. Older workers can finish
+        # later, but must not resume the mic or flush newly queued audio.
+        with self._lock:
+            if id(target_listener) != self._listener_id:
+                return
+            self._active_owners = {t for t in self._active_owners if t > owner}
+            if not self._active_owners:
+                self._voice_turn = None
+                self._resume_pending = False
+                self._transition_seq += 1
+
     def rollback_failed_pause(self, target_listener, turn_id: int):
         with self._lock:
             lid = id(target_listener) if target_listener is not None else None
@@ -437,7 +449,6 @@ async def run_chat(message: str, cancelled=None):
     pause_target = listener
     coordinator = chat_pause_coordinator
     worker_started = False
-    this_turn_id = 0
     loop = asyncio.get_running_loop()
 
     current_task = None
@@ -454,6 +465,9 @@ async def run_chat(message: str, cancelled=None):
     if active_chat_turn_task is not None and not active_chat_turn_task.done() and active_chat_turn_task is not current_task:
         active_chat_turn_task.cancel()
 
+    # Allocate before any await so a wake during handoff has a real owner ID.
+    active_chat_turn_id += 1
+    this_turn_id = active_chat_turn_id
     turn_cancel = threading.Event()
     class ChainedCancel:
         def __init__(self, *evs):
@@ -463,7 +477,24 @@ async def run_chat(message: str, cancelled=None):
         def set(self):
             for e in self._evs:
                 e.set()
+    active_chat_turn_task = current_task
+    active_chat_turn_cancel = turn_cancel
     effective_cancel = ChainedCancel(cancelled, turn_cancel)
+
+    def interrupt_web():
+        if pause_target._web_interrupt is not interrupt_web or turn_cancel.is_set():
+            return False
+        turn_cancel.set()
+        coordinator.interrupt_web(pause_target, this_turn_id)
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(current_task.cancel)
+        return True
+
+    web_input = cancelled is None and hasattr(type(pause_target), 'finish_web_farewell')
+    if web_input:
+        pause_target._web_interrupt = interrupt_web
+        web_generation = pause_target._session_generation
+        web_voice_turn = pause_target._active_turn_id
 
     try:
         async with chat_lock:
@@ -489,9 +520,8 @@ async def run_chat(message: str, cancelled=None):
                         pass
                     raise
 
-            active_chat_turn_id += 1
-            this_turn_id = active_chat_turn_id
-
+            if turn_cancel.is_set():
+                raise asyncio.CancelledError()
             owns_pause, need_pause_call = coordinator.prepare_pause(pause_target, this_turn_id)
             if job:
                 job.owns_pause = owns_pause
@@ -529,9 +559,6 @@ async def run_chat(message: str, cancelled=None):
             if job:
                 job.state = "queued"
 
-            active_chat_turn_task = current_task
-            active_chat_turn_cancel = turn_cancel
-
             def _release_pause_safely():
                 if owns_pause and pause_target:
                     try:
@@ -567,9 +594,16 @@ async def run_chat(message: str, cancelled=None):
                 try:
                     try:
                         reply = agent.chat(message, cancelled=effective_cancel)
-                    except TypeError:
+                    except TypeError as exc:
+                        if "unexpected keyword argument 'cancelled'" not in str(exc):
+                            raise
                         reply = agent.chat(message)
-                    attempt = getattr(getattr(agent, "_chat_context", None), "music_attempt", None)
+                    context = getattr(agent, "_chat_context", None)
+                    if (web_input and getattr(context, "should_end", False) is True
+                            and listener is pause_target and not shutting_down):
+                        pause_target.finish_web_farewell(
+                            interrupt_web, web_generation, web_voice_turn, effective_cancel)
+                    attempt = getattr(context, "music_attempt", None)
                     if reply and isinstance(attempt, str):
                         music_attempt = attempt
                     return reply
@@ -596,6 +630,8 @@ async def run_chat(message: str, cancelled=None):
 
         try:
             response_text = await executor_fut
+            if turn_cancel.is_set():
+                raise asyncio.CancelledError()
             return {
                 "reply": response_text,
                 "music_attempt": music_attempt,
@@ -633,6 +669,10 @@ async def run_chat(message: str, cancelled=None):
                     pass
         raise
     finally:
+        if active_chat_turn_task is current_task:
+            active_chat_turn_task = active_chat_turn_cancel = None
+        if web_input and pause_target._web_interrupt is interrupt_web:
+            pause_target._web_interrupt = None
         if current_task and 'active_chat_tasks' in globals():
             active_chat_tasks.discard(current_task)
 
@@ -657,8 +697,17 @@ async def handle_chat(request: web.Request):
         print(f"[Web 手机端输入]: {message}")
 
         # 异步线程池调用红莉栖思考与硬件执行，避免阻塞网络轮询
-        loop = asyncio.get_running_loop()
-        result = await run_chat(message)
+        # A replaced turn must finish its HTTP exchange. Closing a pooled
+        # connection without a response can replay the POST on a new socket.
+        turn = asyncio.create_task(run_chat(message))
+        try:
+            result = await asyncio.shield(turn)
+        except asyncio.CancelledError:
+            if not turn.cancelled() or shutting_down:
+                turn.cancel()
+                raise
+            return web.json_response(
+                {"error": "本轮对话已被新输入打断", "cancelled": True}, status=409)
         reply = result["reply"]
 
         print(f"[红莉栖回复]: {reply}")

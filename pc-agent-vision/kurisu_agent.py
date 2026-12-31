@@ -110,6 +110,7 @@ class KurisuAgent:
         from conversation_session import ConversationSession
 
         # The executor may handle overlapping voice and web turns.
+        self._chat_context.should_end = False
         self._chat_context.music_attempt = None
         turn_internal_cancel = threading.Event()
 
@@ -128,6 +129,8 @@ class KurisuAgent:
         turn_started = time.perf_counter()
 
         with self._chat_lock:
+            if turn_cancel.is_set():
+                return ''
             prev_cancel = getattr(self, '_active_turn_internal_cancel', None)
             if prev_cancel is not None:
                 prev_cancel.set()
@@ -138,8 +141,6 @@ class KurisuAgent:
             self._speak_turn = speak
             self._cancel_turn = turn_cancel
             self._pending_speech = None
-            if turn_cancel.is_set():
-                return ''
             self._tool_results = {}
             self.last_model_error = None
             self.last_translation_error = None
@@ -204,19 +205,26 @@ class KurisuAgent:
             is_farewell = ConversationSession.should_end(user_message)
             if not is_farewell and music_request is None and hasattr(self.semantic, 'is_farewell'):
                 is_farewell = self.semantic.is_farewell(user_message)
+            if turn_cancel.is_set() or self._active_turn_id != turn_id:
+                return ''
             if music_request and music_request["action"] == "mention":
                 reply = self._finish_reply(
                     '未执行音乐控制。\n音楽の操作は行っていないわ。', turn_id=turn_id, speak=False,
                 )
             elif is_farewell:
-                self.last_turn_should_end = True
-                if getattr(self, 'controller', None) is not None:
-                    self.controller._last_turn_should_end = True
+                # Classification may have waited on the model while another turn took over.
+                with self._chat_lock:
+                    if turn_cancel.is_set() or self._active_turn_id != turn_id:
+                        return ''
+                    self.last_turn_should_end = True
+                    self._chat_context.should_end = True
+                    if getattr(self, 'controller', None) is not None:
+                        self.controller._last_turn_should_end = True
                 reply = self._converse(
                     user_message=user_message,
                     turn_id=turn_id,
                     cancelled=turn_cancel,
-                    executed_facts=['用户正在主动结束本次语音对话。请以牧濑红莉栖的人格与用户记忆自然简短地道别（无需改变灯光）。'],
+                    farewell=True,
                     fallback_reply='好，需要时再叫我。\n分かったわ。また必要になったら呼んでね。',
                 )
             else:
@@ -432,7 +440,7 @@ class KurisuAgent:
         scored.sort(key=lambda x: x[0], reverse=True)
         return [text[:120] for _, text in scored[:limit]]
 
-    def _converse(self, user_message=None, turn_id=None, cancelled=None, executed_facts=None, fallback_reply=None):
+    def _converse(self, user_message=None, turn_id=None, cancelled=None, farewell=False, fallback_reply=None):
         # Both farewell and chat routes reach this point. In preview, stop
         # before collecting history, looking up weather or opening a model URL.
         if getattr(self, "offline_preview", False) is True:
@@ -565,12 +573,9 @@ class KurisuAgent:
                 + json.dumps(rendered_memories, ensure_ascii=False)
             )
 
-        if executed_facts:
+        if farewell:
             system_sections.append(
-                '【本轮最高优先回复要求（已实测完成硬件操作）】：' + '；'.join(executed_facts) +
-                '。请以牧濑红莉栖的性格、人设与已存用户记忆，只用 1 到 2 句简短自然的话回复（总计不超过 40 个汉字）：'
-                '先简短点明已为对方点亮/切换符合所提事物的灯效（例如“已为你点亮……”），再结合对方刚说的话顺带互动或傲娇吐槽一句即可；'
-                '严禁长篇科普或偏题报时。'
+                '用户主动结束本次对话，请自然简短地道别。本轮没有执行任何设备操作。'
             )
         else:
             system_sections.append(
@@ -578,23 +583,13 @@ class KurisuAgent:
             )
 
         conv_history = [{'role': m['role'], 'content': m['content']} for m in self.history[1:] if m.get('role') in ('user', 'assistant')]
-        if executed_facts and conv_history and conv_history[-1].get('role') == 'user':
-            facts_summary = '；'.join(executed_facts)
-            conv_history[-1] = {
-                'role': 'user',
-                'content': (
-                    f"{conv_history[-1]['content']}\n"
-                    f"（系统事实：你刚刚已为我完成实体灯板操作：{facts_summary}。"
-                    f"请以牧濑红莉栖的口吻只用1~2句简短中文回应（不超过40字），自然说明已将灯板调成与我所说意象对应的灯光颜色或模式，严禁说成找视频、找图片或查资料！）"
-                ),
-            }
         messages = [{'role': 'system', 'content': '\n\n'.join(system_sections)}] + conv_history
         payload = {'model': self.model, 'messages': messages, 'stream': False}
         if is_ollama:
             payload['options'] = {
                 'temperature': 0.55,
                 'repeat_penalty': 1.05,
-                'num_predict': 45 if executed_facts else 75,
+                'num_predict': 45 if farewell else 75,
                 'num_ctx': 2048,
                 'stop': ['\n', '<|im_end|>', '<|endoftext|>'],
             }
@@ -620,15 +615,6 @@ class KurisuAgent:
             zh = clean_production_prose(zh_cand or raw_content, lang='zh')
             if not zh:
                 raise ValueError('Empty model response')
-            if executed_facts:
-                fact_head = executed_facts[0].rstrip('。！! ')
-                if any(bad in zh for bad in ('视频', '图片', '照片', '找一下', '搜索', '链接', '网页')):
-                    zh = f"哼，{fact_head}，这下满意了吧？"
-                    ja_cand = ''
-                elif not any(k in zh for k in ('灯', '光', '色', '模式', '亮', '暗', '游戏', '倒计时', '红', '蓝', '绿', '紫', '青', '黄', '粉', '白', '极光', '霓虹', '流星', '星空', '火焰', '烈焰', '森林', '海', '桌宠', '世界线', '关')):
-                    zh = f"{fact_head}。{zh}"
-                    ja_cand = ''
-
             if getattr(self.voice, 'chinese_first', False) and getattr(self, '_speak_turn', True):
                 return self._finish_reply(zh, turn_id=turn_id)
 

@@ -40,6 +40,8 @@ class VoiceListener:
     INCOMPLETE_PREFIXES = {"我想看", "想看", "要看", "我要看", "帮我开", "帮我换", "换成", "改成", "把灯", "切换到", "显示", "展示"}
     _active_turn_id = 0
     _turn_in_flight = False
+    _web_interrupt = None
+
     def __init__(self, callback: Optional[Callable[[str], None]] = None):
         self.callback = callback
 
@@ -445,13 +447,15 @@ class VoiceListener:
         """恢复收音 (播报完毕后重新开启麦克风监听)"""
         if not self.is_listening:
             return
+        resume_turn = self._active_turn_id
         generation = self._session_generation
         player = getattr(self.controller, '_music_player', None)
         if not (player and player.running):
             time.sleep(0.25)  # Let room echo decay without blocking music startup.
         player = getattr(self.controller, '_music_player', None)
         with getattr(player, 'capture_lock', nullcontext()):
-            if not self.is_listening or self._stop_event.is_set() or generation != self._session_generation:
+            if (not self.is_listening or self._stop_event.is_set() or generation != self._session_generation
+                    or resume_turn != self._active_turn_id):
                 return
             if player and player.running:
                 self._music_suspended = True
@@ -872,6 +876,7 @@ class VoiceListener:
         music = getattr(self.controller, '_music_player', None)
         attempt = getattr(music, 'cancel', None)
         started = time.monotonic()
+        web_interrupt = self._web_interrupt
         keyword = self._probe_wake(pcm, phase='interrupt')
         if keyword and self.whisper_model is not None:
             audio_np=np.frombuffer(pcm,dtype=np.int16).astype(np.float32)/32768
@@ -888,7 +893,7 @@ class VoiceListener:
             except Exception:return
             if (not confirmed or keyword not in text or not self.is_paused
                     or not self.is_listening or self._stop_event.is_set()):return
-            if (not self._interrupt_enabled()
+            if (not self._interrupt_enabled() or web_interrupt is not self._web_interrupt
                     or music is not getattr(self.controller, '_music_player', None)
                     or attempt is not getattr(music, 'cancel', None)):
                 return
@@ -912,6 +917,8 @@ class VoiceListener:
                 self._barge_keyword = matched_keyword
                 self._barge_woke = True
                 self._barge_pending = pending
+            if web_interrupt is not None and not was_music and not web_interrupt():
+                return
             self._active_turn_id += 1
             self._turn_in_flight = False
             cancel = getattr(self, 'turn_cancelled', None)
@@ -945,6 +952,20 @@ class VoiceListener:
         self.is_awake = False
         self.resume()
         self._update_board_led('listening')
+
+    def finish_web_farewell(self, owner, generation, voice_turn, cancelled):
+        """Close only the continuous session that received this Web turn."""
+        with self._work_lock:
+            if (self._web_interrupt is not owner or cancelled.is_set()
+                    or generation != self._session_generation
+                    or voice_turn != self._active_turn_id):
+                return
+            if self.controller is not None:
+                self.controller._last_turn_should_end = False
+            self.is_awake = False
+            self._pending_prefix = ''
+            if self.controller is not None and self.is_listening and not self._stop_event.is_set():
+                self._update_board_led('listening')
 
     def _finish_turn(self, text, *, resume_capture=True):
         ctrl_ended = (getattr(self.controller, '_last_turn_should_end', False) is True)
