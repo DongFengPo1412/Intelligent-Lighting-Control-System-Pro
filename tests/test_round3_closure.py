@@ -243,6 +243,38 @@ class F17F18MicroLightTests(unittest.TestCase):
         game.start()
         check(5)
 
+    def test_return_to_spawn_does_not_count_a_phantom_biome(self):
+        dt = 16667 / 1_000_000
+        g = Game101MicroLight()
+        g.set_replay_seed(1)
+        g.start()
+        g.update(dt, KEY_UP, KEY_UP)
+        for key in (KEY_RIGHT, KEY_LEFT):
+            for step in range(46):
+                g.update(dt, key, key if not step else 0)
+        self.assertAlmostEqual(g.player_x, 0.0, places=10)
+        self.assertEqual((g.biomes_visited, g.score, g.progress()), (1, 0, 14))
+
+        # A real step over the boundary still awards exactly one visit.
+        g.update(dt, KEY_LEFT, KEY_LEFT)
+        self.assertLess(g.player_x, -0.08)
+        self.assertEqual((g.biomes_visited, g.score, g.progress()), (65, 100, 28))
+        g.update(dt, KEY_RIGHT, KEY_RIGHT)
+        g.update(dt, KEY_LEFT, KEY_LEFT)
+        self.assertEqual(g.score, 100)
+
+    def test_biome_roundoff_does_not_turn_three_visits_into_a_timeout_win(self):
+        for x, state in ((-4.44e-16, g101.STATE_GAMEOVER), (-0.01, g101.STATE_VICTORY)):
+            with self.subTest(x=x):
+                g = Game101MicroLight()
+                g.set_replay_seed(1)
+                g.start()
+                g.biomes_visited = 0b111
+                g.elapsed = 180.0
+                g.player_x = x
+                g.update(0.016667, 0, 0)
+                self.assertEqual(g.state, state)
+
     def test_negative_biome_floor_division(self):
         g = Game101MicroLight()
         g.set_replay_seed(2026)

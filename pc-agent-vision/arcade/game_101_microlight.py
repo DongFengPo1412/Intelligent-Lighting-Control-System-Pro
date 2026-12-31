@@ -611,7 +611,10 @@ class Game101MicroLight(BatchCartridge):
             self._spawn_ambient_enemy()
         self._update_enemies(dt)
 
-        cur_biome = self.get_biome(math.floor(self.player_x))
+        # Roundoff can place a round trip just below a tile boundary.
+        # Snap only the visit check, leaving movement and collisions untouched.
+        tile_x = math.floor(round(self.player_x, 9))
+        cur_biome = self.get_biome(tile_x)
         if not (self.biomes_visited & (1 << cur_biome)):
             self.biomes_visited |= 1 << cur_biome
             self.award(100)
