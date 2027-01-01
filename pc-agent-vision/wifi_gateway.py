@@ -12,6 +12,7 @@ import hashlib
 import base64
 from pathlib import Path
 from typing import Optional, Dict, Any, List
+from turn_scope import command_cancelled
 
 
 class WiFiGateway:
@@ -295,6 +296,9 @@ class WiFiGateway:
         if retries is None:
             retries = int(os.environ.get("KURISU_UDP_RETRIES", "2"))
         with self._send_lock:
+            if command_cancelled():
+                self.last_result = {"status": "error", "error": "turn_cancelled"}
+                return False
             if not self.sock or not self.is_running or not cmd_str.strip():
                 self.last_result = {"status": "error", "error": "transport_unavailable"}
                 return False
@@ -388,6 +392,9 @@ class WiFiGateway:
                     attempts+=1
                     for ip in pending["targets"]:
                         try:
+                            if command_cancelled():
+                                self.last_result = {"status": "error", "error": "turn_cancelled"}
+                                return False
                             self.sock.sendto(data, (ip, self.port))
                         except OSError:
                             continue

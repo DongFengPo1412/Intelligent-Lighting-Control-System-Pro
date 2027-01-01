@@ -18,6 +18,8 @@ import threading
 import time
 import unicodedata
 
+from turn_scope import check_command
+
 
 EXTENSIONS = {".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac"}
 
@@ -411,6 +413,7 @@ class LibraryPlayback:
         if order is not None and order not in ("sequential", "shuffle"):
             raise ValueError("播放顺序无效。")
         with self.operations, self.state:
+            check_command()
             if repeat is not None:
                 self.repeat = repeat
             if order is not None and order != self.order:
@@ -437,6 +440,7 @@ class LibraryPlayback:
         if not self.library.get(track_id):
             raise ValueError("曲目不存在。")
         with self.operations:
+            check_command()
             ids = (
                 [track_id]
                 if single
@@ -523,6 +527,7 @@ class LibraryPlayback:
 
     def step(self, direction):
         with self.operations:
+            check_command()
             if not self.queue:
                 raise ValueError("还没有播放列表，请先点一首歌。")
             index = (self.cursor + direction) % len(self.queue)
@@ -536,12 +541,14 @@ class LibraryPlayback:
 
     def pause(self):
         with self.operations:
+            check_command()
             self.player.pause()
             self.generation += 1
         return self.status()
 
     def resume(self):
         with self.operations:
+            check_command()
             if self.player.running and not getattr(self.player, "stop_pending", False):
                 return self.status()
             if not getattr(self.player, "_full_pcm", b"") and self.current:
@@ -571,6 +578,7 @@ class LibraryPlayback:
 
     def stop(self, restore=True):
         with self.operations:
+            check_command()
             self.generation += 1
             self.player.stop()
             if restore:

@@ -169,12 +169,7 @@ class ProApi:
                     result = {"removed": self.agent.memory.forget(data["id"])}
                 elif data.get("clear") is True:
 
-                    def clear():
-                        with self.agent._chat_lock:
-                            self.agent.memory.clear()
-                            self.agent.history = self.agent.history[:1]
-
-                    await asyncio.to_thread(clear)
+                    await asyncio.to_thread(self.agent.clear_memory)
                     result = {"cleared": True}
                 else:
                     result = {

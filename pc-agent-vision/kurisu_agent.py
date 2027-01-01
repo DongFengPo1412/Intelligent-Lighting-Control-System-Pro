@@ -23,6 +23,7 @@ from light_controller import get_light_controller
 from semantic_control import SemanticControl, ARGUMENTS, describe_action, cancel_game_request, hold_game_request
 from arcade_catalog import has_numbered_device_object
 from memory_store import configured_memory
+from turn_scope import CommandCancelled, pending_command
 
 def get_voice_engine():
     from voice_engine import get_voice_engine as factory
@@ -75,6 +76,38 @@ class KurisuAgent:
         api_base = getattr(self, 'api_base', '') or ''
         return "11434" in api_base or "ollama" in api_base.lower()
 
+    def clear_memory(self, *, keep_turn=None):
+        """Invalidate pending replies under the same lock used to commit them."""
+        with self._chat_lock:
+            if keep_turn is None or keep_turn != self._active_turn_id:
+                cancel = getattr(self, '_active_turn_internal_cancel', None)
+                if cancel is not None:
+                    cancel.set()
+                self._active_turn_id = None
+                self._pending_speech = None
+            self.memory.clear()
+            self.history = self.history[:1]
+            self._current_user_message = ''
+
+    def _record_turn(self, turn_id, *, timings=None, **fields):
+        with self._chat_lock:
+            if turn_id is not None and (turn_id != self._active_turn_id or self._cancel_turn.is_set()):
+                return
+            if timings:
+                self.last_turn_timings.update(timings)
+            for name, value in fields.items():
+                setattr(self, name, value)
+
+    def turn_snapshot(self):
+        """Called on the same executor thread immediately after chat()."""
+        with self._chat_lock:
+            if (getattr(self._chat_context, 'turn_id', None) != self._active_turn_id
+                    or self._cancel_turn.is_set()):
+                return None
+            return dict(model_error=self.last_model_error,
+                        translation_error=self.last_translation_error,
+                        tts_error=self.last_tts_error, timings=dict(self.last_turn_timings))
+
     def _execute_action(self, name, arguments):
         cancel=getattr(self,'_cancel_turn',None)
         if cancel and cancel.is_set():return {'status':'error','error':'turn_cancelled'}
@@ -85,7 +118,7 @@ class KurisuAgent:
             target_gid = 33 if arguments.get('mode') == 19 else 41
 
         if target_gid is not None:
-            last_msg = getattr(self, '_current_user_message', '')
+            last_msg = getattr(self._chat_context, 'message', getattr(self, '_current_user_message', ''))
             if last_msg:
                 from semantic_control import extract_negated_games
                 all_neg, neg_games = extract_negated_games(last_msg)
@@ -98,9 +131,10 @@ class KurisuAgent:
                     print(f"[安全拦截] 阻止执行与本轮用户明确否定冲突的游戏指令: {name}={arguments}")
                     return {'status': 'error', 'error': 'negated_by_user', 'message': f'Game #{gid} was negated by user'}
         key = (name, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
-        if key not in self._tool_results:
-            self._tool_results[key] = execute_tool(name, arguments)
-        return self._tool_results[key]
+        results = getattr(self._chat_context, "tool_results", self._tool_results)
+        if key not in results:
+            results[key] = execute_tool(name, arguments)
+        return results[key]
 
     def _action_failures(self):
         return [result for result in self._tool_results.values()
@@ -110,6 +144,7 @@ class KurisuAgent:
         from conversation_session import ConversationSession
 
         # The executor may handle overlapping voice and web turns.
+        self._chat_context.turn_id = None
         self._chat_context.should_end = False
         self._chat_context.music_attempt = None
         turn_internal_cancel = threading.Event()
@@ -137,11 +172,14 @@ class KurisuAgent:
             self._turn_counter = getattr(self, '_turn_counter', 0) + 1
             turn_id = self._turn_counter
             self._active_turn_id = turn_id
+            self._chat_context.turn_id = turn_id
             self._active_turn_internal_cancel = turn_internal_cancel
             self._speak_turn = speak
             self._cancel_turn = turn_cancel
             self._pending_speech = None
             self._tool_results = {}
+            self._chat_context.tool_results = self._tool_results
+            self._chat_context.message = user_message
             self.last_model_error = None
             self.last_translation_error = None
             self.last_tts_error = None
@@ -172,8 +210,7 @@ class KurisuAgent:
                     self.memory.remember(remember.group(1))
                 shortcut_reply = self._finish_reply('我记住了，可以在记忆管理中查看或删除。\n覚えたわ。記憶の管理画面で確認や削除ができるわよ。', turn_id=turn_id)
             elif re.fullmatch(r'(?:请?帮我)?(?:清空|清除)(?:所有|全部)?记忆[。！!.!?\s]*', user_message.strip()):
-                self.history = self.history[:1]
-                self.memory.clear()
+                self.clear_memory(keep_turn=turn_id)
                 shortcut_reply = self._finish_reply('已清空保存的记忆和当前对话记录。\n保存した記憶と現在の会話履歴を消去したわ。', turn_id=turn_id)
 
             if shortcut_reply is None:
@@ -230,7 +267,13 @@ class KurisuAgent:
             else:
                 music_commands = getattr(self, 'music_commands', None)
                 if music_commands:
-                    music_result = music_commands.handle(user_message)
+                    try:
+                        with pending_command(turn_cancel):
+                            music_result = music_commands.handle(user_message)
+                    except CommandCancelled:
+                        return ''
+                    if turn_cancel.is_set():
+                        return ''
                     if music_result is not None:
                         self._chat_context.music_attempt = music_result.get("music_attempt")
                         reply = self._finish_reply(
@@ -247,11 +290,10 @@ class KurisuAgent:
                         return ''
                     planning_started = time.perf_counter()
                     plan = self.semantic.plan(user_message, context)
-                    self.last_turn_timings['planning_ms'] = round((time.perf_counter() - planning_started) * 1000, 1)
+                    self._record_turn(turn_id, timings={'planning_ms': round((time.perf_counter() - planning_started) * 1000, 1)})
                     print(f'[语义控制计划]: {json.dumps(plan, ensure_ascii=False)}')
                 except Exception as error:
-                    if self._active_turn_id == turn_id:
-                        self.last_model_error = str(error)
+                    self._record_turn(turn_id, last_model_error=str(error))
                     print(f'[语义规划错误]: {type(error).__name__}: {error}')
                     reply = self._finish_reply(
                         '控制意图暂时无法确认，请稍后重试。\n操作の意図を確認できなかったわ。少し待ってからもう一度お願い。',
@@ -280,7 +322,8 @@ class KurisuAgent:
                                 return ''
                             tool, value = action['tool'], action['value']
                             arguments = {ARGUMENTS[tool]: value} if tool in ARGUMENTS else {}
-                            result = self._execute_action(tool, arguments)
+                            with pending_command(turn_cancel):
+                                result = self._execute_action(tool, arguments)
                             if result.get('status') not in ('success', 'ok'):
                                 hw_ok = False
                                 if result.get('error') == 'stale_arcade':
@@ -306,12 +349,12 @@ class KurisuAgent:
                             # The planner already interpreted the instruction and
                             # the device ACK confirmed it. Do not pay for another
                             # LLM request before the first audible confirmation.
-                            self.last_turn_timings['reply_route'] = 'acknowledged_control'
+                            self._record_turn(turn_id, timings={'reply_route': 'acknowledged_control'})
                             reply = self._finish_reply(fallback, turn_id=turn_id)
                     else:
                         reply = self._converse(user_message=user_message, turn_id=turn_id, cancelled=turn_cancel)
 
-        self.last_turn_timings['total_ms'] = round((time.perf_counter() - turn_started) * 1000, 1)
+        self._record_turn(turn_id, timings={'total_ms': round((time.perf_counter() - turn_started) * 1000, 1)})
 
         with self._chat_lock:
             if self._active_turn_id == turn_id and not turn_cancel.is_set():
@@ -371,28 +414,29 @@ class KurisuAgent:
             else:
                 self.voice.speak(speech_text or reply, block=True)
         except Exception as exc:
-            if turn_id is None or self._active_turn_id == turn_id:
-                self.last_tts_error = str(exc)
-            return reply
+            self._record_turn(turn_id, last_tts_error=str(exc))
+            return '' if cancel is not None and cancel.is_set() else reply
         if cancel is not None and cancel.is_set():
             return ''
         if turn_id is not None and self._active_turn_id != turn_id:
             return ''
-        speech_timings = getattr(self.voice, 'last_speech_timings', {})
-        if not isinstance(speech_timings, dict):
-            speech_timings = {}
-        self.last_turn_timings.update(speech_timings)
-        first_pcm = speech_timings.get('first_pcm_ms')
-        if first_pcm is not None:
-            self.last_turn_timings['first_audio_dispatch_ms'] = round(
-                (dispatch_started-self._turn_started)*1000 + first_pcm, 1)
-        self.last_tts_error = getattr(self.voice, 'last_tts_error', None)
-        self.last_translation_error = getattr(self.voice, 'last_translation_error', None)
-        if getattr(self.voice, 'chinese_first', False) and not speech_text:
-            spoken = getattr(self.voice, 'last_spoken_text', '')
-            if spoken:
-                reply = spoken
-                with self._chat_lock:
+        with self._chat_lock:
+            if turn_id is not None and (self._active_turn_id != turn_id or (cancel and cancel.is_set())):
+                return ''
+            speech_timings = getattr(self.voice, 'last_speech_timings', {})
+            if not isinstance(speech_timings, dict):
+                speech_timings = {}
+            self.last_turn_timings.update(speech_timings)
+            first_pcm = speech_timings.get('first_pcm_ms')
+            if first_pcm is not None:
+                self.last_turn_timings['first_audio_dispatch_ms'] = round(
+                    (dispatch_started-self._turn_started)*1000 + first_pcm, 1)
+            self.last_tts_error = getattr(self.voice, 'last_tts_error', None)
+            self.last_translation_error = getattr(self.voice, 'last_translation_error', None)
+            if getattr(self.voice, 'chinese_first', False) and not speech_text:
+                spoken = getattr(self.voice, 'last_spoken_text', '')
+                if spoken:
+                    reply = spoken
                     for msg in reversed(self.history):
                         if msg.get('role') == 'assistant' and (turn_id is None or msg.get('_turn_id') == turn_id):
                             msg['content'] = reply
@@ -468,7 +512,7 @@ class KurisuAgent:
         try:
             recalled = self.memory.search(user_query)
         except Exception as error:
-            self.last_model_error = 'Memory retrieval unavailable: ' + str(error)
+            self._record_turn(turn_id, last_model_error='Memory retrieval unavailable: ' + str(error))
             recalled = []
 
         address_profile = None
@@ -606,7 +650,7 @@ class KurisuAgent:
             generation_started = time.perf_counter()
             with opener.open(request, timeout=40) as response:
                 result = json.loads(response.read().decode('utf-8'))
-            self.last_turn_timings['generation_ms'] = round((time.perf_counter()-generation_started)*1000,1)
+            self._record_turn(turn_id, timings={'generation_ms': round((time.perf_counter()-generation_started)*1000,1)})
             if (cancelled and cancelled.is_set()) or (turn_id is not None and self._active_turn_id != turn_id):
                 return ''
             message = result.get('message') or result.get('choices', [{}])[0].get('message', {})
@@ -633,20 +677,20 @@ class KurisuAgent:
                 translation_started = time.perf_counter()
                 raw_ja = self.voice._translate_zh_to_ja_kurisu(zh)
                 ja = clean_production_prose(raw_ja, lang='ja') if raw_ja else ''
-                self.last_turn_timings['translation_ms'] = round((time.perf_counter()-translation_started)*1000,1)
+                self._record_turn(turn_id, timings={'translation_ms': round((time.perf_counter()-translation_started)*1000,1)})
 
             if not ja:
                 if fallback_reply:
                     return self._finish_reply(fallback_reply, turn_id=turn_id)
-                self.last_translation_error = (
+                self._record_turn(turn_id, last_translation_error=(
                     getattr(self.voice, 'last_translation_error', None)
                     or '日语翻译失败，未使用固定台词替代'
-                )
+                ))
                 should_speak = bool(getattr(self.voice, 'chinese_first', False))
                 return self._finish_reply(zh, turn_id=turn_id, speak=should_speak)
             return self._finish_reply(zh + '\n' + ja, turn_id=turn_id)
         except Exception as error:
-            self.last_model_error = str(error)
+            self._record_turn(turn_id, last_model_error=str(error))
             if fallback_reply:
                 return self._finish_reply(fallback_reply, turn_id=turn_id)
             return self._finish_reply('本地模型暂时无法回复，请稍后再试。\nローカルモデルは今応答できないわ。後でもう一度試して。', turn_id=turn_id)

@@ -12,6 +12,7 @@ from typing import Optional, Dict, Any, Callable
 import serial
 import serial.tools.list_ports
 from pro_control import ProControlMixin, DIRECT_MODES, integer
+from turn_scope import command_cancelled
 
 
 class ArcadeSelectionChanged(RuntimeError):
@@ -21,6 +22,8 @@ class ArcadeSelectionChanged(RuntimeError):
 def _display_command(controller, payload, send):
     """Order acknowledged display changes with the music player's final restore."""
     music = getattr(controller, "_music_player", None)
+    if command_cancelled():
+        return False
     if music is None or not isinstance(payload, dict):
         return send()
     cmd = str(payload.get("cmd", "")).lower()
@@ -32,6 +35,8 @@ def _display_command(controller, payload, send):
     if not changes_mode:
         return send()
     with music.display_lock:
+        if command_cancelled():
+            return False
         reply = send()
         if reply is True or (isinstance(reply, dict) and reply.get("status") == "ok"):
             mode = payload.get("val", payload.get("mode")) if cmd == "mode" else None
@@ -46,18 +51,28 @@ def _display_command(controller, payload, send):
 def _manual_display(controller, mode, send):
     """Suspend stale vision frames before dispatch, then reconcile on failure."""
     arbiter = getattr(controller, "_arbiter", None)
-    if arbiter:
-        arbiter.claim_user()
     hub = getattr(controller, "_vision_hub", None)
     if not hub:
-        return send()
+        if command_cancelled():
+            return False
+        if arbiter:
+            arbiter.claim_user()
+        return False if command_cancelled() else send()
     # Serialize the intent and its dispatch with automatic display writes.
     # Never hold the vision state lock during board I/O.
     with hub.display_lock:
+        if command_cancelled():
+            return False
         restore = hub.pet_restore_state() if mode != 31 else None
+        if command_cancelled():
+            return False
+        if arbiter:
+            arbiter.claim_user()
         epoch = hub.manual_mode(mode)
         accepted = False
         try:
+            if command_cancelled():
+                return False
             reply = send()
             accepted = reply is True or (isinstance(reply, dict) and reply.get("status") == "ok")
             return reply
@@ -713,6 +728,8 @@ class LightController(ProControlMixin):
             }
         elif hasattr(session, 'legacy_control'):
             res = _manual_display(self, 32, lambda: session.legacy_control(gid, 'start'))
+            if res is False:
+                return {"status": "error", "error": "turn_cancelled"}
             if res.get('status') == 'ok':
                 return {
                     "status": "ok",

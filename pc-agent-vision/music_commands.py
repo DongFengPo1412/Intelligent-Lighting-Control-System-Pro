@@ -4,6 +4,7 @@ import random
 import re
 
 from music_library import normalized, search_words
+from turn_scope import CommandCancelled, check_command
 
 
 def parse_music_request(text, *, include_mentions=False):
@@ -213,6 +214,8 @@ class MusicCommands:
                     return self.reply("请先点歌，再按列出的候选编号选择。")
                 return self.started(self.playback.play(choices[number - 1]["id"]))
             return self.select(request["query"], request.get("collection", False))
+        except CommandCancelled:
+            raise
         except (OSError, ValueError, ConnectionError, RuntimeError) as exc:
             return self.reply("音乐操作失败：" + str(exc), speak=False, error=True)
 
@@ -237,6 +240,7 @@ class MusicCommands:
                 if top["strong_match"] and distinct:
                     matches = [top]
                 else:
+                    check_command()
                     self.playback.candidates = suggestions
                     return self.reply(
                         "可能是以下歌曲，请说“播放第几首”确认：\n"
@@ -274,6 +278,7 @@ class MusicCommands:
             matches = exact
         if len(matches) == 1:
             return self.started(self.playback.play(matches[0]["id"]))
+        check_command()
         self.playback.candidates = matches[:10]
         lines = [
             f"{i + 1}. {self.label(t)}" for i, t in enumerate(self.playback.candidates)

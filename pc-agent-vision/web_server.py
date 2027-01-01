@@ -571,9 +571,10 @@ async def run_chat(message: str, cancelled=None):
                         print(f"[WebServer] 恢复收音异常: {resume_ex}")
 
             music_attempt = None
+            turn_status = None
 
             def _sync_chat_worker():
-                nonlocal worker_started, music_attempt
+                nonlocal worker_started, music_attempt, turn_status
                 th = threading.current_thread()
                 if 'active_chat_threads' in globals():
                     active_chat_threads.add(th)
@@ -599,6 +600,11 @@ async def run_chat(message: str, cancelled=None):
                             raise
                         reply = agent.chat(message)
                     context = getattr(agent, "_chat_context", None)
+                    if getattr(context, "turn_id", None) is not None and hasattr(type(agent), "turn_snapshot"):
+                        turn_status = agent.turn_snapshot()
+                        if turn_status is None:
+                            turn_cancel.set()
+                            return None
                     if (web_input and getattr(context, "should_end", False) is True
                             and listener is pause_target and not shutting_down):
                         pause_target.finish_web_farewell(
@@ -630,8 +636,10 @@ async def run_chat(message: str, cancelled=None):
 
         try:
             response_text = await executor_fut
-            if turn_cancel.is_set():
+            if effective_cancel.is_set():
                 raise asyncio.CancelledError()
+            if turn_status is not None:
+                return dict(reply=response_text, music_attempt=music_attempt, **turn_status)
             return {
                 "reply": response_text,
                 "music_attempt": music_attempt,

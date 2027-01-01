@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 import numpy as np
 
+from turn_scope import CommandCancelled, check_command, command_cancelled
+
 
 class MusicFeatures:
     def __init__(self, sample_rate=16000, size=1024):
@@ -279,7 +281,10 @@ class MusicPlayer:
     def _play(self, raw, fluid=True, start_offset=0.0, _decoded_pcm=None, *, automatic=False):
         if type(fluid) is not bool:
             raise ValueError("Music visual must be fluid or spectrum")
+        check_command()
         pcm = _decoded_pcm if _decoded_pcm is not None else decode_audio(raw)
+        # Decode can outlive its web/voice request. Do not stop the current track.
+        check_command()
         self._stop(keep_paused=True)
         duration = len(pcm) / 32000
         start_offset = min(duration, max(0.0, float(start_offset)))
@@ -289,9 +294,11 @@ class MusicPlayer:
         ready = threading.Event()
         cancel = _PlaybackAttempt()
 
+        committed = False
+
         def play_when_ready():
             ready.wait()
-            if self.cancel is cancel:
+            if self.cancel is cancel and committed:
                 try:
                     self._run(pcm, resume_listener, start_sample)
                 finally:
@@ -306,6 +313,7 @@ class MusicPlayer:
         worker = threading.Thread(target=play_when_ready, daemon=True)
         try:
             with self.capture_lock:
+                check_command()
                 if listener and listener.is_listening:
                     if hasattr(listener, "prepare_music"):
                         listener.prepare_music()
@@ -316,11 +324,13 @@ class MusicPlayer:
                 # No display change until a worker exists. A rejected command
                 # releases the waiting worker without publishing or sending PCM.
                 with self.display_lock:
+                    check_command()
                     # A queue transition needs no mode write. Another client or a
                     # lost ACK can leave our local ownership token out of date.
                     # Carry it only for the board-checked restore at queue end.
                     if not automatic and not self.controller.set_mode(30 if fluid else 15):
                         raise ConnectionError("Board rejected music mode")
+                    check_command()
                     owns_display = not automatic or self.display_owner is self.cancel
                     self.display_owner = cancel if owns_display else None
                     self.thread = worker
@@ -351,8 +361,27 @@ class MusicPlayer:
         except Exception as exc:
             # The library must still publish the track this worker will play.
             self.error = str(exc)
-        finally:
+        # Resuming capture can block after the board ACK. A superseded
+        # request must not release its worker or install a queue watcher.
+        if command_cancelled():
+            with self.capture_lock, self.display_lock:
+                cancel.set()
+                if self.display_owner is cancel:
+                    self.display_owner = None
+                self.running = False
+                self._full_pcm = b""
+                self._position = self.duration = 0.0
+                self.controller._music_wake_active = False
+                suspended = listener and getattr(listener, "_music_suspended", False)
             ready.set()
+            worker.join()
+            if suspended:
+                listener.finish_music()
+            elif resume_listener and resume_listener.is_listening and resume_listener.is_paused:
+                resume_listener.resume()
+            raise CommandCancelled("Playback request superseded")
+        committed = True
+        ready.set()
 
     def pause(self):
         with self.operations:
