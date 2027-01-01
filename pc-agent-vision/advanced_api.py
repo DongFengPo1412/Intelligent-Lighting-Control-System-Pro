@@ -81,19 +81,43 @@ class ProApi:
             self._scan_worker.start()
 
     def music_status(self):
-        result = self.playback.status()
-        result.update(
-            running=self.music.running,
-            sending=bool(self.music.running and getattr(self.music.cancel, "sent_bytes", 0)),
-            features=self.music.features,
-            visual_fluid=self.music.visual_fluid,
-            analysis=self.music.analysis_stats,
-            library=self.library.status(),
-            gain=self.music.gain,
-            highpass_hz=self.music.highpass_hz,
-            voice_wake=bool(getattr(self.controller, "_music_wake_active", False)),
-        )
-        return result
+        # Polling runs on the event loop. A worker may be decoding, awaiting
+        # a device ACK or handing off capture before publishing its queue.
+        queue, player = self.playback, self.music
+        if queue.operations.acquire(blocking=False):
+            try:
+                if player.operations.acquire(blocking=False):
+                    try:
+                        result = queue.status()
+                        phase = queue.playback_phase()
+                        listener = getattr(self.controller, "_voice_listener", None)
+                        wake = getattr(listener, "music_wake_active", None)
+                        result.update(
+                            transitioning=False, phase=phase, running=player.running,
+                            sending=phase == "sending", features=player.features,
+                            visual_fluid=player.visual_fluid, analysis=player.analysis_stats,
+                            library=self.library.status(), gain=player.gain, highpass_hz=player.highpass_hz,
+                            voice_wake=bool(wake and wake()),
+                        )
+                        return result
+                    finally:
+                        player.operations.release()
+            finally:
+                queue.operations.release()
+        return dict(transitioning=True, phase="transitioning", current=None,
+                    queue_count=0, queue_index=-1, music_attempt=None, candidates=[],
+                    running=False, sending=False, paused=False, stop_pending=player.stop_pending,
+                    duration=0, position=0, error=None, features={}, analysis={},
+                    visual_fluid=None, voice_wake=False, library={},
+                    gain=player.gain, highpass_hz=player.highpass_hz)
+
+    def _music_command(self, command, *args):
+        # Unlike polling, an HTTP command must return its own committed state.
+        # Run both steps in the worker before another queue operation can start.
+        with self.playback.operations:
+            command(*args)
+            with self.music.operations:
+                return self.music_status()
 
     async def _life_clock(self):
         from datetime import datetime
@@ -387,21 +411,21 @@ class ProApi:
             elif action == "music":
                 operation = data.get("action")
                 if data.get("stop") or operation == "stop":
-                    await asyncio.to_thread(self.playback.stop)
+                    result = await asyncio.to_thread(self._music_command, self.playback.stop)
                 elif operation == "pause":
-                    await asyncio.to_thread(self.playback.pause)
+                    result = await asyncio.to_thread(self._music_command, self.playback.pause)
                 elif operation == "resume":
-                    await asyncio.to_thread(self.playback.resume)
+                    result = await asyncio.to_thread(self._music_command, self.playback.resume)
                 elif operation == "seek" or "seek" in data:
                     target_pos = data["seek"] if "seek" in data else data.get("position")
-                    await asyncio.to_thread(self.playback.seek, target_pos)
+                    result = await asyncio.to_thread(self._music_command, self.playback.seek, target_pos)
                 elif operation in ("next", "previous"):
-                    await asyncio.to_thread(
-                        self.playback.step, 1 if operation == "next" else -1
+                    result = await asyncio.to_thread(
+                        self._music_command, self.playback.step, 1 if operation == "next" else -1
                     )
                 elif operation == "options":
-                    await asyncio.to_thread(
-                        self.playback.set_options, data.get("repeat"), data.get("order")
+                    result = await asyncio.to_thread(
+                        self._music_command, self.playback.set_options, data.get("repeat"), data.get("order")
                     )
                 elif operation == "gain" or "gain" in data:
                     new_gain = float(data.get("gain", 1.0))
@@ -412,9 +436,10 @@ class ProApi:
                         raise ValueError("Speaker highpass must be in 60..400 Hz")
                     self.music.gain = new_gain
                     self.music.highpass_hz = highpass
+                    result = self.music_status()
                 elif "track_id" in data:
-                    await asyncio.to_thread(
-                        self.playback.play,
+                    result = await asyncio.to_thread(
+                        self._music_command, self.playback.play,
                         data["track_id"],
                         data.get("visual", "fluid"),
                         data.get("scope", ""),
@@ -434,7 +459,6 @@ class ProApi:
                     raise ValueError(
                         "Specify stop or an uploaded track; upload files via /api/pro/music-upload"
                     )
-                result = self.music_status()
             else:
                 raise ValueError("Unknown operation")
             return web.json_response(result)

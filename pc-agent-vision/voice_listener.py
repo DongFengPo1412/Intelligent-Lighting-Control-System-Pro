@@ -97,6 +97,7 @@ class VoiceListener:
         self._turn_in_flight = False
         self._wake_ack_active = False
         self._music_monitor = False
+        self._music_capture = None
         self._music_suspended = False
         self.music_wake_ready = False
         self.last_awake_time = 0.0
@@ -373,10 +374,26 @@ class VoiceListener:
             self._update_board_led('active')
             print('[语音状态] listening: 唤醒应答结束，等待下一句话')
 
+    def music_wake_active(self):
+        """Only the capture session and connection that acknowledged this attempt."""
+        owner = getattr(self, "_music_capture", None)
+        if not owner or not self._music_monitor or not self.is_listening or self._stop_event.is_set():
+            return False
+        player, attempt, generation, connection = owner
+        audio = getattr(self.controller, "_network_audio", None)
+        return (self.controller._voice_listener is self
+                and self.controller._music_player is player and player.running
+                and player.cancel is attempt and not attempt.is_set()
+                and self._session_generation == generation
+                and self.controller._mic_enabled and self.controller.audio_connected
+                and getattr(audio, "closed", None) is connection)
+
     def _interrupt_enabled(self):
         # General speech interruption must never override the music opt-out.
         music = getattr(self.controller, '_music_player', None)
         if getattr(music, 'running', False) or getattr(self, '_music_suspended', False):
+            if getattr(self, "_music_capture", None):
+                return self.music_wake_active()
             return self._music_monitor
         return self.duplex or self._music_monitor
 
@@ -461,8 +478,34 @@ class VoiceListener:
                 self._music_suspended = True
                 self.is_paused = True
                 self.is_awake = False
-                self._music_monitor = self.music_wake_ready
-                self.controller.enable_mic(self._music_monitor)
+                attempt = getattr(player, "cancel", None)
+                self._music_monitor = self.controller._music_wake_active = False
+                self._music_capture = None
+                audio = getattr(self.controller, "_network_audio", None)
+                connection = getattr(audio, "closed", None)
+                try:
+                    confirmed = self.controller.enable_mic(self.music_wake_ready)
+                except (OSError, RuntimeError):
+                    return
+                if (not self.music_wake_ready or confirmed is False
+                        or generation != self._session_generation or resume_turn != self._active_turn_id
+                        or not self.is_listening or self._stop_event.is_set()
+                        or player is not getattr(self.controller, "_music_player", None)
+                        or not player.running or attempt is not getattr(player, "cancel", None)):
+                    return
+                # Older capture adapters have no attempt or acknowledgement.
+                # Their local monitor flag must never advertise device readiness.
+                if attempt is None:
+                    self._music_monitor = True
+                    return
+                if (confirmed is not True or attempt.is_set()
+                        or getattr(self.controller, "_voice_listener", None) is not self
+                        or audio is not getattr(self.controller, "_network_audio", None)
+                        or connection is not getattr(audio, "closed", None)):
+                    return
+                self._music_capture = (player, attempt, generation, connection)
+                self._music_monitor = True
+                self.controller._music_wake_active = self.music_wake_active()
                 return
             self._resume_capture()
 
@@ -491,7 +534,8 @@ class VoiceListener:
         self.music_wake_ready = (os.environ.get('KURISU_MUSIC_WAKE', '1') != '0'
             and self.controller.audio_transport == 'wifi'
             and self.wake_detector is not None and self.whisper_model is not None)
-        self.controller._music_wake_active = self.music_wake_ready
+        self._music_capture = None
+        self._music_monitor = self.controller._music_wake_active = False
         self._barge_audio.clear()
         if self.music_wake_ready:
             from echo_cancellation import EchoCanceller
@@ -506,6 +550,7 @@ class VoiceListener:
         return self._finish_music_locked()
 
     def _finish_music_locked(self):
+        self._music_capture = None
         self._music_monitor = self._music_suspended = False
         woke, pending = self._barge_woke, self._barge_pending
         keyword = getattr(self, '_barge_keyword', None)

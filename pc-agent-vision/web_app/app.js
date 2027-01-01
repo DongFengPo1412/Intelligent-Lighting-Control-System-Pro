@@ -747,12 +747,14 @@
     });
     const current = m.current;
     $("nowPlaying").textContent =
-      current?.title || (m.running ? "临时音源" : "选一首喜欢的歌");
+      m.transitioning ? "正在更新播放状态…" :
+        current?.title || (m.running || m.paused ? "临时音源" : "选一首喜欢的歌");
     $("nowArtist").textContent = current
       ? current.artist || current.filename || "本地曲库"
       : "由板载扬声器播放，灯光随音乐律动";
     $("playerState").textContent = m.stop_pending
       ? "STOP UNCONFIRMED"
+      : m.transitioning ? "UPDATING PLAYBACK"
       : m.running
         ? state.simulated
           ? "SIMULATED PLAYBACK"
@@ -808,11 +810,14 @@
       $("pauseResumeMusic").setAttribute("aria-label", m.running ? "暂停音乐" : "继续播放");
     }
     $("stopMusic").disabled = !state.board || (!m.running && !m.paused && !m.stop_pending);
-    $("musicVoiceHint").textContent = m.running
+    $("musicVoiceHint").textContent = m.transitioning || m.stop_pending
+      ? "正在等待播放状态确认。"
+      : m.running
       ? m.voice_wake
         ? "播放中先说“助手”，音乐停止后可说“下一首”或继续点歌。"
         : "播放中可通过网页切歌；当前没有启用音乐唤醒监听。"
       : "对板子说“助手”，再说“播放＋歌名”“播放某位歌手的歌”或“单曲循环”。";
+    if (m.transitioning) return;
     const l = m.library || {};
     $("libraryCount").textContent = l.count ?? "—";
     $("librarySettingsCount").textContent = l.root

@@ -168,15 +168,19 @@ class MusicCommands:
                 player = self.playback.player
                 with self.playback.operations, getattr(player, "operations", nullcontext()):
                     current = self.playback.current
-                    running, paused = player.running, player.paused
-                    pending = getattr(player, "stop_pending", False)
-                if pending:
+                    phase = self.playback.playback_phase()
+                if phase == "stop_pending":
                     message = "设备尚未确认音乐停止。"
-                elif running or paused:
-                    source = self.label(current) if current else "临时上传的音频"
-                    message = ("正在播放：" if running else "已暂停：") + source
-                else:
+                elif phase == "idle":
                     message = "当前没有正在播放的音乐。"
+                else:
+                    source = self.label(current) if current else "临时上传的音频"
+                    message = {
+                        "preparing": "正在准备音频：",
+                        "sending": "正在发送音频：",
+                        "simulated": "正在播放（模拟）：",
+                        "paused": "已暂停：",
+                    }[phase] + source
                 return self.reply(message, speak=False)
             if action == "stop":
                 self.playback.stop()

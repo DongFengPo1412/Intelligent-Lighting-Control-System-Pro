@@ -414,7 +414,16 @@ class MusicPlayer:
                     return self._position
                 raise ValueError("当前没有正在播放的音乐。")
             pos = self.position
-            self._stop(keep_paused=True)
+            attempt = self.cancel
+            try:
+                self._stop(keep_paused=True)
+            except ConnectionError:
+                # The local worker has exited. Keep a user's pause even at
+                # zero or EOF, but leave the device drain pending for retry.
+                if self.cancel is attempt and self.stop_pending and not self._explicit_stop:
+                    self._position = pos
+                    self.paused = True
+                raise
             self._position = pos
             self.paused = True
             return self._position

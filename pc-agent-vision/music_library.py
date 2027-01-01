@@ -408,6 +408,17 @@ class LibraryPlayback:
                 candidates=self.candidates,
             )
 
+    def playback_phase(self):
+        """Read while holding queue and player operations, in that order."""
+        player = self.player
+        if getattr(player, "stop_pending", False):
+            return "stop_pending"
+        if player.running:
+            if getattr(self.controller, "port", None) == "SIMULATION":
+                return "simulated"
+            return "sending" if getattr(player.cancel, "sent_bytes", 0) else "preparing"
+        return "paused" if player.paused else "idle"
+
     def set_options(self, repeat=None, order=None):
         if repeat is not None and repeat not in ("off", "all", "one"):
             raise ValueError("循环方式无效。")
