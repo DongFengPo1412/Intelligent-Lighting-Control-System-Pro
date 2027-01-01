@@ -12,6 +12,7 @@ import threading
 import inspect
 import uuid
 from functools import wraps
+from turn_scope import command_cancelled
 from arcade.fixed_step import FixedStepClock
 from collections import deque
 from typing import Dict, Any, Optional
@@ -411,6 +412,8 @@ class ArcadeSession:
         # 如果显式指定了离线仿真，或者明确处于 SIMULATION 纯模拟环境
         is_sim_env = getattr(self.controller, "port", None) == "SIMULATION" or force_simulation
 
+        if command_cancelled():
+            return {"status": "error", "error": "turn_cancelled"}
         if is_sim_env:
             # 显式模拟模式 (明确标记 simulated: True)
             self.keys_down = self.keys_pressed = 0
@@ -438,6 +441,8 @@ class ArcadeSession:
         from light_controller import _manual_display
         payload = {"cmd": "arcade", "action": "select", "game_id": game_id}
         res = _manual_display(self.controller, 32, lambda: self._send_esp32_command(payload))
+        if res is False:
+            return {"status": "error", "error": "turn_cancelled"}
         if res.get("status") == "ok":
             arc_data = res.get("arcade", {})
             if arc_data.get("game_id") != game_id or arc_data.get("active") is False:
@@ -459,6 +464,9 @@ class ArcadeSession:
 
     @synchronized
     def start(self, force_simulation: bool = False, *, expected_game=None) -> Dict[str, Any]:
+        # The selection may already have committed before this second lock.
+        if command_cancelled():
+            return {"status": "error", "error": "turn_cancelled"}
         if self._closed or (expected_game is not None and (
             not self.is_running or not self._matches_selection(expected_game)
         )):

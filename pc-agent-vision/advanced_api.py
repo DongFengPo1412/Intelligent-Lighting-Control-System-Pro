@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from aiohttp import web
 from mcp_server import McpSession
+from memory_store import MemoryCleared, memory_job
 from multimodal_hub import MultimodalHub
 from music_engine import MusicPlayer
 from music_library import MusicLibrary, LibraryPlayback
@@ -168,13 +169,12 @@ class ProApi:
                 if request.method == "DELETE":
                     result = {"removed": self.agent.memory.forget(data["id"])}
                 elif data.get("clear") is True:
-
                     await asyncio.to_thread(self.agent.clear_memory)
                     result = {"cleared": True}
                 else:
                     result = {
                         "id": await asyncio.to_thread(
-                            self.agent.memory.remember,
+                            memory_job(self.agent.memory, self.agent.memory.remember),
                             data["text"],
                             data.get("id"),
                             data.get("kind", "fact"),
@@ -182,16 +182,9 @@ class ProApi:
                     }
             elif action == "documents":
                 text = data["text"]
-                if not isinstance(text, str) or not 1 <= len(text) <= 100000:
-                    raise ValueError("Document length 1..100000 required")
-
-                def chunks():
-                    return [
-                        self.agent.memory.remember(text[i : i + 1000], kind="document")
-                        for i in range(0, len(text), 850)
-                    ]
-
-                ids = await asyncio.to_thread(chunks)
+                ids = await asyncio.to_thread(
+                    memory_job(self.agent.memory, self.agent.memory.remember_document), text
+                )
                 result = {"chunks": len(ids), "ids": ids}
             elif action == "canvas":
                 ok = await asyncio.to_thread(self.controller.canvas, data["hex"])
@@ -445,6 +438,8 @@ class ProApi:
             else:
                 raise ValueError("Unknown operation")
             return web.json_response(result)
+        except MemoryCleared:
+            return web.json_response({"error": "memory_cleared"}, status=409)
         except (KeyError, ValueError, TypeError, RuntimeError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
         except ConnectionError as exc:
@@ -507,7 +502,7 @@ class ProApi:
             self.sessions[sid] = (session, time.monotonic())
         else:
             session = McpSession(self.mcp_definitions, self.mcp_execute)
-        response = await asyncio.to_thread(session.dispatch, message)
+        response = await asyncio.to_thread(memory_job(self.agent.memory, session.dispatch), message)
         if (
             not sid
             and isinstance(message, dict)

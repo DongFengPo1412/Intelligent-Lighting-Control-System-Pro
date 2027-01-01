@@ -1,0 +1,221 @@
+"""Regression tests for effects that must not outlive their request."""
+
+import asyncio
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pc-agent-vision"))
+
+from arcade_runner import ArcadeSession, STATE_PLAYING, STATE_TITLE
+from kurisu_agent import KurisuAgent
+from memory_store import MemoryCleared, MemoryStore, memory_job
+from music_engine import MusicPlayer
+from music_library import LibraryPlayback
+from turn_scope import CommandCancelled, command_cancelled, pending_command
+
+
+class MemoryWrites(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "test.sqlite3"
+        self.store = MemoryStore(self.path)
+        self.addCleanup(self.store.close)
+
+    def test_queued_write_and_reused_executor(self):
+        old = memory_job(self.store, self.store.remember)
+        self.store.clear()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.assertRaises(MemoryCleared):
+                pool.submit(old, "old").result(3)
+            pool.submit(self.store.remember, "new").result(3)
+        self.assertEqual([item["text"] for item in self.store.list()], ["new"])
+
+    def test_document_preparation_crosses_clear(self):
+        entered, release = threading.Event(), threading.Event()
+        original = self.store.embed
+
+        def delay(text):
+            if "END" in text:
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return original(text)
+
+        with patch.object(self.store, "embed", delay), ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(self.store.remember_document, "a" * 1100 + "END")
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(self.store.list(), [])
+                pool.submit(self.store.clear).result(3)
+                self.store.remember("new")
+            finally:
+                release.set()
+            with self.assertRaises(MemoryCleared):
+                pending.result(3)
+        reopened = MemoryStore(self.path)
+        self.addCleanup(reopened.close)
+        self.assertEqual([row["text"] for row in reopened.list()], ["new"])
+        self.assertEqual(reopened.search("new")[0]["text"], "new")
+
+    def test_sql_failure_rolls_back_entire_document_and_preserves_previous_value(self):
+        self.store.remember("previous")
+        self.store.db.execute(
+            "CREATE TRIGGER reject_tail BEFORE INSERT ON memories WHEN NEW.text LIKE '%END' "
+            "BEGIN SELECT RAISE(ABORT, 'test'); END"
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.remember_document("a" * 1100 + "END")
+        self.assertEqual([row["text"] for row in self.store.list()], ["previous"])
+
+    def test_failed_clear_does_not_retire_pending_writes(self):
+        self.store.remember("before")
+        self.store.append_turn("user", "message")
+        queued = memory_job(self.store, self.store.remember)
+        self.store.db.execute(
+            "CREATE TRIGGER reject_clear BEFORE DELETE ON turns "
+            "BEGIN SELECT RAISE(ABORT, 'test'); END"
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.clear()
+        queued("after")
+        self.assertEqual({row["text"] for row in self.store.list()}, {"before", "after"})
+
+    def test_preference_embedding_does_not_hold_chat_or_database_lock(self):
+        agent = KurisuAgent(controller=SimpleNamespace(port="SIMULATION"), voice=Mock(),
+                            api_base="http://127.0.0.1:1/v1", api_key="unused", memory=self.store)
+        entered, release = threading.Event(), threading.Event()
+
+        def delay(text):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return [1.0]
+
+        with patch.object(self.store, "embed", delay), ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(agent.chat, "记住以后请叫我测试员", False)
+            try:
+                self.assertTrue(entered.wait(3))
+                pool.submit(agent.clear_memory).result(3)
+            finally:
+                release.set()
+            self.assertEqual(pending.result(3), "")
+        self.assertEqual(self.store.list(), [])
+        self.assertEqual(self.store.recent_turns(), [])
+
+
+class DelayedActions(unittest.TestCase):
+    def setUp(self):
+        self.controller = SimpleNamespace(port="SIMULATION")
+
+    def test_pre_stop_cannot_retire_a_replacement(self):
+        player = MusicPlayer(self.controller)
+        queue = LibraryPlayback(None, player)
+        old = player.cancel
+        player.cancel = threading.Event()
+        queue.current = {"id": "new"}
+        queue.queue = ["new"]
+        with patch.object(player, "stop") as stop:
+            queue.stop(False, expected_attempt=old)
+            stop.assert_not_called()
+            self.assertEqual(queue.generation, 0)
+            self.assertEqual(queue.queue, ["new"])
+            self.assertEqual(queue.current["id"], "new")
+            queue.stop(False)
+            stop.assert_called_once()
+            self.assertEqual(queue.generation, 1)
+
+    def test_cancellation_at_inner_playback_lock(self):
+        player = MusicPlayer(self.controller)
+        queue = LibraryPlayback(None, player)
+        cancel = threading.Event()
+        lock = Mock()
+        lock.__enter__ = Mock(side_effect=cancel.set)
+        lock.__exit__ = Mock(return_value=False)
+        with patch.object(player, "operations", lock), pending_command(cancel):
+            with self.assertRaises(CommandCancelled):
+                queue.stop(False, expected_attempt=player.cancel)
+        self.assertFalse(player.cancel.is_set())
+        self.assertEqual(queue.generation, 0)
+
+    def test_confirm_committed_stop_even_after_chat_cancellation(self):
+        player = MusicPlayer(self.controller)
+        queue = LibraryPlayback(None, player)
+        cancel = threading.Event()
+        player.stop_pending = True
+
+        def confirm(payload):
+            cancel.set()
+            self.assertEqual(payload, {"cmd": "audio_abort"})
+            self.assertFalse(command_cancelled())
+            return True
+
+        self.controller.send_json = confirm
+        with pending_command(cancel):
+            queue.stop(False, expected_attempt=player.cancel)
+            self.assertTrue(command_cancelled())
+        self.assertFalse(player.stop_pending)
+        self.assertTrue(player.cancel.is_set())
+
+    def test_selection_and_start_have_separate_commit_points(self):
+        session = ArcadeSession(self.controller)
+        session.select_game(41)
+        session.start()
+        session.keys_down, session.keys_pressed = 1, 2
+        original = session.current_cartridge
+        selection = session.selection
+        cancel = threading.Event()
+        cancel.set()
+        with pending_command(cancel):
+            self.assertEqual(session.select_game(33)["error"], "turn_cancelled")
+        self.assertIs(session.current_cartridge, original)
+        self.assertEqual((session.keys_down, session.keys_pressed), (1, 2))
+        self.assertEqual(session.selection, selection)
+        receipt = session.select_game(33)["game_status"]
+        with pending_command(cancel):
+            self.assertEqual(session.start(expected_game=receipt)["error"], "turn_cancelled")
+        self.assertEqual(session.status["state"], STATE_TITLE)
+        self.assertEqual(session.selection, selection + 1)
+        self.assertEqual(session.start(expected_game=receipt)["game_status"]["state"], STATE_PLAYING)
+
+
+class PreStopWorker(unittest.IsolatedAsyncioTestCase):
+    async def test_replacement_cancels_pre_stop_before_queue_lock_returns(self):
+        import web_server as web
+
+        player = MusicPlayer(SimpleNamespace(port="SIMULATION"))
+        player.running = True
+        queue = LibraryPlayback(None, player)
+        entered, release = threading.Event(), threading.Event()
+        original = queue.stop
+
+        def waiting(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test gate")
+            return original(*args, **kwargs)
+
+        api = SimpleNamespace(music=player, playback=queue)
+        agent = SimpleNamespace(chat=lambda *a, **kw: "ok")
+        with patch.multiple(web, agent=agent, listener=None, pro_api=api,
+                            chat_lock=asyncio.Lock(), shutting_down=False,
+                            active_chat_turn_task=None, active_chat_turn_cancel=None), \
+                patch.object(queue, "stop", waiting):
+            old = asyncio.create_task(web.run_chat("打开蓝灯"))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                new = asyncio.create_task(web.run_chat("不要暂停播放音乐"))
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await old
+            self.assertEqual((await new)["reply"], "ok")
+            self.assertTrue(player.running)
+            self.assertFalse(player.cancel.is_set())
+            self.assertEqual(queue.generation, 0)

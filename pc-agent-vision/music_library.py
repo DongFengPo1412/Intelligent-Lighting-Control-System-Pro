@@ -6,6 +6,7 @@ application data directory; audio files are never copied, renamed or modified.
 
 import hashlib
 from collections import Counter
+from contextlib import nullcontext
 from difflib import SequenceMatcher
 from functools import lru_cache
 import json
@@ -18,7 +19,7 @@ import threading
 import time
 import unicodedata
 
-from turn_scope import check_command
+from turn_scope import check_command, pending_command
 
 
 EXTENSIONS = {".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac"}
@@ -576,11 +577,19 @@ class LibraryPlayback:
                 self._watch_end()
         return self.status()
 
-    def stop(self, restore=True):
+    def stop(self, restore=True, *, expected_attempt=None):
         with self.operations:
-            check_command()
-            self.generation += 1
-            self.player.stop()
+            # Match the queue -> player lock order used by play/seek. Only an
+            # implicit chat interruption is tied to an observed playback attempt.
+            with getattr(self.player, "operations", nullcontext()):
+                check_command()
+                if expected_attempt is not None and self.player.cancel is not expected_attempt:
+                    return self.status()
+                self.generation += 1
+                # Once committed, finish draining and checking the device ACK
+                # even if the requesting turn is replaced during the join.
+                with pending_command(None):
+                    self.player.stop()
             if restore:
                 self._restore_display()
         return self.status()

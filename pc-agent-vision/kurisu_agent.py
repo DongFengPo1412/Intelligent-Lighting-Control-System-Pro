@@ -22,7 +22,7 @@ from light_tools import LIGHT_TOOL_DEFINITIONS, execute_tool
 from light_controller import get_light_controller
 from semantic_control import SemanticControl, ARGUMENTS, describe_action, cancel_game_request, hold_game_request
 from arcade_catalog import has_numbered_device_object
-from memory_store import configured_memory
+from memory_store import MemoryCleared, MemoryStore, configured_memory, memory_job
 from turn_scope import CommandCancelled, pending_command
 
 def get_voice_engine():
@@ -166,6 +166,8 @@ class KurisuAgent:
         with self._chat_lock:
             if turn_cancel.is_set():
                 return ''
+            if isinstance(self.memory, MemoryStore):
+                self.memory.write_generation()
             prev_cancel = getattr(self, '_active_turn_internal_cancel', None)
             if prev_cancel is not None:
                 prev_cancel.set()
@@ -203,17 +205,12 @@ class KurisuAgent:
 
             shortcut_reply = None
             remember = re.fullmatch(r'请?记住[：:，,\s]*(.+)', user_message.strip(), re.S)
-            if remember:
-                if hasattr(self.memory, 'remember_preference'):
-                    self.memory.remember_preference(remember.group(1))
-                else:
-                    self.memory.remember(remember.group(1))
-                shortcut_reply = self._finish_reply('我记住了，可以在记忆管理中查看或删除。\n覚えたわ。記憶の管理画面で確認や削除ができるわよ。', turn_id=turn_id)
-            elif re.fullmatch(r'(?:请?帮我)?(?:清空|清除)(?:所有|全部)?记忆[。！!.!?\s]*', user_message.strip()):
+            preference = remember.group(1) if remember else None
+            if not remember and re.fullmatch(r'(?:请?帮我)?(?:清空|清除)(?:所有|全部)?记忆[。！!.!?\s]*', user_message.strip()):
                 self.clear_memory(keep_turn=turn_id)
                 shortcut_reply = self._finish_reply('已清空保存的记忆和当前对话记录。\n保存した記憶と現在の会話履歴を消去したわ。', turn_id=turn_id)
 
-            if shortcut_reply is None:
+            if not remember and shortcut_reply is None:
                 is_query = bool(re.search(r'[?？]|什么|哪个|哪些|是谁|谁是|如何|怎样|怎么样|吗[。！!]*$|呢[。！!]*$', user_message.strip()))
                 auto_mem_pattern = (
                     r'(?:(?:我)?希望(?:你)?(?:以后)?(?:叫我|称呼我|把?我称作)|(?:我)?希望被称(?:作|呼)|'
@@ -223,12 +220,27 @@ class KurisuAgent:
                     r'我(?:最|改|也|还)?喜欢|我不再喜欢|我不喜欢|我习惯|我每天)'
                 )
                 if not is_query and os.environ.get('KURISU_AUTO_MEMORY', '1') == '1' and re.search(auto_mem_pattern, user_message.strip()):
-                    if hasattr(self.memory, 'remember_preference'):
-                        self.memory.remember_preference(user_message.strip())
-                    else:
-                        self.memory.remember(user_message, kind='preference')
+                    preference = user_message.strip()
 
-                context = [m for m in self.history[1:] if m.get('_turn_id') != turn_id or m.get('role') != 'user']
+            context = [m for m in self.history[1:] if m.get('_turn_id') != turn_id or m.get('role') != 'user']
+            if preference is not None:
+                save = memory_job(self.memory, getattr(self.memory, 'remember_preference', None)
+                                  or self.memory.remember)
+
+        # A preference can require a model call. Never hold the chat lock across it.
+        if preference is not None:
+            try:
+                with pending_command(turn_cancel):
+                    if not remember and not hasattr(self.memory, 'remember_preference'):
+                        save(preference, kind='preference')
+                    else:
+                        save(preference)
+            except MemoryCleared:
+                return ''
+            if turn_cancel.is_set():
+                return ''
+            if remember:
+                shortcut_reply = self._finish_reply('我记住了，可以在记忆管理中查看或删除。\n覚えたわ。記憶の管理画面で確認や削除ができるわよ。', turn_id=turn_id)
 
         # Execute all slow planning, music playback, LLM conversation, and blocking TTS outside _chat_lock
         # so preemption / cancellation can acquire _chat_lock without waiting for old turn's TTS.

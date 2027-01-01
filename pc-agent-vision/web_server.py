@@ -21,6 +21,8 @@ if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8')
 
 from kurisu_agent import KurisuAgent
+from memory_store import MemoryCleared, memory_job
+from turn_scope import CommandCancelled, pending_command
 from light_controller import ArcadeSelectionChanged, get_light_controller, release_light_controller
 
 # ==========================================
@@ -497,30 +499,41 @@ async def run_chat(message: str, cancelled=None):
         web_voice_turn = pause_target._active_turn_id
 
     try:
+        chat = memory_job(getattr(agent, "memory", None), agent.chat)
+        music = getattr(pro_api, 'music', None)
+        attempt = getattr(music, 'cancel', None)
+        interrupt_music = getattr(music, 'running', False) or getattr(music, 'stop_pending', False)
         async with chat_lock:
             if globals().get('shutting_down', False):
                 _finish_job("unsubmitted_cancelled", "Server is shutting down during lock wait")
                 raise RuntimeError("Server is shutting down: rejecting new chat requests")
 
-            music = getattr(pro_api, 'music', None)
-            interrupt_music = getattr(music, 'running', False) or getattr(music, 'stop_pending', False)
             if interrupt_music:
                 # Let music commands validate the request before replacing audio.
                 # Only ordinary chat needs to free the channel for speech here.
                 from music_commands import parse_music_request
                 interrupt_music = parse_music_request(message, include_mentions=True) is None
             if interrupt_music:
-                stop_fut = loop.run_in_executor(None, lambda: pro_api.playback.stop(False))
+                playback = pro_api.playback
+
+                def stop_for_chat():
+                    with pending_command(effective_cancel):
+                        playback.stop(False, expected_attempt=attempt)
+
+                stop_fut = loop.run_in_executor(None, stop_for_chat)
                 try:
                     await asyncio.shield(stop_fut)
+                except CommandCancelled:
+                    raise asyncio.CancelledError() from None
                 except asyncio.CancelledError:
+                    turn_cancel.set()
                     try:
                         await stop_fut
                     except Exception:
                         pass
                     raise
 
-            if turn_cancel.is_set():
+            if effective_cancel.is_set():
                 raise asyncio.CancelledError()
             owns_pause, need_pause_call = coordinator.prepare_pause(pause_target, this_turn_id)
             if job:
@@ -594,11 +607,11 @@ async def run_chat(message: str, cancelled=None):
 
                 try:
                     try:
-                        reply = agent.chat(message, cancelled=effective_cancel)
+                        reply = chat(message, cancelled=effective_cancel)
                     except TypeError as exc:
                         if "unexpected keyword argument 'cancelled'" not in str(exc):
                             raise
-                        reply = agent.chat(message)
+                        reply = chat(message)
                     context = getattr(agent, "_chat_context", None)
                     if getattr(context, "turn_id", None) is not None and hasattr(type(agent), "turn_snapshot"):
                         turn_status = agent.turn_snapshot()
@@ -613,6 +626,9 @@ async def run_chat(message: str, cancelled=None):
                     if reply and isinstance(attempt, str):
                         music_attempt = attempt
                     return reply
+                except MemoryCleared:
+                    turn_cancel.set()
+                    return None
                 except Exception as ex:
                     if job:
                         job.error = str(ex)
@@ -1093,7 +1109,8 @@ async def handle_ws(request: web.Request):
                                 "error": {"code": -32001, "message": "pairing_required"},
                             })
                             continue
-                        response=await asyncio.to_thread(mcp.dispatch,payload)
+                        dispatch = memory_job(getattr(agent, "memory", None), mcp.dispatch)
+                        response = await asyncio.to_thread(dispatch, payload)
                         if response:await ws.send_json(response)
                 except Exception:
                     pass

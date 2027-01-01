@@ -14,6 +14,7 @@ import time
 import uuid
 from aiohttp import web, WSMsgType
 from mcp_server import McpSession
+from memory_store import MemoryCleared, memory_job
 
 
 class OpusCodec:
@@ -160,7 +161,9 @@ class XiaoZhiConnection:
                     else:
                         future.set_result(payload.get("result", {}))
             else:
-                result = await asyncio.to_thread(self.mcp.dispatch, payload)
+                result = await asyncio.to_thread(
+                    memory_job(getattr(self.agent, "memory", None), self.mcp.dispatch), payload
+                )
                 if result is not None:
                     await self.emit("mcp", payload=result)
         elif kind == "abort":
@@ -220,8 +223,9 @@ class XiaoZhiConnection:
             if cancel.is_set() or not text:
                 return
             await self.emit("stt", text=text)
-            answer = await asyncio.to_thread(self.agent.chat, text, speak=False, cancelled=cancel)
-            if cancel.is_set():
+            chat = memory_job(getattr(self.agent, "memory", None), self.agent.chat)
+            answer = await asyncio.to_thread(chat, text, speak=False, cancelled=cancel)
+            if cancel.is_set() or not answer:
                 return
             await self.emit("llm", emotion="neutral", text=answer)
             result = await asyncio.to_thread(self.voice.synthesize_to_pcm, answer)
@@ -237,6 +241,8 @@ class XiaoZhiConnection:
                 await asyncio.sleep(max(0, start + i * self.duration / 1000 - time.monotonic()))
                 await self.ws.send_bytes(packet)
             await self.emit("tts", state="stop")
+        except MemoryCleared:
+            return
         except asyncio.CancelledError:
             raise
         except Exception as exc:

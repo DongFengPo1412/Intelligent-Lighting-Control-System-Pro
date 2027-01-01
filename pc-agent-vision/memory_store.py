@@ -4,6 +4,7 @@ An optional embedding callable enables semantic retrieval without coupling stora
 to one model/provider. Retrieved text is context only, never an executable plan.
 """
 
+from contextvars import ContextVar
 import hashlib
 import json
 import math
@@ -14,6 +15,7 @@ import threading
 import time
 from pathlib import Path
 from pro_paths import data_dir
+from turn_scope import command_cancelled
 
 
 class OllamaEmbedding:
@@ -312,6 +314,29 @@ def parse_preference_action(statement: str):
     return None
 
 
+class MemoryCleared(RuntimeError):
+    """A save was superseded before it could commit."""
+
+
+_pending_write = ContextVar("pending_memory_write", default=None)
+
+
+def memory_job(memory, function):
+    """Capture before queueing, including nested MCP calls on a reused worker."""
+    if not isinstance(memory, MemoryStore):
+        return function
+    generation = memory.write_generation()
+
+    def run(*args, **kwargs):
+        token = _pending_write.set((memory, generation))
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _pending_write.reset(token)
+
+    return run
+
+
 class MemoryStore:
     def __init__(self, path=None, embed=None):
         self.path = Path(path) if path else data_dir() / "memory.sqlite3"
@@ -321,6 +346,7 @@ class MemoryStore:
             self.embed, "name", "lexical-sha256-v1" if embed is None else "custom"
         )
         self.lock = threading.RLock()
+        self._generation = 0
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, text TEXT NOT NULL, kind TEXT NOT NULL, vector TEXT NOT NULL, updated REAL NOT NULL)"
@@ -330,7 +356,19 @@ class MemoryStore:
         )
         self.db.commit()
 
-    def remember(self, text, key=None, kind="fact"):
+    def write_generation(self):
+        """Reject work admitted before a successful clear, even if still queued."""
+        pending = _pending_write.get()
+        with self.lock:
+            if pending is not None and pending[0] is self:
+                self._check_write(pending[1])
+            return self._generation
+
+    def _check_write(self, generation):
+        if generation != self._generation or command_cancelled():
+            raise MemoryCleared("Memory write superseded")
+
+    def _prepare(self, text, key=None, kind="fact"):
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 8000:
             raise ValueError("Memory must contain 1..8000 characters")
         text = text.strip()
@@ -338,18 +376,31 @@ class MemoryStore:
         vector = list(self.embed(text))
         if not vector or len(vector) > 8192 or not all(math.isfinite(v) for v in vector):
             raise ValueError("Invalid embedding")
+        return key, text, kind, json.dumps({"provider": self.provider, "values": vector})
+
+    def _insert(self, row):
+        self.db.execute("INSERT OR REPLACE INTO memories VALUES (?,?,?,?,?)", (*row, time.time()))
+        return row[0]
+
+    def remember(self, text, key=None, kind="fact"):
+        generation = self.write_generation()
+        row = self._prepare(text, key, kind)
         with self.lock, self.db:
-            self.db.execute(
-                "INSERT OR REPLACE INTO memories VALUES (?,?,?,?,?)",
-                (
-                    key,
-                    text,
-                    kind,
-                    json.dumps({"provider": self.provider, "values": vector}),
-                    time.time(),
-                ),
-            )
-        return key
+            self._check_write(generation)
+            return self._insert(row)
+
+    def remember_document(self, text):
+        if not isinstance(text, str) or not 1 <= len(text) <= 100000:
+            raise ValueError("Document length 1..100000 required")
+        generation = self.write_generation()
+        rows = []
+        for i in range(0, len(text), 850):
+            with self.lock:
+                self._check_write(generation)
+            rows.append(self._prepare(text[i:i + 1000], kind="document"))
+        with self.lock, self.db:
+            self._check_write(generation)
+            return [self._insert(row) for row in rows]
 
     @staticmethod
     def _is_modifiable_user_pref_domain(rid: str, rkind: str, attr: str) -> bool:
@@ -407,7 +458,9 @@ class MemoryStore:
         return stripped in exact_user_sentences
 
     def remember_preference(self, text: str):
+        generation = self.write_generation()
         parsed = parse_preference_action(text)
+        parts = [parsed] if parsed else []
         if not parsed:
             if any(sep in text for sep in ('，', ',', '；', ';')):
                 clauses = [
@@ -418,88 +471,85 @@ class MemoryStore:
                 if len(clauses) >= 2:
                     sub_parsed = [parse_preference_action(c) for c in clauses]
                     if all(p and p.get('attr') in ('name', 'nickname') for p in sub_parsed):
-                        last_res = (False, None, text)
-                        for c in clauses:
-                            last_res = self.remember_preference(c)
-                        return last_res
-            k = self.remember(text, kind="fact")
-            return False, k, text
+                        parts = sub_parsed
+        # Embedding may call a model. Prepare every clause before entering SQLite.
+        if not parts:
+            row = self._prepare(text)
+            with self.lock, self.db:
+                self._check_write(generation)
+                return False, self._insert(row), text
 
-        action = parsed['action']
-        attr = parsed['attr']
+        prepared = []
+        for part in parts:
+            key, kind = part['key'], part['kind']
+            if part['action'] == 'revoke':
+                key, kind = f"pref:color:revoked:{part['target_color']}", 'pref:color:revoked'
+            row = None if part['action'] == 'revoke_nickname' else self._prepare(part['text'], key, kind)
+            prepared.append((part, row))
 
         with self.lock, self.db:
-            if action == 'replace':
-                target_key = parsed.get('key')
-                new_val = parsed.get('value')
+            self._check_write(generation)
+            for parsed, row in prepared:
+                self._apply_preference(parsed, row)
+        return True, row[0] if row is not None else parsed['key'], parsed['text']
 
-                def is_same_single_user_pref(rid: str, rtext: str, rkind: str) -> bool:
-                    if target_key and rid == target_key:
-                        return True
-                    if attr == 'color' and new_val and rid == f"pref:color:revoked:{new_val}":
-                        return True
-                    if rid.startswith("pref:"):
-                        return False
-                    row_parsed = parse_preference_action(rtext)
-                    return bool(
-                        row_parsed
-                        and row_parsed.get('action') == 'replace'
-                        and row_parsed.get('attr') == attr
-                    )
+    def _apply_preference(self, parsed, row):
+        """Apply one prepared clause inside the caller's transaction."""
+        action, attr = parsed['action'], parsed['attr']
+        if action == 'replace':
+            target_key = parsed.get('key')
+            new_val = parsed.get('value')
 
-                self._delete_user_pref_rows(attr, is_same_single_user_pref)
+            def is_same_single_user_pref(rid: str, rtext: str, rkind: str) -> bool:
+                if target_key and rid == target_key:
+                    return True
+                if attr == 'color' and new_val and rid == f"pref:color:revoked:{new_val}":
+                    return True
+                if rid.startswith("pref:"):
+                    return False
+                row_parsed = parse_preference_action(rtext)
+                return bool(
+                    row_parsed
+                    and row_parsed.get('action') == 'replace'
+                    and row_parsed.get('attr') == attr
+                )
 
-                if attr == 'color':
-                    for kw in parsed.get('clean_keywords', []):
-                        if kw and is_color_name(kw):
-                            self._delete_user_pref_rows(
-                                'color',
-                                lambda rid, rtext, rkind, t=kw: self._matches_user_color_target(rid, rtext, t),
-                            )
+            self._delete_user_pref_rows(attr, is_same_single_user_pref)
 
-                k = self.remember(parsed['text'], key=target_key, kind=parsed['kind'])
-                return True, k, parsed['text']
+            if attr == 'color':
+                for kw in parsed.get('clean_keywords', []):
+                    if kw and is_color_name(kw):
+                        self._delete_user_pref_rows(
+                            'color',
+                            lambda rid, rtext, rkind, t=kw: self._matches_user_color_target(rid, rtext, t),
+                        )
 
-            elif action == 'append':
-                new_val = parsed.get('value')
-                if attr == 'color' and new_val:
-                    self._delete_user_pref_rows(
-                        'color',
-                        lambda rid, rtext, rkind: rid == f"pref:color:revoked:{new_val}",
-                    )
-                k = self.remember(parsed['text'], key=parsed['key'], kind=parsed['kind'])
-                return True, k, parsed['text']
+        elif action == 'append':
+            new_val = parsed.get('value')
+            if attr == 'color' and new_val:
+                self._delete_user_pref_rows(
+                    'color',
+                    lambda rid, rtext, rkind: rid == f"pref:color:revoked:{new_val}",
+                )
 
-            elif action == 'revoke':
-                target = parsed.get('target_color')
-                if target:
-                    self._delete_user_pref_rows(
-                        'color',
-                        lambda rid, rtext, rkind: self._matches_user_color_target(rid, rtext, target),
-                    )
-                    k = self.remember(
-                        parsed['text'],
-                        key=f"pref:color:revoked:{target}",
-                        kind='pref:color:revoked',
-                    )
-                    return True, k, parsed['text']
-
-            elif action == 'revoke_nickname':
-                target_nick = parsed.get('target_nickname')
-                if target_nick:
-                    self._delete_user_pref_rows(
-                        'nickname',
-                        lambda rid, rtext, rkind: (
-                            rid == 'pref:user:nickname' and target_nick in rtext
-                        ),
-                    )
-                    return True, 'pref:user:nickname', parsed['text']
-
-            elif action == 'statement':
-                k = self.remember(parsed['text'], key=parsed['key'], kind=parsed['kind'])
-                return True, k, parsed['text']
-
-        return False, None, text
+        elif action == 'revoke':
+            target = parsed.get('target_color')
+            if target:
+                self._delete_user_pref_rows(
+                    'color',
+                    lambda rid, rtext, rkind: self._matches_user_color_target(rid, rtext, target),
+                )
+        elif action == 'revoke_nickname':
+            target_nick = parsed.get('target_nickname')
+            if target_nick:
+                self._delete_user_pref_rows(
+                    'nickname',
+                    lambda rid, rtext, rkind: (
+                        rid == 'pref:user:nickname' and target_nick in rtext
+                    ),
+                )
+        if row is not None:
+            self._insert(row)
 
     def user_address_profile(self):
         """Return structured user real_name and preferred_address from active user preference rows."""
@@ -548,8 +598,8 @@ class MemoryStore:
                     raise ValueError("Invalid reindexed embedding")
                 with self.lock, self.db:
                     self.db.execute(
-                        "UPDATE memories SET vector=? WHERE id=?",
-                        (json.dumps({"provider": self.provider, "values": v}), key),
+                        "UPDATE memories SET vector=? WHERE id=? AND text=? AND updated=?",
+                        (json.dumps({"provider": self.provider, "values": v}), key, text, updated),
                     )
             if len(v) != len(vector):
                 continue
@@ -587,9 +637,11 @@ class MemoryStore:
             return self.db.execute("DELETE FROM memories WHERE id=?", (key,)).rowcount == 1
 
     def clear(self):
-        with self.lock, self.db:
-            self.db.execute("DELETE FROM memories")
-            self.db.execute("DELETE FROM turns")
+        with self.lock:
+            with self.db:
+                self.db.execute("DELETE FROM memories")
+                self.db.execute("DELETE FROM turns")
+            self._generation += 1
 
     def append_turn(self, role, text):
         if role not in ("user", "assistant"):
@@ -626,5 +678,6 @@ class MemoryStore:
         with self.lock:
             try:
                 self.db.close()
+                self._generation += 1
             except (sqlite3.ProgrammingError, Exception):
                 pass
