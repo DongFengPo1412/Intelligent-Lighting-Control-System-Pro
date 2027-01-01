@@ -987,7 +987,7 @@ async def handle_status(request: web.Request):
     if controller.port=='SIMULATION':
         sim_healthy = bool(listener and (listener.check_healthy() if hasattr(listener, 'check_healthy') else True))
         return web.json_response(dict(status='online',simulated=True,arcade_service=service_id,host_ip=request.app.get("bind_host", "127.0.0.1"),
-             port='SIMULATION',is_connected=True,audio_usb_connected=False,wake_detector_ready=False,
+             port='SIMULATION',is_connected=True,audio_usb_connected=False,wake_detector_ready=False,wake_available=False,
              listener_listening=bool(listener and getattr(listener, 'is_listening', False) and sim_healthy),
              listener_paused=bool(listener and getattr(listener, 'is_paused', False)),
              listener_stop_pending=bool(listener and getattr(listener, 'stop_pending', False)),
@@ -1013,6 +1013,7 @@ async def handle_status(request: web.Request):
             wifi_info["last_mode"] = probe["mode"]
     local_ip = get_local_ip(wifi_info.get("board_sta_ip"))
     startup_state = request.app.get('voice_startup_state', 'disabled')
+    wake = getattr(listener, "wake_available", None)
     if startup_state == 'waiting_wake' and not (listener and listener.is_listening and listener_healthy):
         startup_state = 'error'
 
@@ -1064,6 +1065,7 @@ async def handle_status(request: web.Request):
         "capture_error": getattr(listener, 'last_capture_error', None),
         "pcm_recoveries": getattr(listener, 'pcm_recoveries', 0),
         "wake_detector_ready": bool(listener and listener.wake_detector and listener_healthy),
+        "wake_available": bool(wake and wake()),
         "wake_attempts": getattr(listener, 'wake_attempts', 0),
         "last_wake_probe": getattr(listener, 'last_wake_probe', None),
         "world_line": "1.048596%"

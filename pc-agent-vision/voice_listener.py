@@ -374,6 +374,32 @@ class VoiceListener:
             self._update_board_led('active')
             print('[语音状态] listening: 唤醒应答结束，等待下一句话')
 
+    def _capture_identity(self):
+        audio = getattr(self.controller, "_network_audio", None)
+        return self._session_generation, getattr(audio, "closed", None)
+
+    def _enable_capture(self):
+        # Track the acknowledgement only. Leave retry and capture policy to callers.
+        identity = self._capture_identity()
+        self._confirmed_capture = None
+        confirmed = self.controller.enable_mic(True)
+        if confirmed is True and identity == self._capture_identity():
+            self._confirmed_capture = identity
+        return confirmed
+
+    def wake_available(self):
+        """A wake detector being loaded does not imply live microphone capture."""
+        player = getattr(self.controller, "_music_player", None)
+        if getattr(player, "running", False):
+            return self.music_wake_active()
+        return bool(self.is_listening and not self.is_paused and not self._stop_event.is_set()
+                    and not getattr(self, "_starting_capture", False)
+                    and self.wake_detector is not None and self.whisper_model is not None
+                    and getattr(self.controller, "_voice_listener", None) is self
+                    and getattr(self, "_confirmed_capture", None) == self._capture_identity()
+                    and self.controller._mic_enabled and self.controller.audio_connected
+                    and self.is_healthy())
+
     def music_wake_active(self):
         """Only the capture session and connection that acknowledged this attempt."""
         owner = getattr(self, "_music_capture", None)
@@ -525,7 +551,7 @@ class VoiceListener:
                 break
         self._resume_warmup_frames = 18 # 恢复后前 18 帧 (540ms) 仅用于校准底噪，防止扬声器残留尾音拖高门限或误触发
         try:
-            self.controller.enable_mic(True)
+            self._enable_capture()
         except Exception:
             pass
         self.is_paused = False
@@ -1157,7 +1183,7 @@ class VoiceListener:
             if not announce:self._starting_capture = False
             if (not self.is_listening or self.is_paused or self._stop_event.is_set()
                     or generation!=self._session_generation):return False
-            if self.controller.enable_mic(True) is False:raise RuntimeError('麦克风开启未获确认')
+            if self._enable_capture() is False:raise RuntimeError('麦克风开启未获确认')
             if announce:
                 if not self._startup_pcm_event.wait(1.5):
                     raise RuntimeError('重连后未收到真实板载PCM，不播放成功音')
@@ -1541,7 +1567,7 @@ class VoiceListener:
                 if not self.controller.connect_audio():
                     raise RuntimeError("Audio transport connection failed")
                 self._capture_boot_id = getattr(getattr(self.controller, '_network_audio', None), 'boot_id', None)
-                if self.controller.enable_mic(True) is False:
+                if self._enable_capture() is False:
                     raise RuntimeError("Board did not acknowledge microphone enable")
                 self._update_board_led("listening")
 

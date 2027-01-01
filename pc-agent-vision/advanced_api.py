@@ -91,13 +91,14 @@ class ProApi:
                         result = queue.status()
                         phase = queue.playback_phase()
                         listener = getattr(self.controller, "_voice_listener", None)
-                        wake = getattr(listener, "music_wake_active", None)
+                        wake = getattr(listener, "wake_available", None)
+                        available = bool(wake and wake())
                         result.update(
                             transitioning=False, phase=phase, running=player.running,
                             sending=phase == "sending", features=player.features,
                             visual_fluid=player.visual_fluid, analysis=player.analysis_stats,
                             library=self.library.status(), gain=player.gain, highpass_hz=player.highpass_hz,
-                            voice_wake=bool(wake and wake()),
+                            voice_wake=player.running and available, wake_available=available,
                         )
                         return result
                     finally:
@@ -108,7 +109,7 @@ class ProApi:
                     queue_count=0, queue_index=-1, music_attempt=None, candidates=[],
                     running=False, sending=False, paused=False, stop_pending=player.stop_pending,
                     duration=0, position=0, error=None, features={}, analysis={},
-                    visual_fluid=None, voice_wake=False, library={},
+                    visual_fluid=None, voice_wake=False, wake_available=False, library={},
                     gain=player.gain, highpass_hz=player.highpass_hz)
 
     def _music_command(self, command, *args):
@@ -418,7 +419,12 @@ class ProApi:
                     result = await asyncio.to_thread(self._music_command, self.playback.resume)
                 elif operation == "seek" or "seek" in data:
                     target_pos = data["seek"] if "seek" in data else data.get("position")
-                    result = await asyncio.to_thread(self._music_command, self.playback.seek, target_pos)
+                    token = data.get("seek_token")
+                    if "seek_token" in data and (not isinstance(token, str) or not token):
+                        raise ValueError("播放状态未知，本次定位未执行。")
+                    result = await asyncio.to_thread(
+                        self._music_command, self.playback.seek, target_pos, token
+                    )
                 elif operation in ("next", "previous"):
                     result = await asyncio.to_thread(
                         self._music_command, self.playback.step, 1 if operation == "next" else -1

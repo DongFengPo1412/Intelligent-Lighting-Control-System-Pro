@@ -192,7 +192,12 @@
         notice(error.message);
       } finally {
         delete b.dataset.busy;
-        b.disabled = b.hasAttribute("data-hardware") && !state.board;
+        if (id === "pauseResumeMusic" || id === "stopMusic" ||
+            id === "previousMusic" || id === "nextMusic") {
+          syncMusicButtons();
+        } else {
+          b.disabled = b.hasAttribute("data-hardware") && !state.board;
+        }
       }
     });
   }
@@ -278,6 +283,9 @@
       }
     }
     s = deviceHealth.observe(s);
+    state.controlRetrying = !!s?.control_retrying;
+    if (!s?.is_connected || state.controlRetrying || !s.wake_available)
+      $("musicVoiceHint").textContent = "可通过网页选歌或发送文字指令。";
     state.online = !!s;
     state.simulated = !!s?.simulated;
     state.board = !!s?.is_connected;
@@ -324,7 +332,8 @@
       : "由电脑服务配置";
     $("voiceState").textContent = s?.simulated
       ? "可直接输入文字体验对话"
-      : wakeReady
+      : s?.wake_available && state.board && !s.control_retrying &&
+        !state.musicPending && !state.musicUncertain
         ? "对板载麦克风说“助手”即可开始"
         : "可发送文字；板载语音状态见设置";
     if (nativeMode) $("voiceState").textContent = "灯光和街机可直连；AI对话需连接电脑服务";
@@ -739,8 +748,57 @@
   }
   const time = (s) =>
     `${String(Math.floor(Math.max(0, s || 0) / 60)).padStart(2, "0")}:${String(Math.floor(Math.max(0, s || 0) % 60)).padStart(2, "0")}`;
+  function syncMusicButtons() {
+    const m = state.music;
+    const waiting = !state.board || state.musicPending || state.musicUncertain || m.transitioning;
+    const toggle = $("pauseResumeMusic");
+    toggle.disabled = !!(waiting || toggle.dataset.busy || (!m.running && !m.paused && !m.current));
+    $("stopMusic").disabled = !state.board || !!$("stopMusic").dataset.busy ||
+      (!m.running && !m.paused && !m.stop_pending);
+    for (const id of ["previousMusic", "nextMusic"])
+      $(id).disabled = !state.board || !!$(id).dataset.busy || !m.queue_count;
+  }
+
+  async function musicChange(request) {
+    // Only a non-overlapping command can publish its own reply. Otherwise
+    // the next poll after all writers have settled decides the visible state.
+    const revision = state.musicRevision = (state.musicRevision || 0) + 1;
+    state.musicPending = (state.musicPending || 0) + 1;
+    const single = state.musicPending === 1;
+    state.musicUncertain = true;
+    syncMusicButtons();
+    if (!state.simulated && !nativeMode)
+      $("voiceState").textContent = "正在确认收音状态，可发送文字。";
+    $("musicVoiceHint").textContent = "正在等待播放状态确认。";
+    try {
+      const result = await request();
+      if (single && revision === state.musicRevision && typeof result.running === "boolean" &&
+          !result.transitioning) {
+        state.musicUncertain = false;
+        updateMusic(result);
+      }
+      return revision === state.musicRevision ? result : null;
+    } finally {
+      // A general status read can also have started while the write was in flight.
+      if (--state.musicPending === 0) state.musicRevision++;
+      lastPro = 0;
+      syncMusicButtons();
+    }
+  }
+
   function updateMusic(m = {}) {
     state.music = m;
+    if (state.seekGesture && (m.transitioning || state.seekGesture.token !== m.seek_token)) {
+      state.seekGesture = null;
+      state.seekingMusic = false;
+      notice("播放状态已改变，本次定位未执行。");
+    }
+    const canWake = state.board && !state.controlRetrying && !state.musicUncertain &&
+      !m.transitioning && m.wake_available;
+    if (!state.simulated && typeof m.wake_available === "boolean")
+      $("voiceState").textContent = canWake
+        ? "对板载麦克风说“助手”即可开始"
+        : "可发送文字；板载语音状态见设置";
     $$(".track-row").forEach((row) => {
       row.classList.toggle("active", row.dataset.track === m.current?.id);
       row.querySelector("button").disabled = !state.board;
@@ -767,8 +825,8 @@
     document
       .querySelector(".music-player")
       .classList.toggle("playing", !!m.running);
-    $("musicProgress").max = Math.max(1, m.duration || 0);
     if (!state.seekingMusic) {
+      $("musicProgress").max = Math.max(1, m.duration || 0);
       $("musicProgress").value = m.position || 0;
       $("musicTime").textContent = time(m.position) + " / " + time(m.duration);
     }
@@ -804,7 +862,8 @@
     $("previousMusic").disabled = $("nextMusic").disabled =
       !state.board || !m.queue_count;
     if ($("pauseResumeMusic")) {
-      $("pauseResumeMusic").disabled = !state.board || (!m.running && !m.paused && !m.current);
+      $("pauseResumeMusic").disabled = !state.board || !!m.transitioning ||
+        (!m.running && !m.paused && !m.current);
       const icon = $("pauseResumeIcon");
       if (icon) icon.setAttribute("href", m.running ? "#i-pause" : "#i-play");
       $("pauseResumeMusic").setAttribute("aria-label", m.running ? "暂停音乐" : "继续播放");
@@ -813,10 +872,12 @@
     $("musicVoiceHint").textContent = m.transitioning || m.stop_pending
       ? "正在等待播放状态确认。"
       : m.running
-      ? m.voice_wake
+      ? canWake && m.voice_wake
         ? "播放中先说“助手”，音乐停止后可说“下一首”或继续点歌。"
         : "播放中可通过网页切歌；当前没有启用音乐唤醒监听。"
-      : "对板子说“助手”，再说“播放＋歌名”“播放某位歌手的歌”或“单曲循环”。";
+      : canWake
+        ? "对板子说“助手”，再说“播放＋歌名”“播放某位歌手的歌”或“单曲循环”。"
+        : "可通过网页选歌或发送文字指令。";
     if (m.transitioning) return;
     const l = m.library || {};
     $("libraryCount").textContent = l.count ?? "—";
@@ -885,12 +946,12 @@
       b.onclick = async () => {
         b.disabled = true;
         try {
-          const result = await api("/api/pro/music", {
+          const result = await musicChange(() => api("/api/pro/music", {
             track_id: t.id,
             visual: $("musicVisual").value,
             scope: query,
-          });
-          notice(result.error || (state.simulated ? "模拟点播已提交" : "已提交播放请求：" + t.title));
+          }));
+          if (result) notice(result.error || (state.simulated ? "模拟点播已提交" : "已提交播放请求：" + t.title));
           lastPro = 0;
         } catch (e) {
           notice(e.message);
@@ -941,14 +1002,15 @@
     return loadLibrary();
   });
   async function scanLibrary(configure = false) {
-    const r = await api(
+    const r = await musicChange(() => api(
       "/api/pro/library",
       configure
         ? { action: "configure", root: $("libraryRoot").value.trim() }
         : { action: "scan" },
       "POST",
       60000,
-    );
+    ));
+    if (!r) return;
     if (r.error) throw Error(r.error);
     state.libraryOffset = 0;
     await loadLibrary();
@@ -964,21 +1026,19 @@
     ["stopMusic", "stop"],
   ])
     bind(id, async () => {
-      await api("/api/pro/music", { action });
-      lastPro = 0;
+      await musicChange(() => api("/api/pro/music", { action }));
     });
   if ($("pauseResumeMusic")) {
     bind("pauseResumeMusic", async () => {
       const action = state.music.running ? "pause" : "resume";
-      const result = await api("/api/pro/music", { action });
-      notice(result.error || (action === "pause" ? "音乐已暂停" : "已提交续播请求"));
-      lastPro = 0;
+      const result = await musicChange(() => api("/api/pro/music", { action }));
+      if (result) notice(result.error || (action === "pause" ? "音乐已暂停" : "已提交续播请求"));
     });
   }
   const progEl = $("musicProgress");
   if (progEl) {
     const calcSeekSeconds = (e) => {
-      const dur = Number(state.music?.duration || 0);
+      const dur = state.seekGesture?.duration;
       if (!dur || dur <= 0) return null;
       const rect = progEl.getBoundingClientRect();
       if (!rect.width) return null;
@@ -987,7 +1047,13 @@
       return Math.round(ratio * dur * 10) / 10;
     };
     progEl.addEventListener("pointerdown", (e) => {
-      if (!state.board || !(state.music?.duration > 0)) return;
+      if (!state.board || state.seekingMusic) return;
+      const {seek_token: token, duration} = state.music;
+      if (state.musicPending || state.musicUncertain || !token || !(duration > 0)) {
+        notice("当前播放状态不可定位，本次定位未执行。");
+        return;
+      }
+      state.seekGesture = {token, duration, pointer: e.pointerId};
       state.seekingMusic = true;
       try { progEl.setPointerCapture(e.pointerId); } catch (_) { }
       const sec = calcSeekSeconds(e);
@@ -997,7 +1063,7 @@
       }
     });
     progEl.addEventListener("pointermove", (e) => {
-      if (!state.seekingMusic) return;
+      if (state.seekGesture?.pointer !== e.pointerId || !state.seekingMusic) return;
       const sec = calcSeekSeconds(e);
       if (sec !== null) {
         progEl.value = sec;
@@ -1005,20 +1071,34 @@
       }
     });
     const finishSeek = async (e) => {
-      if (!state.seekingMusic) return;
-      state.seekingMusic = false;
+      const gesture = state.seekGesture;
+      if (!gesture || gesture.pointer !== e.pointerId) return;
       const sec = calcSeekSeconds(e);
-      if (sec === null) return;
-      try {
-        const result = await api("/api/pro/music", { action: "seek", position: sec });
-        notice(result.error || ("已请求跳转至 " + time(sec)));
+      state.seekGesture = null;
+      state.seekingMusic = false;
+      if (sec === null || !state.board || state.musicUncertain || state.musicPending ||
+          gesture.token !== state.music.seek_token) {
         lastPro = 0;
+        notice("播放状态已改变，本次定位未执行。");
+        return;
+      }
+      try {
+        const result = await musicChange(() => api("/api/pro/music", {
+          action: "seek", position: sec, seek_token: gesture.token,
+        }));
+        if (result) notice(result.error || ("已请求跳转至 " + time(result.position)));
       } catch (err) {
         notice(err.message);
       }
     };
     progEl.addEventListener("pointerup", finishSeek);
-    progEl.addEventListener("pointercancel", () => { state.seekingMusic = false; });
+    progEl.addEventListener("pointercancel", (e) => {
+      if (!state.seekGesture || state.seekGesture.pointer !== e.pointerId) return;
+      state.seekGesture = null;
+      state.seekingMusic = false;
+      progEl.value = state.music.position || 0;
+      $("musicTime").textContent = time(state.music.position) + " / " + time(state.music.duration);
+    });
   }
   for (const id of ["musicOrder", "musicRepeat"])
     $(id).onchange = () =>
@@ -1067,9 +1147,9 @@
     try {
       if (!state.board) throw Error("请先连接灯板");
       if (file.size > 20 * 1024 * 1024) throw Error("临时上传不能超过 20 MiB");
-      await pairedHttp("/api/pro/music-upload?visual=" +
-        encodeURIComponent($("musicVisual").value), { method: "POST", body: file });
-      notice(state.simulated ? "模拟音源已提交" : "已提交播放请求");
+      const result = await musicChange(() => pairedHttp("/api/pro/music-upload?visual=" +
+        encodeURIComponent($("musicVisual").value), { method: "POST", body: file }));
+      if (result) notice(state.simulated ? "模拟音源已提交" : "已提交播放请求");
       lastPro = 0;
     } catch (error) {
       notice(error.message);
@@ -3362,10 +3442,13 @@ async function poll() {
   try {
     const now = Date.now();
     if (!state.online || now - lastGeneral > 4000) {
+      const revision = state.musicRevision;
       const s = await api("/api/status", undefined, "GET", 5000);
-      state.general = s;
-      connection(s);
-      lastGeneral = now;
+      if (revision === state.musicRevision && !state.musicPending) {
+        state.general = s;
+        connection(s);
+        lastGeneral = now;
+      }
       if (!nativeMode) openSocket();
     }
     if (nativeMode) {
@@ -3376,16 +3459,20 @@ async function poll() {
       lastError = ""; return;
     }
     stage = "features";
-    if (now - lastPro > 1500) {
+    if (!state.musicPending && now - lastPro > 1500) {
+      const revision = state.musicRevision;
       const operation = visionOperation, epoch = phoneVisionEpoch;
       const p = await api("/api/pro/status", undefined, "GET", 6000);
-      $("status").textContent = JSON.stringify(p, null, 2);
+      if (revision === state.musicRevision) $("status").textContent = JSON.stringify(p, null, 2);
       if (operation === visionOperation && epoch === phoneVisionEpoch &&
           typeof p.vision?.running === "boolean") {
         updateVisionStatus(p.vision);
       }
-      updateMusic(p.music);
-      lastPro = now;
+      if (revision === state.musicRevision) {
+        state.musicUncertain = !!p.music.transitioning;
+        updateMusic(p.music);
+        lastPro = p.music.transitioning ? 0 : now;
+      }
       if (state.page === "music" && libraryDirty) await loadLibrary();
     }
     stage = "frame";
@@ -3408,6 +3495,8 @@ async function poll() {
       $("frameSource").textContent = "正在同步灯板画面…";
     } else {
       $("status").textContent = "功能状态暂不可用：" + error.message;
+      $("musicVoiceHint").textContent = "播放状态待确认。";
+      $("voiceState").textContent = "可发送文字；板载语音状态见设置";
     }
   } finally {
     polling = false;

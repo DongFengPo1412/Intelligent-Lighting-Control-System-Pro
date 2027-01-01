@@ -382,8 +382,19 @@ class LibraryPlayback:
         self.repeat = "off"
         self.order = "sequential"
         self.generation = 0
+        # A stop retires a drag even though it keeps the decoded PCM and attempt.
+        self._stop_epoch = 0
         self.error = None
         self.candidates = []
+
+    def _seek_token(self):
+        player = self.player
+        attempt = getattr(getattr(player, "cancel", None), "request_id", None)
+        if not attempt:
+            return None
+        active = (getattr(player, "running", False) or getattr(player, "paused", False)
+                  or getattr(player, "stop_pending", False))
+        return f"{attempt}.{self._stop_epoch}.{int(active)}"
 
     def status(self):
         with self.state:
@@ -401,6 +412,7 @@ class LibraryPlayback:
                 order=self.order,
                 error=player_error or self.error,
                 music_attempt=attempt,
+                seek_token=self._seek_token(),
                 stop_pending=getattr(self.player, "stop_pending", False),
                 position=round(self.player.position, 2),
                 duration=round(self.player.duration, 2),
@@ -577,8 +589,10 @@ class LibraryPlayback:
             self._watch_end()
             return self.status()
 
-    def seek(self, position_seconds):
+    def seek(self, position_seconds, seek_token=None):
         with self.operations:
+            if seek_token is not None and seek_token != self._seek_token():
+                raise ValueError("播放状态已改变，本次定位未执行。")
             if not self.current and not getattr(self.player, "_full_pcm", b""):
                 raise ValueError("当前没有正在播放的歌曲。")
             was_running = self.player.running or not getattr(self.player, "paused", False)
@@ -608,6 +622,7 @@ class LibraryPlayback:
                                 self.player.stop(keep_paused=True)
                         return self.status()
                 self.generation += 1
+                self._stop_epoch += 1
                 # Once committed, finish draining and checking the device ACK
                 # even if the requesting turn is replaced during the join.
                 with pending_command(None):
