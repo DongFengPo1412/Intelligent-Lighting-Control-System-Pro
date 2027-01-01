@@ -105,8 +105,8 @@ Existing `/api/chat`, `mode`, `volume`, `cmd`, `game`, `status`, `ceremony` and 
 | `GET /api/pro/frame` | Completed frame: 1536 hex characters for logical-row-major RGB pixels; `frame_source` labels hardware PWM versus simulation. |
 | `POST /api/pro/canvas` | `{"hex":"<256 RGB pixels>"}`; validate/commit the complete frame, then mode 29. |
 | `GET /api/pro/status` | Vision, music, continuous-turn and XiaoZhi connection state. |
-| `GET/POST/DELETE /api/pro/memory` | List/save/delete by id; POST `{"clear":true}` clears. |
-| `POST /api/pro/documents` | `{"text":"..."}`, chunked reference input, at most 100000 characters. |
+| `GET/POST/DELETE /api/pro/memory` | List, save or delete by ID. POST `{"clear":true}` or the chat command clears saved facts and history. Late replies are discarded. Pending saves and imports invalidated by a clear return HTTP 409 (`memory_cleared`). |
+| `POST /api/pro/documents` | `{"text":"..."}`, up to 100,000 characters. All chunks are prepared before a single transaction. A failed import leaves no partial document. |
 | `POST /api/pro/vision` | `{"enabled":true,"mode":"pet","camera":0}`; pet/fingertip/sandbox/gesture_game/gaze_game/identity. |
 | `POST /api/pro/calibrate` | At least five non-collinear `[iris_x,iris_y,target_x,target_y]` samples. |
 | `POST /api/pro/enroll` | `{"name":"..."}`; requires the fresh current face described above. |

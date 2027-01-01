@@ -105,8 +105,8 @@ python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086
 | `GET /api/pro/frame` | 論理行優先のRGB 1536桁hexと `frame_source`。実PWM／模擬を区別。 |
 | `POST /api/pro/canvas` | `{"hex":"<256 RGB pixels>"}` を全体検査・反映して29へ。 |
 | `GET /api/pro/status` | 視覚・音楽・連続対話・小智接続状態。 |
-| `GET/POST/DELETE /api/pro/memory` | 一覧・保存・id削除。POST `{"clear":true}` で全消去。 |
-| `POST /api/pro/documents` | `{"text":"..."}`、最大100000文字を参照資料として分割。 |
+| `GET/POST/DELETE /api/pro/memory` | 一覧・保存・ID 指定削除。POST `{"clear":true}` またはチャットから記憶と履歴を消去すると、古い応答は破棄されます。消去で無効になった保存・取り込み要求には HTTP 409（`memory_cleared`）を返します。 |
+| `POST /api/pro/documents` | `{"text":"..."}`、最大 100,000 文字の資料を分割し、全件の準備後に一つのトランザクションで保存します。失敗時に一部だけが残ることはありません。 |
 | `POST /api/pro/vision` | `{"enabled":true,"mode":"pet","camera":0}`。pet/fingertip/sandbox/gesture_game/gaze_game/identity。 |
 | `POST /api/pro/calibrate` | 非共線の `[iris_x,iris_y,target_x,target_y]` を5点以上。 |
 | `POST /api/pro/enroll` | `{"name":"..."}`。上記の新鮮な現在顔が必須。 |

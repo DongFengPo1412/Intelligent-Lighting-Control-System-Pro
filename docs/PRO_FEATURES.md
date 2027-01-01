@@ -108,8 +108,8 @@ python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086
 | `GET /api/pro/frame` | 完成帧，`pixels` 为 1536 个十六进制字符，逻辑行优先；`frame_source` 明确区分硬件 PWM 和模拟。 |
 | `POST /api/pro/canvas` | `{"hex":"<256 RGB pixels>"}`；整帧验证后原子提交，再切模式 29。 |
 | `GET /api/pro/status` | 视觉、音乐、连续轮次和小智连接状态。 |
-| `GET/POST/DELETE /api/pro/memory` | 记忆列表、保存、按 id 删除；POST `{"clear":true}` 清空事实及对话记录，与聊天中的清空指令共用写入保护。清空前启动的旧回复不能重新写入。 |
-| `POST /api/pro/documents` | `{"text":"..."}` 分块导入参考资料，最多 100000 字符。 |
+| `GET/POST/DELETE /api/pro/memory` | 记忆列表、保存、按 id 删除；POST `{"clear":true}` 清空事实及对话记录，与聊天中的清空指令共用写入保护。清空前的旧回复不会写回。尚未提交的单条保存和资料导入失效时返回 HTTP 409（`memory_cleared`）。 |
+| `POST /api/pro/documents` | `{"text":"..."}` 分块导入参考资料，最多 100000 字符。全部分段准备完成后在同一事务中写入，失败不保留部分分段。 |
 | `POST /api/pro/vision` | `{"enabled":true,"mode":"pet","camera":0}`；mode 可选 pet/fingertip/sandbox/gesture_game/gaze_game/identity。 |
 | `POST /api/pro/calibrate` | 至少 5 个非共线 `[iris_x,iris_y,target_x,target_y]` 样本，保存校准。 |
 | `POST /api/pro/enroll` | `{"name":"..."}` 登记当前检测到的脸。 |
