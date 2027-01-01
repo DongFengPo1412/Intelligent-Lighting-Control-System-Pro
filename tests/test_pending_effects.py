@@ -113,6 +113,40 @@ class DelayedActions(unittest.TestCase):
     def setUp(self):
         self.controller = SimpleNamespace(port="SIMULATION")
 
+    def test_chat_pre_stop_preserves_completed_pause_and_resume_offset(self):
+        player = MusicPlayer(self.controller)
+        queue = LibraryPlayback(None, player)
+        player.running = True
+        player._full_pcm = bytes(64000)
+        player.duration = 2.0
+        player._position = 0.75
+        attempt = player.cancel
+
+        queue.pause()
+        generation = queue.generation
+        queue.stop(False, expected_attempt=attempt)
+        self.assertTrue(player.paused)
+        self.assertEqual(queue.generation, generation)
+        with patch.object(player, "_play") as play:
+            player.resume()
+        self.assertEqual(play.call_args.kwargs["start_offset"], 0.75)
+
+        queue.stop()
+        self.assertFalse(player.paused)
+        self.assertEqual(queue.generation, generation + 1)
+
+    def test_chat_pre_stop_retries_outstanding_ack_even_if_paused(self):
+        player = MusicPlayer(self.controller)
+        queue = LibraryPlayback(None, player)
+        player.paused = player.stop_pending = True
+        self.controller.send_json = Mock(side_effect=[False, True])
+        with self.assertRaises(ConnectionError):
+            queue.stop(False, expected_attempt=player.cancel)
+        self.assertTrue(player.stop_pending)
+        queue.stop(False, expected_attempt=player.cancel)
+        self.assertFalse(player.stop_pending)
+        self.assertEqual(self.controller.send_json.call_count, 2)
+
     def test_pre_stop_cannot_retire_a_replacement(self):
         player = MusicPlayer(self.controller)
         queue = LibraryPlayback(None, player)

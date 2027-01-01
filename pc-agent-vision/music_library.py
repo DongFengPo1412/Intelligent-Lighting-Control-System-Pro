@@ -583,8 +583,13 @@ class LibraryPlayback:
             # implicit chat interruption is tied to an observed playback attempt.
             with getattr(self.player, "operations", nullcontext()):
                 check_command()
-                if expected_attempt is not None and self.player.cancel is not expected_attempt:
-                    return self.status()
+                if expected_attempt is not None:
+                    if self.player.cancel is not expected_attempt:
+                        return self.status()
+                    # Pause keeps the same attempt. A queued chat must leave its
+                    # resume point intact, but still drain an unconfirmed stop.
+                    if self.player.paused and not self.player.running and not self.player.stop_pending:
+                        return self.status()
                 self.generation += 1
                 # Once committed, finish draining and checking the device ACK
                 # even if the requesting turn is replaced during the join.
