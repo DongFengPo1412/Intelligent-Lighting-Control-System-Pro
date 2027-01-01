@@ -34,7 +34,7 @@ import java.nio.charset.StandardCharsets;
 public class MainActivity extends Activity {
     private WebView webView;
     private NsdManager nsd;
-    private NsdManager.DiscoveryListener discovery;
+    private volatile NsdManager.DiscoveryListener discovery;
     private ValueCallback<Uri[]> fileCallback;
     private volatile String serverOrigin = "";
     private volatile String authenticatedOrigin = "";
@@ -126,21 +126,21 @@ public class MainActivity extends Activity {
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override public void onAvailable(Network network) {
                     if (destroyed) return;
-                    discoveryRetryCount = 0;
-                    consecutiveHealthFailures = 0;
+                    final int generation = discoveryGen.get();
                     mainHandler.post(() -> {
-                        if (!destroyed && !isFinishing() && !backgrounded) {
-                            autoDiscoverAndConnect(false);
-                        }
+                        if (!currentDiscovery(generation) || discovering || discovery != null) return;
+                        discoveryRetryCount = 0;
+                        consecutiveHealthFailures = 0;
+                        autoDiscoverAndConnect(false);
                     });
                 }
                 @Override public void onLost(Network network) {
-                    if (destroyed) return;
-                    consecutiveHealthFailures = 0;
+                    final int generation = discoveryGen.get();
                     mainHandler.post(() -> {
-                        if (!destroyed && !isFinishing() && !backgrounded) {
-                            scheduleDiscoveryRetry(1200L);
-                        }
+                        if (!currentDiscovery(generation)) return;
+                        invalidateDiscovery();
+                        consecutiveHealthFailures = 0;
+                        scheduleDiscoveryRetry(1200L);
                     });
                 }
             };
@@ -167,6 +167,8 @@ public class MainActivity extends Activity {
             if (serverOrigin.isEmpty()) webView.loadUrl(OFFLINE);
             return;
         }
+        invalidateDiscovery();
+        scheduleHealthCheck(12000L);
         serverOrigin = new Uri.Builder().scheme(uri.getScheme()).encodedAuthority(uri.getEncodedAuthority()).build().toString();
         authenticatedOrigin = serverOrigin;
         android.content.SharedPreferences prefs = getSharedPreferences("config", MODE_PRIVATE);
@@ -197,6 +199,7 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("配对灯板").setView(layout).setPositiveButton("保存直连",(d,w)->{
             String ip=host.getText().toString().trim(),key=token.getText().toString().trim();
             if(!BridgePolicy.privateIpv4(ip)||!BridgePolicy.tokenOrPrivate(ip,key)) {Toast.makeText(this,"需要内网 IPv4（私人热点下凭据可选，或输入 64 位十六进制凭据）",Toast.LENGTH_LONG).show();return;}
+            invalidateDiscovery();
             releaseDeviceInput();deviceTarget=new DeviceTarget(ip,key);serverOrigin="";
             getSharedPreferences("config",MODE_PRIVATE).edit().putString("device_host",ip).putString("device_token",key).apply();
             webView.loadUrl(OFFLINE);
@@ -221,7 +224,7 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("连接电脑服务")
             .setMessage("输入电脑服务地址。需要管理员权限时，请在网页配对窗口输入配对码。")
             .setView(layout).setPositiveButton("连接", (d,w) -> connectServer(urlInput.getText().toString()))
-            .setNeutralButton("发现服务", (d,w) -> discoverServer()).setNegativeButton("取消", null).show();
+            .setNeutralButton("发现服务", (d,w) -> autoDiscoverAndConnect(true)).setNegativeButton("取消", null).show();
     }
 
     public boolean isPageAuthenticated(WebView view) {
@@ -321,6 +324,7 @@ public class MainActivity extends Activity {
             if ("pair".equals(uri.getHost())) {
                 String ip = uri.getQueryParameter("host"), key = uri.getQueryParameter("token");
                 if (BridgePolicy.privateIpv4(ip) && BridgePolicy.token(key)) {
+                    invalidateDiscovery();
                     releaseDeviceInput();
                     deviceTarget = new DeviceTarget(ip, key);
                     getSharedPreferences("config", MODE_PRIVATE).edit().putString("device_host", ip).putString("device_token", key).apply();
@@ -550,6 +554,7 @@ public class MainActivity extends Activity {
 
     private final Runnable healthCheckRunnable = () -> {
         if (destroyed || isFinishing() || backgrounded) return;
+        final int generation = discoveryGen.get();
         final String curOrigin = serverOrigin;
         if (curOrigin != null && !curOrigin.isEmpty()) {
             new Thread(() -> {
@@ -557,7 +562,10 @@ public class MainActivity extends Activity {
                 boolean ok = verifyServerHealth(curOrigin);
                 mainHandler.post(() -> {
                     if (destroyed || isFinishing() || backgrounded) return;
-                    if (!curOrigin.equals(serverOrigin)) return;
+                    if (!currentDiscovery(generation) || !curOrigin.equals(serverOrigin)) {
+                        scheduleHealthCheck(12000L);
+                        return;
+                    }
                     if (ok) {
                         consecutiveHealthFailures = 0;
                         discoveryRetryCount = 0;
@@ -629,65 +637,82 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
-    private void applyDiscoveredEndpoints(final String sUrl, final String bIp, final boolean manual) {
-        mainHandler.post(() -> {
-            discovering = false;
-            if (isFinishing() || destroyed) return;
-            android.content.SharedPreferences prefs = getSharedPreferences("config", MODE_PRIVATE);
-            android.content.SharedPreferences.Editor ed = prefs.edit();
-            String finalBoardIp = bIp != null ? bIp : deviceTarget.host;
-            if (BridgePolicy.privateIpv4(finalBoardIp)) {
-                deviceTarget = new DeviceTarget(finalBoardIp, deviceTarget.token);
-                ed.putString("device_host", finalBoardIp);
+    // Ownership changes and final commits run on the UI thread.
+    private boolean currentDiscovery(int generation) {
+        return generation == discoveryGen.get() && !destroyed && !backgrounded && !isFinishing();
+    }
+
+    private void invalidateDiscovery() {
+        discoveryGen.incrementAndGet();
+        discovering = false;
+        mainHandler.removeCallbacks(discoveryRetryRunnable);
+        stopDiscovery();
+    }
+
+    private void applyDiscoveredEndpoints(final int generation, final String sUrl,
+                                          final String bIp, final boolean manual) {
+        if (!currentDiscovery(generation)) return;
+        discovering = false;
+        // The first verified server wins, regardless of discovery channel.
+        if (sUrl != null) invalidateDiscovery();
+        android.content.SharedPreferences prefs = getSharedPreferences("config", MODE_PRIVATE);
+        android.content.SharedPreferences.Editor ed = prefs.edit();
+        String finalBoardIp = bIp != null ? bIp : deviceTarget.host;
+        if (BridgePolicy.privateIpv4(finalBoardIp)) {
+            deviceTarget = new DeviceTarget(finalBoardIp, deviceTarget.token);
+            ed.putString("device_host", finalBoardIp);
+        }
+        if (sUrl != null) {
+            candidateOrigin = sUrl;
+            boolean alreadySameOrigin = sUrl.equalsIgnoreCase(serverOrigin) && sUrl.equalsIgnoreCase(mainFrameOrigin);
+            serverOrigin = sUrl;
+            consecutiveHealthFailures = 0;
+            discoveryRetryCount = 0;
+            ed.putString("server_url", sUrl + "/").apply();
+            String curUrl = webView != null ? webView.getUrl() : null;
+            if (!alreadySameOrigin && (curUrl == null || curUrl.equals(OFFLINE) || !sUrl.equalsIgnoreCase(extractOrigin(curUrl)))) {
+                Toast.makeText(MainActivity.this, "已连接电脑服务 (" + sUrl + ")", Toast.LENGTH_SHORT).show();
+                if (webView != null) webView.loadUrl(sUrl + "/");
             }
-            if (sUrl != null) {
-                candidateOrigin = sUrl;
-                boolean alreadySameOrigin = sUrl.equalsIgnoreCase(serverOrigin) && sUrl.equalsIgnoreCase(mainFrameOrigin);
-                serverOrigin = sUrl;
-                consecutiveHealthFailures = 0;
-                discoveryRetryCount = 0;
-                ed.putString("server_url", sUrl + "/").apply();
-                String curUrl = webView != null ? webView.getUrl() : null;
-                if (!alreadySameOrigin && (curUrl == null || curUrl.equals(OFFLINE) || !sUrl.equalsIgnoreCase(extractOrigin(curUrl)))) {
-                    Toast.makeText(MainActivity.this, "已连接电脑服务 (" + sUrl + ")", Toast.LENGTH_SHORT).show();
-                    if (webView != null) webView.loadUrl(sUrl + "/");
-                }
-            } else if (BridgePolicy.privateIpv4(finalBoardIp)) {
-                ed.apply();
-                String curUrl = webView != null ? webView.getUrl() : null;
-                if (curUrl == null || (!isOfflinePage(curUrl) && (serverOrigin == null || serverOrigin.isEmpty()))) {
-                    Toast.makeText(MainActivity.this, "已自动直连灯板 (" + finalBoardIp + ")", Toast.LENGTH_SHORT).show();
-                    if (webView != null) webView.loadUrl(OFFLINE);
-                }
-                if (!backgrounded && discoveryRetryCount < 8) {
-                    long backoff = Math.min(30000L, 2000L << Math.min(discoveryRetryCount, 4));
-                    discoveryRetryCount++;
-                    scheduleDiscoveryRetry(backoff);
-                }
-            } else {
-                ed.apply();
-                if (!backgrounded && discoveryRetryCount < 8) {
-                    long backoff = Math.min(30000L, 2000L << Math.min(discoveryRetryCount, 4));
-                    discoveryRetryCount++;
-                    scheduleDiscoveryRetry(backoff);
-                }
-                if (manual) {
-                    Toast.makeText(MainActivity.this, "未发现同一局域网下的服务，请确认手机与设备在同一热点/Wi-Fi", Toast.LENGTH_LONG).show();
-                    discoverServer();
-                }
+        } else if (BridgePolicy.privateIpv4(finalBoardIp)) {
+            ed.apply();
+            String curUrl = webView != null ? webView.getUrl() : null;
+            if (curUrl == null || (!isOfflinePage(curUrl) && (serverOrigin == null || serverOrigin.isEmpty()))) {
+                Toast.makeText(MainActivity.this, "已自动直连灯板 (" + finalBoardIp + ")", Toast.LENGTH_SHORT).show();
+                if (webView != null) webView.loadUrl(OFFLINE);
             }
-        });
+        } else {
+            ed.apply();
+        }
+        if (sUrl == null && discovery == null) {
+            retryAfterDiscovery(manual);
+        }
+    }
+
+    private void retryAfterDiscovery(boolean manual) {
+        if (destroyed || backgrounded || isFinishing()) return;
+        if (manual && !BridgePolicy.privateIpv4(deviceTarget.host)) {
+            Toast.makeText(this, "未发现同一局域网下的服务，请确认手机与设备在同一热点/Wi-Fi", Toast.LENGTH_LONG).show();
+        }
+        if (discoveryRetryCount < 8) {
+            long backoff = Math.min(30000L, 2000L << Math.min(discoveryRetryCount, 4));
+            discoveryRetryCount++;
+            scheduleDiscoveryRetry(backoff);
+        }
     }
 
     private void autoDiscoverAndConnect(final boolean manual) {
-        if (discovering || destroyed || isFinishing()) return;
+        if (destroyed || backgrounded || isFinishing() || ((discovering || discovery != null) && !manual)) return;
+        invalidateDiscovery();
         discovering = true;
-        final int myGen = discoveryGen.incrementAndGet();
+        final int myGen = discoveryGen.get();
         if (manual) {
             discoveryRetryCount = 0;
+            startServiceDiscovery(myGen);
             Toast.makeText(this, "正在自动搜索局域网内的电脑服务与灯板…", Toast.LENGTH_SHORT).show();
         }
         new Thread(() -> {
+            if (discoveryGen.get() != myGen) return;
             String foundServerUrl = null, foundBoardIp = null;
             try (java.net.DatagramSocket sock = new java.net.DatagramSocket()) {
                 sock.setBroadcast(true);
@@ -791,7 +816,7 @@ public class MainActivity extends Activity {
                 // Phase 2: If either is missing, do targeted fallback scan
                 if ((foundServerUrl == null || foundBoardIp == null) && discoveryGen.get() == myGen) {
                     for (String prefix : prefixes) {
-                        for (int host = 1; host <= 254; host++) {
+                        for (int host = 1; host <= 254 && discoveryGen.get() == myGen; host++) {
                             try {
                                 java.net.InetAddress target = java.net.InetAddress.getByName(prefix + host);
                                 if (foundServerUrl == null) sock.send(new java.net.DatagramPacket(pcProbe, pcProbe.length, target, 8890));
@@ -837,59 +862,89 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception ignored) {}
 
+            if (discoveryGen.get() != myGen) return;
             if (foundServerUrl != null && !verifyServerHealth(foundServerUrl)) {
                 foundServerUrl = null;
             }
-            if (discoveryGen.get() != myGen) {
-                discovering = false;
-                return;
-            }
-            applyDiscoveredEndpoints(foundServerUrl, foundBoardIp, manual);
+            if (discoveryGen.get() != myGen) return;
+            final String server = foundServerUrl, board = foundBoardIp;
+            mainHandler.post(() -> applyDiscoveredEndpoints(myGen, server, board, manual));
         }).start();
     }
 
-    private void discoverServer() {
-        autoDiscoverAndConnect(true);
-        if (discovery != null || destroyed || isFinishing()) return;
+    private void startServiceDiscovery(final int generation) {
+        if (!currentDiscovery(generation)) return;
         nsd = (NsdManager) getSystemService(NSD_SERVICE);
         if (nsd == null) return;
-        discovery = new NsdManager.DiscoveryListener() {
-            public void onDiscoveryStarted(String type) { runOnUiThread(() -> { if (!isFinishing() && !destroyed) Toast.makeText(MainActivity.this, "正在发现服务；也可手动输入地址", Toast.LENGTH_LONG).show(); }); }
+        final NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
+            public void onDiscoveryStarted(String type) {}
+            public void onServiceLost(NsdServiceInfo service) {}
             public void onServiceFound(NsdServiceInfo service) {
-                if (destroyed || !service.getServiceName().startsWith("KurisuPro")) return;
-                nsd.resolveService(service, new NsdManager.ResolveListener() {
-                    public void onResolveFailed(NsdServiceInfo s, int code) {}
-                    public void onServiceResolved(NsdServiceInfo s) {
-                        if (destroyed || s.getHost() == null) return;
-                        String host = s.getHost().getHostAddress();
-                        if (!BridgePolicy.privateIpv4(host)) return;
-                        final String url = "http://" + host + ":" + s.getPort();
-                        new Thread(() -> {
-                            if (destroyed || !verifyServerHealth(url)) return;
-                            applyDiscoveredEndpoints(url, null, false);
-                            mainHandler.post(() -> stopDiscovery());
-                        }).start();
-                    }
+                if (discovery != this || !service.getServiceName().startsWith("KurisuPro")) return;
+                final NsdManager.DiscoveryListener owner = this;
+                try {
+                    nsd.resolveService(service, new NsdManager.ResolveListener() {
+                        public void onResolveFailed(NsdServiceInfo s, int code) {}
+                        public void onServiceResolved(NsdServiceInfo s) {
+                            if (discovery != owner || s.getHost() == null) return;
+                            final String host = s.getHost().getHostAddress();
+                            if (!BridgePolicy.privateIpv4(host)) return;
+                            final String url = "http://" + host + ":" + s.getPort();
+                            new Thread(() -> {
+                                if (discovery != owner || !verifyServerHealth(url)) return;
+                                mainHandler.post(() -> {
+                                    if (discovery == owner && currentDiscovery(generation))
+                                        applyDiscoveredEndpoints(generation, url, null, false);
+                                });
+                            }).start();
+                        }
+                    });
+                } catch (IllegalArgumentException | IllegalStateException | SecurityException ignored) {
+                    // Another resolve can be active. Keep the bounded discovery window.
+                }
+            }
+            private void retire() {
+                mainHandler.post(() -> {
+                    if (discovery != this || !currentDiscovery(generation)) return;
+                    discovery = null;
+                    if (!discovering) retryAfterDiscovery(true);
                 });
             }
-            public void onServiceLost(NsdServiceInfo s) {}
-            public void onDiscoveryStopped(String type) { discovery=null; }
-            public void onStartDiscoveryFailed(String type,int code) { stopDiscovery(); }
-            public void onStopDiscoveryFailed(String type,int code) { discovery=null; }
+            public void onDiscoveryStopped(String type) { retire(); }
+            public void onStartDiscoveryFailed(String type, int code) { retire(); }
+            public void onStopDiscoveryFailed(String type, int code) { retire(); }
         };
-        nsd.discoverServices("_kurisupro._tcp.",NsdManager.PROTOCOL_DNS_SD,discovery);
-        mainHandler.postDelayed(this::stopDiscovery,15000);
+        discovery = listener;
+        try {
+            nsd.discoverServices("_kurisupro._tcp.", NsdManager.PROTOCOL_DNS_SD, listener);
+        } catch (IllegalArgumentException | IllegalStateException | SecurityException unavailable) {
+            discovery = null; // The UDP attempt still owns this retry budget.
+            return;
+        }
+        mainHandler.postDelayed(() -> {
+            if (discovery != listener || !currentDiscovery(generation)) return;
+            stopDiscovery();
+            if (!discovering) retryAfterDiscovery(true);
+        }, 15000);
     }
-    private void stopDiscovery() { NsdManager.DiscoveryListener current=discovery;discovery=null;if(nsd!=null&&current!=null)try{nsd.stopServiceDiscovery(current);}catch(IllegalArgumentException ignored){} }
+
+    private void stopDiscovery() {
+        NsdManager.DiscoveryListener current = discovery;
+        discovery = null;
+        if (nsd != null && current != null) {
+            try { nsd.stopServiceDiscovery(current); }
+            catch (IllegalArgumentException | IllegalStateException ignored) {}
+        }
+    }
+
     @Override protected void onPause() {
         if (!awaitingOsCameraPermission) {
             cancelPendingCameraRequest("backgrounded");
             if (frontCameraBridge != null) frontCameraBridge.stopForLifecycle();
         }
         backgrounded=true;releaseDeviceInput();
-        mainHandler.removeCallbacks(discoveryRetryRunnable);
+        invalidateDiscovery();
         mainHandler.removeCallbacks(healthCheckRunnable);
-        stopDiscovery();
         if (webView != null) {
             webView.evaluateJavascript("window.dispatchEvent(new Event('blur'))",null);
             webView.onPause();
@@ -940,13 +995,14 @@ public class MainActivity extends Activity {
         if (frontCameraBridge != null) frontCameraBridge.destroy();
         releaseDeviceInput();
         destroyed=true;
+        invalidateDiscovery();
         bridgeTrusted=false;
         mainHandler.removeCallbacksAndMessages(null);
         if (connectivityManager != null && networkCallback != null) {
             try { connectivityManager.unregisterNetworkCallback(networkCallback); } catch (Exception ignored) {}
             networkCallback = null;
         }
-        udpExecutor.shutdown();readExecutor.shutdownNow();stopDiscovery();
+        udpExecutor.shutdown();readExecutor.shutdownNow();
         if(fileCallback!=null)fileCallback.onReceiveValue(null);
         if(webView!=null)webView.destroy();
         super.onDestroy();

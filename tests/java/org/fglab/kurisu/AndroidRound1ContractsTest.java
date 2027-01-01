@@ -224,6 +224,28 @@ public final class AndroidRound1ContractsTest {
             mainActivityPath = Paths.get("..").resolve(mainActivityPath);
         }
         String mainSrc = new String(Files.readAllBytes(mainActivityPath), StandardCharsets.UTF_8);
+        // Check the real Activity wiring, including both result producers.
+        int commit = mainSrc.indexOf("private void applyDiscoveredEndpoints(");
+        int guard = mainSrc.indexOf("if (!currentDiscovery(generation)) return;", commit);
+        int clearBusy = mainSrc.indexOf("discovering = false;", commit);
+        int nextScan = mainSrc.indexOf("private void autoDiscoverAndConnect(", commit);
+        check(commit >= 0 && guard > commit && clearBusy > guard && nextScan > clearBusy,
+                "Stale callbacks cannot clear a newer search's busy state");
+        String results = mainSrc.substring(commit, nextScan);
+        check(!results.contains("autoDiscoverAndConnect(true)") && !results.contains("discoverServer()")
+                && results.contains("discoveryRetryCount < 8") && !results.contains("startServiceDiscovery("),
+                "Completion may schedule bounded retries but cannot restart a manual request");
+        check(mainSrc.contains("applyDiscoveredEndpoints(myGen, server, board, manual)")
+                && mainSrc.contains("applyDiscoveredEndpoints(generation, url, null, false)"),
+                "Both UDP and NSD callbacks must retain their original generation");
+        for (String entry : new String[]{"private void connectServer(", "private void configureDevice(",
+                "protected void onPause()", "protected void onDestroy()"}) {
+            int begin = mainSrc.indexOf(entry);
+            int end = mainSrc.indexOf("\n    }", begin);
+            check(begin >= 0 && end > begin && mainSrc.substring(begin, end).contains("invalidateDiscovery();"),
+                    "Pending discovery survived " + entry);
+        }
+
         int startForm = mainSrc.indexOf("private void configureServer(String initialUrl)");
         int endForm = mainSrc.indexOf(".setNeutralButton(", startForm);
         check(startForm >= 0 && endForm > startForm, "Manual PC form missing");
