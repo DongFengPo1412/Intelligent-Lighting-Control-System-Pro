@@ -1,5 +1,6 @@
 """Ground spoken song requests in the local catalog before any playback."""
 
+from contextlib import nullcontext
 import random
 import re
 
@@ -162,13 +163,21 @@ class MusicCommands:
         try:
             action = request["action"]
             if action == "status":
-                current = self.playback.current
-                return self.reply(
-                    "当前曲目：" + self.label(current)
-                    if current
-                    else "还没有播放歌曲。",
-                    speak=not getattr(getattr(self.playback, "player", None), "running", False),
-                )
+                # Serialize with the queue handoff, including uploads that
+                # intentionally have no catalog entry. Never speak over audio.
+                player = self.playback.player
+                with self.playback.operations, getattr(player, "operations", nullcontext()):
+                    current = self.playback.current
+                    running, paused = player.running, player.paused
+                    pending = getattr(player, "stop_pending", False)
+                if pending:
+                    message = "设备尚未确认音乐停止。"
+                elif running or paused:
+                    source = self.label(current) if current else "临时上传的音频"
+                    message = ("正在播放：" if running else "已暂停：") + source
+                else:
+                    message = "当前没有正在播放的音乐。"
+                return self.reply(message, speak=False)
             if action == "stop":
                 self.playback.stop()
                 return self.reply(

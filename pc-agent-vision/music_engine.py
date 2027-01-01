@@ -405,6 +405,10 @@ class MusicPlayer:
 
     def pause(self):
         with self.operations:
+            # Finish an outstanding stop without turning it into a new pause.
+            if self.stop_pending and self._explicit_stop:
+                self._stop()
+                return None
             if not self.running and (not self.stop_pending or not self._full_pcm):
                 if self.paused and self._full_pcm:
                     return self._position
@@ -653,7 +657,9 @@ class MusicPlayer:
         retry = self.stop_pending
         if active and getattr(self.controller, "port", None) != "SIMULATION":
             self.stop_pending = True
-        self._explicit_stop = not keep_paused
+        # A failed drain during resume, seek or replacement must retain the
+        # original stop intent until a new attempt actually takes over.
+        self._explicit_stop = not keep_paused or (retry and self._explicit_stop)
         if not keep_paused:
             self.paused = False
         self.cancel.set()

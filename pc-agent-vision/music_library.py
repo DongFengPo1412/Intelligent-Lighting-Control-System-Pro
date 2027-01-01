@@ -543,7 +543,9 @@ class LibraryPlayback:
     def pause(self):
         with self.operations:
             check_command()
-            self.player.pause()
+            if self.player.pause() is None:
+                self._restore_display()
+                raise ValueError("音乐已停止，无法暂停。")
             self.generation += 1
         return self.status()
 

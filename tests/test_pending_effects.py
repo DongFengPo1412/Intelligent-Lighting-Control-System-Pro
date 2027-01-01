@@ -214,6 +214,58 @@ class DelayedActions(unittest.TestCase):
                 queue.detach()
                 self.assertFalse(player._full_pcm)
 
+    def test_rejected_stop_cannot_be_converted_back_to_pause(self):
+        player = MusicPlayer(self.controller)
+        queue = LibraryPlayback(None, player)
+        self.controller.port = "MOCK"
+        self.controller.send_json = Mock(side_effect=[False, False, False, True])
+        self.controller.play_audio_pcm = Mock()
+        player.running = True
+        player._full_pcm = bytes(320000)
+        player.duration, player._position = 10, 1.25
+        for operation in (queue.stop, queue.resume, queue.pause):
+            with self.assertRaises(ConnectionError):
+                operation()
+            self.assertTrue(player.stop_pending and player._explicit_stop)
+            self.assertFalse(player.running or player.paused)
+            self.controller.play_audio_pcm.assert_not_called()
+        with self.assertRaises(ValueError):
+            queue.pause()
+        self.assertFalse(player.stop_pending or player.paused)
+        self.assertEqual(self.controller.send_json.call_count, 4)
+        with patch.object(player, "_play") as play:
+            player.resume()
+        self.assertEqual(play.call_args.kwargs["start_offset"], 0.0)
+
+    def test_query_distinguishes_upload_catalog_pending_and_inactive(self):
+        from music_commands import MusicCommands
+
+        player = MusicPlayer(self.controller)
+        queue = LibraryPlayback(None, player)
+        commands = MusicCommands(None, queue)
+        player._full_pcm = bytes(320000)
+        player.duration = 10
+        for track in (None, {"title": "Alpha", "artist": "Beta"}):
+            queue.current = track
+            label = "Beta - Alpha" if track else "临时上传"
+            for running, paused, pending, expected in (
+                (True, False, False, "正在播放"),
+                (False, True, False, "已暂停"),
+                (False, True, True, "未确认"),
+                (False, False, True, "未确认"),
+                (False, False, False, "没有正在播放"),
+            ):
+                player.running, player.paused, player.stop_pending = running, paused, pending
+                before = queue.status()
+                reply = commands.handle("这是什么歌？")
+                self.assertIn(expected, reply["reply"])
+                if not pending and (running or paused):
+                    self.assertIn(label, reply["reply"])
+                else:
+                    self.assertNotIn(label, reply["reply"])
+                self.assertFalse(reply["speak"])
+                self.assertEqual(queue.status(), before)
+
     def test_pre_stop_cannot_retire_a_replacement(self):
         player = MusicPlayer(self.controller)
         queue = LibraryPlayback(None, player)
