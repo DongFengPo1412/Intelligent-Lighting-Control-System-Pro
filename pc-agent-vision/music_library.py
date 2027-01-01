@@ -588,7 +588,11 @@ class LibraryPlayback:
                         return self.status()
                     # Pause keeps the same attempt. A queued chat must leave its
                     # resume point intact, but still drain an unconfirmed stop.
-                    if self.player.paused and not self.player.running and not self.player.stop_pending:
+                    if self.player.paused and not self.player.running:
+                        if self.player.stop_pending:
+                            # Drain the interrupted stream without retiring its resume point.
+                            with pending_command(None):
+                                self.player.stop(keep_paused=True)
                         return self.status()
                 self.generation += 1
                 # Once committed, finish draining and checking the device ACK

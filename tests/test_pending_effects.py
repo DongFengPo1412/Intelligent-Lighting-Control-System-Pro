@@ -147,6 +147,73 @@ class DelayedActions(unittest.TestCase):
         self.assertFalse(player.stop_pending)
         self.assertEqual(self.controller.send_json.call_count, 2)
 
+    def test_chat_drains_interrupted_audio_without_losing_the_pause(self):
+        player = MusicPlayer(self.controller)
+        queue = LibraryPlayback(None, player)
+        player.paused = player.stop_pending = True
+        player._full_pcm = bytes(320000)
+        player.duration, player._position = 10, 1.25
+        attempt = player.cancel
+        self.controller.send_json = Mock(side_effect=[False, False, True])
+        self.controller.play_audio_pcm = Mock()
+        for operation in (lambda: queue.stop(False, expected_attempt=attempt), queue.resume):
+            with self.assertRaises(ConnectionError):
+                operation()
+            self.assertTrue(player.stop_pending and player.paused)
+            self.assertEqual(player.position, 1.25)
+            self.controller.play_audio_pcm.assert_not_called()
+        queue.stop(False, expected_attempt=attempt)
+        self.assertEqual(self.controller.send_json.call_count, 3)
+        self.assertFalse(player.stop_pending)
+        self.assertTrue(player.paused)
+        self.assertEqual(player.position, 1.25)
+        queue.stop(False)
+        self.assertFalse(player.paused)
+
+    def test_cancel_before_pcm_release_preserves_only_the_paused_source(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                player = MusicPlayer(self.controller)
+                queue = LibraryPlayback(None, player)
+                original = bytes(320000)
+                player._full_pcm = original
+                player.paused = True
+                player.duration, player._position = 10, 1.25
+                queue.current, queue.queue, queue.cursor = {"id": "a"}, ["a", "b"], 0
+                cancel = threading.Event()
+                self.controller.set_mode = Mock(return_value=True)
+                self.controller._voice_listener = SimpleNamespace(
+                    is_listening=True, is_paused=False, music_wake_ready=True,
+                    pause=Mock(), resume=cancel.set,
+                )
+                self.controller.play_audio_pcm = Mock()
+                with pending_command(cancel), self.assertRaises(CommandCancelled):
+                    if replace:
+                        with patch("music_engine.decode_audio", return_value=bytes(64000)):
+                            queue.play_upload(b"replacement", fluid=False)
+                    else:
+                        queue.resume()
+                self.controller.play_audio_pcm.assert_not_called()
+                self.assertFalse(player.running)
+                self.assertTrue(player.paused and player.visual_fluid)
+                self.assertIsNone(player.display_owner)
+                self.assertIs(player._full_pcm, original)
+                self.assertEqual((player.position, player.duration), (1.25, 10))
+                self.assertEqual((queue.current["id"], queue.queue, queue.cursor, queue.generation),
+                                 ("a", ["a", "b"], 0, 0))
+                self.controller._voice_listener = None
+                sent = threading.Event()
+                self.controller.play_audio_pcm.side_effect = lambda *a, **kw: sent.set() or True
+                try:
+                    queue.resume()
+                    self.assertTrue(sent.wait(4))
+                    self.assertEqual(len(self.controller.play_audio_pcm.call_args.args[0]), 280000)
+                finally:
+                    queue.stop(False)
+                self.assertFalse(player.paused)
+                queue.detach()
+                self.assertFalse(player._full_pcm)
+
     def test_pre_stop_cannot_retire_a_replacement(self):
         player = MusicPlayer(self.controller)
         queue = LibraryPlayback(None, player)

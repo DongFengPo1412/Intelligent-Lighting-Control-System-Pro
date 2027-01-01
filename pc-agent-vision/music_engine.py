@@ -331,6 +331,16 @@ class MusicPlayer:
                     if not automatic and not self.controller.set_mode(30 if fluid else 15):
                         raise ConnectionError("Board rejected music mode")
                     check_command()
+                    # The worker cannot send PCM until committed. Keep the paused
+                    # source by reference across the capture handoff, including
+                    # when a replacement track is cancelled before its first send.
+                    paused_source = None
+                    if self.paused and self._full_pcm:
+                        paused_source = (
+                            self._full_pcm, self.duration, self._position, self._start_offset,
+                            self.visual_fluid, self.features, self.analysis_stats, self.error,
+                            self.cancel, self.thread,
+                        )
                     owns_display = not automatic or self.display_owner is self.cancel
                     self.display_owner = cancel if owns_display else None
                     self.thread = worker
@@ -368,11 +378,21 @@ class MusicPlayer:
                 cancel.set()
                 if self.display_owner is cancel:
                     self.display_owner = None
-                self.running = False
-                self._full_pcm = b""
-                self._position = self.duration = 0.0
-                self.controller._music_wake_active = False
-                suspended = listener and getattr(listener, "_music_suspended", False)
+                suspended = False
+                if self.cancel is cancel:
+                    self.running = False
+                    if paused_source is not None and not self._explicit_stop:
+                        (
+                            self._full_pcm, self.duration, self._position, self._start_offset,
+                            self.visual_fluid, self.features, self.analysis_stats, self.error,
+                            self.cancel, self.thread,
+                        ) = paused_source
+                        self.paused = True
+                    else:
+                        self._full_pcm = b""
+                        self._position = self.duration = self._start_offset = 0.0
+                    self.controller._music_wake_active = False
+                    suspended = listener and getattr(listener, "_music_suspended", False)
             ready.set()
             worker.join()
             if suspended:
@@ -600,10 +620,10 @@ class MusicPlayer:
             elif resume_listener and resume_listener.is_listening:
                 resume_listener.resume()
 
-    def stop(self, *, forget=False):
+    def stop(self, *, forget=False, keep_paused=False):
         with self.operations:
             try:
-                self._stop(keep_paused=False)
+                self._stop(keep_paused=keep_paused and not forget)
             finally:
                 if forget:
                     # A transport failure must not leave the old library resumable.
