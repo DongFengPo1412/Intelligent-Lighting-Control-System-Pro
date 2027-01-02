@@ -18,6 +18,8 @@ Text chat checks intent before interrupting playback. `下一首？`, `暂停一
 
 A successful library switch or rescan clears the previous queue, choices and decoded audio. The web player checks `catalog_revision` and reloads the first page with the same search terms even when the track count stays the same. Refreshing without a configured folder prompts for one and preserves any temporary upload and pause position. Invalid folders and failed scans leave the previous library and playback state intact.
 
+Shutdown cancels a pending rescan or folder change before it commits. A file read may finish later, but the cancelled scan cannot replace the catalog or the saved folder.
+
 If tags are unreadable, the scanner uses the filename and continues indexing the folder. The playback API returns HTTP 400 when a file is missing or cannot be decoded. It suggests rescanning for a missing file, or checking the file or choosing another track for a decoding error. Chat and automatic track changes also report the error without showing the local path. You can resume the original track from its paused position before rescanning.
 
 A lookup that finishes after a catalog or candidate change, a manual stop, pause, resume, seek or source change cannot replace newer choices or start the old track. Automatic advance preserves numbered choices. Invalid seeks leave automatic advance intact. Resuming after a paused seek to the end uses the clamped position. Both manual and automatic skips retain the current music visualization.

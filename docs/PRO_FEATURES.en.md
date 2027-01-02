@@ -85,6 +85,7 @@ The build uses production Effect/Game/Spectrum/Interaction/Fingertip sources wit
 - Direct modes: **0–31 excluding 18 and 25**. Mode 25 requires a countdown duration. Modes 26–31 are fingertip, sandbox, worldline, canvas, music halo and ambient.
 - The teammate fingertip source is registered in CMake, modes, commands and locked display dispatch. See [integration](../INTEGRATION.md); prefer the shared Web camera path to competing standalone programs.
 - Vision is off until enabled. Start Snake (#033) or Tetris (#041) in the arcade menu before enabling gesture or gaze control. Legacy modes 19 and 21 map to these games respectively. For nine-point gaze calibration, look at each orange point and press Space. Stop capture before changing its index.
+- Collect all nine points in one capture session with the same image settings. Restart sampling after leaving the interaction page or switching cameras. If fitting or saving fails, the previous calibration remains available for compatible inputs.
 - Stopping or backgrounding the page ends phone capture. The page releases local capture when it detects that the server session has ended or changed. If the page cannot confirm a stop, press Stop again to retry for that session only.
 - Selecting an incompatible display mode or starting a countdown pauses automatic vision switching. Once the PC receives the board’s mode report, fingertip (26) and sandbox (27) leave a countdown (25) started over a direct phone connection in place. Re-enable the visual mode to resume.
 - The web UI checks the board’s display mode and cartridge before starting, resuming or resetting a game. If a countdown has taken over the display, select the cartridge again when ready to return to the game.
@@ -108,7 +109,7 @@ Existing `/api/chat`, `mode`, `volume`, `cmd`, `game`, `status`, `ceremony` and 
 | `GET/POST/DELETE /api/pro/memory` | List, save or delete by ID. POST `{"clear":true}` or the chat command clears saved facts and history. Late replies are discarded. Pending saves and imports invalidated by a clear return HTTP 409 (`memory_cleared`). |
 | `POST /api/pro/documents` | `{"text":"..."}`, up to 100,000 characters. All chunks are prepared before a single transaction. A failed import leaves no partial document. |
 | `POST /api/pro/vision` | `{"enabled":true,"mode":"pet","camera":0}`; pet/fingertip/sandbox/gesture_game/gaze_game/identity. |
-| `POST /api/pro/calibrate` | At least five non-collinear `[iris_x,iris_y,target_x,target_y]` samples. |
+| `POST /api/pro/calibrate` | At least five non-collinear `[iris_x,iris_y,target_x,target_y]` samples. The web app sends back `calibration_context` from the status response. The service checks the capture session and image settings before saving. |
 | `POST /api/pro/enroll` | `{"name":"..."}`; requires the fresh current face described above. |
 | `POST /api/pro/track-calibrate` | x0/y0/x1/y1 and invert_x/invert_y. |
 | `POST /api/pro/difficulty` | `{"level":0.5,"adaptive":true}`. |

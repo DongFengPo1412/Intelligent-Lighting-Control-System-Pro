@@ -89,6 +89,7 @@ python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086
 - 直接模式为 **0–31，排除 18、25**；25 必须通过倒计时命令传入时长。新增 26 指尖、27 光球、28 世界线、29 画布、30 音乐光环、31 环境微光。
 - 指尖组员源码已加入正式 CMake、枚举、命令解析、显示锁与模式调度。独立入口见 [接入说明](../INTEGRATION.md)；日常推荐使用统一 Web 视觉入口，避免多个程序争用摄像头。
 - 在页面启用视觉才打开摄像头；默认不启用。先在街机菜单启动贪吃蛇（#033）或俄罗斯方块（#041），再启用手势或视线控制。旧模式 19 和 21 分别对应这两款游戏。视线游戏需要九点校准，注视橙色点后按空格采样。改变摄像头索引前先停止。
+- 九点采样需在同一采集会话和画面设置下完成。离开互动页或切换摄像头后，重新开始采样。拟合或保存失败时，保留上一份校准，画面设置匹配时仍可使用。
 - 手机采集在停止或页面退到后台时结束。网页检测到服务端会话结束或被替换后，释放旧会话的本地采集。若显示“停止未确认”，可再次点击停止，重试只针对原会话。
 - 手动选择不兼容的显示模式或倒计时会暂停自动视觉切换。电脑收到板端模式回执后，指尖（26）和光球（27）会保留手机直连设置的倒计时（25）。重新启用相应视觉功能即可恢复联动。
 - 网页在启动、恢复或重置游戏前核对当前对局。常规模式还会核对板端模式和卡带。服务重启或切换来源时，旧页面会清除原有手柄和画面，丢弃过期的控制请求。若已切换到倒计时，请在需要返回游戏时重新选卡。
@@ -111,7 +112,7 @@ python -B pc-agent-vision/web_server.py --simulate --no-audio --port 8086
 | `GET/POST/DELETE /api/pro/memory` | 记忆列表、保存、按 id 删除；POST `{"clear":true}` 清空事实及对话记录，与聊天中的清空指令共用写入保护。清空前的旧回复不会写回。尚未提交的单条保存和资料导入失效时返回 HTTP 409（`memory_cleared`）。 |
 | `POST /api/pro/documents` | `{"text":"..."}` 分块导入参考资料，最多 100000 字符。全部分段准备完成后在同一事务中写入，失败不保留部分分段。 |
 | `POST /api/pro/vision` | `{"enabled":true,"mode":"pet","camera":0}`；mode 可选 pet/fingertip/sandbox/gesture_game/gaze_game/identity。 |
-| `POST /api/pro/calibrate` | 至少 5 个非共线 `[iris_x,iris_y,target_x,target_y]` 样本，保存校准。 |
+| `POST /api/pro/calibrate` | 至少 5 个非共线 `[iris_x,iris_y,target_x,target_y]` 样本，保存校准。网页回传状态中的 `calibration_context`，服务在保存前核对采集会话与画面设置。 |
 | `POST /api/pro/enroll` | `{"name":"..."}` 登记当前检测到的脸。 |
 | `POST /api/pro/track-calibrate` | 指尖输入窗口 x0/y0/x1/y1 及 invert_x/invert_y。 |
 | `POST /api/pro/difficulty` | `{"level":0.5,"adaptive":true}`。 |
