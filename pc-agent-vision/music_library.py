@@ -6,7 +6,7 @@ application data directory; audio files are never copied, renamed or modified.
 
 import hashlib
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from difflib import SequenceMatcher
 from functools import lru_cache
 import json
@@ -125,7 +125,7 @@ class MusicLibrary:
             except (OSError, ValueError, AttributeError):
                 self.error = "无法读取曲库设置，请重新选择音乐文件夹。"
 
-    def configure(self, root):
+    def configure(self, root, *, cancelled=None, playback=None):
         if (
             not isinstance(root, str)
             or not root.strip()
@@ -138,19 +138,21 @@ class MusicLibrary:
             raise ValueError("音乐文件夹不存在或无法访问，请检查磁盘连接。") from exc
         if not folder.is_dir():
             raise ValueError("曲库路径必须是文件夹。")
-        return self.scan(new_root=str(folder))
+        return self.scan(new_root=str(folder), cancelled=cancelled, playback=playback)
 
+    @contextmanager
     def _save_root(self, root):
+        """Prepare the file outside the queue lock; replace it only at commit."""
         self.settings.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=self.settings.parent, delete=False) as output:
             pending = Path(output.name)
         try:
             pending.write_text(json.dumps({"root": root}, ensure_ascii=False), encoding="utf-8")
-            pending.replace(self.settings)
+            yield pending
         finally:
             pending.unlink(missing_ok=True)
 
-    def scan(self, *, new_root=None, cancelled=None):
+    def scan(self, *, new_root=None, cancelled=None, playback=None):
         with self.lock:
             if self.scanning:
                 raise ValueError("曲库正在扫描，请稍后再试。")
@@ -221,20 +223,31 @@ class MusicLibrary:
                         continue
                     if len(tracks) >= 100000:
                         raise ValueError("曲库超过 100000 首，请选择更小的目录。")
+            if cancelled is not None and cancelled.is_set():
+                return
             tracks.sort(
                 key=lambda t: (normalized(t["artist"]), normalized(t["title"]), t["id"])
             )
-            with self.lock:
-                if cancelled is not None and cancelled.is_set():
-                    return
-                # Publish only a fully scanned, successfully persisted catalog.
-                if new_root is not None:
-                    self._save_root(root)
-                    self.root = root
-                self.tracks, self._paths, self.error = tracks, paths, None
-                self._tags = tags_cache
-                # Same path and count can still mean different files, even after restart.
-                self.catalog_revision = uuid.uuid4().hex
+            # Keep disk traversal outside the queue lock. Publish and detach
+            # as one queue operation, in the same lock order as play/seek.
+            settings = self._save_root(root) if new_root is not None else nullcontext()
+            queue = playback.operations if playback is not None else nullcontext()
+            with settings as pending, queue:
+                with self.lock:
+                    if cancelled is not None and cancelled.is_set():
+                        return
+                    if pending is not None:
+                        pending.replace(self.settings)
+                        self.root = root
+                    self.tracks, self._paths, self.error = tracks, paths, None
+                    self._tags = tags_cache
+                    # The same path and count can still mean different files.
+                    self.catalog_revision = uuid.uuid4().hex
+                if playback is not None:
+                    try:
+                        playback.detach(restore=True)
+                    except (OSError, RuntimeError) as exc:
+                        raise RuntimeError(f"曲库已更新，但原播放未正常结束：{exc}") from exc
             if self.tag_cache:
                 try:
                     self.tag_cache.parent.mkdir(parents=True, exist_ok=True)
@@ -244,6 +257,8 @@ class MusicLibrary:
                 except OSError:
                     pass  # The in-memory catalog remains usable without caching.
         except (OSError, ValueError) as exc:
+            if cancelled is not None and cancelled.is_set():
+                return
             # The scan status also reaches the web UI. Keep OS paths out of errors.
             message = (
                 "请检查曲库目录和读写权限后重新扫描。"

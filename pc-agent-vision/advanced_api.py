@@ -7,6 +7,7 @@ import os
 import time
 import threading
 import uuid
+from concurrent.futures import Future
 from pathlib import Path
 from aiohttp import web
 from mcp_server import McpSession
@@ -69,9 +70,10 @@ class ProApi:
         )
 
     def start(self):
+        self._stop_scan = threading.Event()
+        self._scan_requests = asyncio.Lock()
         self.life_task = asyncio.create_task(self._life_clock())
         if self.library.root and self.controller.port != "SIMULATION":
-            self._stop_scan = threading.Event()
             # Track the actual worker: cancelling an asyncio wrapper cannot
             # interrupt a blocked filesystem read.
             self._scan_worker = threading.Thread(
@@ -79,6 +81,57 @@ class ProApi:
                 name="music_library_scan", daemon=True,
             )
             self._scan_worker.start()
+
+    def cancel_scans(self):
+        if hasattr(self, "_stop_scan"):
+            self._stop_scan.set()
+        if self.scan_task is not None:
+            self.scan_task.cancel()
+
+    async def _refresh_library(self, operation, data):
+        async with self._scan_requests:
+            if self._stop_scan.is_set():
+                raise ConnectionError("服务正在关闭，曲库扫描已取消。")
+            worker = getattr(self, "_scan_worker", None)
+            if worker is not None and worker.is_alive():
+                raise ValueError("曲库正在扫描，请稍后再试。")
+
+            # A blocked directory read can outlive the HTTP request. Keep
+            # ownership of the thread until it has observed cancellation.
+            future = Future()
+
+            def refresh():
+                if not future.set_running_or_notify_cancel():
+                    return
+                try:
+                    options = dict(cancelled=self._stop_scan, playback=self.playback)
+                    catalog = (self.library.configure(data["root"], **options)
+                               if operation == "configure" else self.library.scan(**options))
+                    future.set_result(catalog)
+                except Exception as exc:
+                    future.set_exception(exc)
+
+            self._scan_worker = threading.Thread(target=refresh, name="music_library_scan", daemon=True)
+            self._scan_worker.start()
+            self.scan_task = asyncio.wrap_future(future)
+            try:
+                catalog = await self.scan_task
+                if catalog is None:
+                    raise ConnectionError("服务正在关闭，曲库扫描已取消。")
+                return catalog
+            except asyncio.CancelledError:
+                if self._stop_scan.is_set():
+                    raise ConnectionError("服务正在关闭，曲库扫描已取消。") from None
+                raise
+            finally:
+                self.scan_task = None
+
+    async def _wait_for_library(self):
+        # A later play/upload must not be cleared by an earlier refresh. Wait
+        # on the event loop, never in the worker pool needed by shutdown.
+        async with self._scan_requests:
+            if self._stop_scan.is_set():
+                raise ConnectionError("服务正在关闭。")
 
     def music_status(self):
         # Polling runs on the event loop. A worker may be decoding, awaiting
@@ -179,18 +232,7 @@ class ProApi:
                 if operation not in ("configure", "scan"):
                     raise ValueError("Unknown library operation")
 
-                def refresh_library():
-                    with self.playback.operations:
-                        catalog = (self.library.configure(data["root"])
-                                   if operation == "configure" else self.library.scan())
-                        if not catalog["error"]:
-                            try:
-                                self.playback.detach(restore=True)
-                            except (OSError, RuntimeError) as exc:
-                                raise RuntimeError(f"曲库已更新，但原播放未正常结束：{exc}") from exc
-                        return catalog
-
-                result = await asyncio.to_thread(refresh_library)
+                result = await self._refresh_library(operation, data)
             elif action == "memory":
                 if request.method == "DELETE":
                     result = {"removed": self.agent.memory.forget(data["id"])}
@@ -389,19 +431,15 @@ class ProApi:
                 await asyncio.to_thread(self.vision.process, data["observation"])
                 result = self.vision.status()
             elif action == "calibrate":
-                profile = self.vision.current_calibration_profile(
+                error, profile = self.vision.calibrate(
+                    data["samples"], data_dir() / "gaze-calibration.json",
+                    expected=data.get("calibration_context"),
                     source=data.get("source"),
                     camera_id=data.get("camera"),
                     rotation=data.get("rotation"),
                     mirrored=data.get("mirrored"),
                     width=data.get("width"),
                     height=data.get("height"),
-                )
-                error = self.vision.features.gaze.fit(data["samples"], profile=profile)
-                self.vision.calibration_invalidated_reason = None
-                (data_dir() / "gaze-calibration.json").write_text(
-                    json.dumps(self.vision.features.gaze.to_payload()),
-                    encoding="utf-8",
                 )
                 result = {
                     "rms_training_error": error,
@@ -411,6 +449,7 @@ class ProApi:
             elif action == "enroll":
                 result = await asyncio.to_thread(self.vision.enroll, data["name"])
             elif action == "music":
+                await self._wait_for_library()
                 operation = data.get("action")
                 if data.get("stop") or operation == "stop":
                     result = await asyncio.to_thread(self._music_command, self.playback.stop)
@@ -486,6 +525,7 @@ class ProApi:
             visual = request.query.get("visual", "fluid")
             if visual not in ("fluid", "spectrum"):
                 raise ValueError("Music visual must be fluid or spectrum")
+            await self._wait_for_library()
             await asyncio.to_thread(self.playback.play_upload, raw, visual == "fluid")
             return web.json_response(
                 # Existing API field denotes startup of the host worker only.
@@ -562,11 +602,8 @@ class ProApi:
             await asyncio.gather(self.life_task, return_exceptions=True)
             self.life_task = None
         worker = getattr(self, "_scan_worker", None)
-        if worker is not None:
-            self._stop_scan.set()
         scan = self.scan_task
-        if scan is not None:
-            scan.cancel()
+        self.cancel_scans()
 
         # Signal both consumers before waiting for either one's join timeout.
         vision, playback = await asyncio.gather(

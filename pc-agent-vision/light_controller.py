@@ -866,6 +866,12 @@ def get_light_controller(*, simulate: Optional[bool] = None) -> LightController:
         return _controller_instance
 
 
+def is_active_controller(controller: LightController) -> bool:
+    """Check ownership without constructing a replacement during cleanup."""
+    with _controller_lock:
+        return controller is not None and _controller_instance is controller
+
+
 def release_light_controller(controller: LightController) -> None:
     """Forget only the instance whose owner completed shutdown."""
     global _controller_instance

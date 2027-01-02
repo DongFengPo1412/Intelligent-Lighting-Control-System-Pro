@@ -1,12 +1,15 @@
 """One camera owner and one arbitration policy for visual interaction modes."""
 
 from collections import OrderedDict
+import json
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 from pro_paths import data_dir
-from visual_features import VisualFeatures
+from visual_features import GazeCalibration, VisualFeatures
 
 
 class ControlArbiter:
@@ -98,6 +101,7 @@ class MultimodalHub:
         self._pending_capture = None
         self.mode = "pet"
         self.last_observation = {}
+        self._observation_profile = None
         self.error = None
         self.camera = 0
         self.last_seen = time.monotonic()
@@ -161,6 +165,37 @@ class MultimodalHub:
             "width": w,
             "height": h,
         })
+
+    def _calibration_context(self):
+        return dict(session_id=self.active_session_id, profile=self.current_calibration_profile())
+
+    def calibrate(self, samples, path, *, expected=None, **overrides):
+        """Publish a fit only for the capture that supplied its samples."""
+        with self._state_lock:
+            context = self._calibration_context()
+            if expected is not None and (not self.started or not self.active_session_id
+                                         or self.stop_event.is_set() or expected != context):
+                raise ValueError("摄像头或画面设置已变化，请重新校准。")
+            # Older API clients may submit offline samples with a source profile.
+            profile = context["profile"] if expected is not None else self.current_calibration_profile(**overrides)
+        candidate = GazeCalibration()
+        error = candidate.fit(samples, profile=profile)
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                pending = Path(tmp.name)
+            try:
+                pending.write_text(json.dumps(candidate.to_payload()), encoding="utf-8")
+                with self._state_lock:
+                    if context != self._calibration_context() or (expected is not None and self.stop_event.is_set()):
+                        raise ValueError("摄像头或画面设置已变化，请重新校准。")
+                    pending.replace(path)
+                    self.features.gaze = candidate
+                    self.calibration_invalidated_reason = None
+            finally:
+                pending.unlink(missing_ok=True)
+        except OSError as exc:
+            raise RuntimeError("无法保存视线校准，请检查本地数据目录。") from exc
+        return error, profile
 
     def _check_calibration_compatibility(self, profile=None):
         prof = profile or self.current_calibration_profile()
@@ -316,6 +351,7 @@ class MultimodalHub:
         self._cancel_first_frame_timer()
         """Reset short-lived frame state under _state_lock, keeping calibration and identities."""
         self.last_observation = {}
+        self._observation_profile = None
         self.observed_at = 0
         self.last_seen = time.monotonic()
         self.last_input = self.direction_since = 0
@@ -393,7 +429,7 @@ class MultimodalHub:
                     raise ValueError("Stop the camera before changing its index")
 
     @contextmanager
-    def _camera_handoff(self, camera):
+    def _camera_handoff(self, camera, ticket):
         """Only replace a live phone stream after the camera worker has a frame."""
         if self.source != "remote":
             yield None
@@ -415,8 +451,11 @@ class MultimodalHub:
                 ready.set()
 
         worker = threading.Thread(target=prepare, daemon=True)
-        self._pending_capture = worker
-        worker.start()
+        with self._state_lock:
+            # Stop must either invalidate this ticket or see a started worker.
+            self._check_camera_start(ticket, camera)
+            self._pending_capture = worker
+            worker.start()
         try:
             if not ready.wait(4):
                 raise ConnectionError("等待电脑摄像头首帧超时")
@@ -450,7 +489,7 @@ class MultimodalHub:
             if self._pending_capture and self._pending_capture is not self.thread and self._pending_capture.is_alive():
                 raise RuntimeError("Camera has not released yet")
             phone_id = self.active_session_id
-            with self._camera_handoff(camera) as candidate:
+            with self._camera_handoff(camera, ticket) as candidate:
                 self._check_camera_start(ticket, camera, page, switching)
                 if candidate and self.active_session_id != phone_id:
                     raise RuntimeError("Phone session ended during camera handoff")
@@ -806,7 +845,7 @@ class MultimodalHub:
                     self.latest_jpeg = enc_buf.tobytes()
 
         if self._is_frame_valid(frame_meta):
-            self.process(observation, frame_meta=frame_meta)
+            self.process(observation, frame_meta=frame_meta, profile=active_profile)
         return observation
 
     def process_remote_frame(self, raw_bytes, mode=None, session_id=None, rotation=None, mirrored=None, apply_rotation=False):
@@ -1048,7 +1087,7 @@ class MultimodalHub:
                     with self.frame_lock:
                         self.latest_jpeg = None
 
-    def process(self, observation, now=None, frame_meta=None):
+    def process(self, observation, now=None, frame_meta=None, profile=None):
         with self._state_lock:
             if not self._is_frame_valid(frame_meta):
                 return
@@ -1057,6 +1096,8 @@ class MultimodalHub:
             self.observed_at = time.time()
             now = time.monotonic() if now is None else now
             self.last_observation = dict(observation)
+            # Capture settings can change while the next frame is in inference.
+            self._observation_profile = profile or self.current_calibration_profile()
             present = observation.get("present", False)
             if present:
                 self.last_seen = now
@@ -1250,7 +1291,8 @@ class MultimodalHub:
     def status(self):
         with self._state_lock:
             age = time.time() - self.observed_at if self.observed_at else None
-            cal_ok, cal_reason = self._check_calibration_compatibility()
+            context = self._calibration_context()
+            cal_ok, cal_reason = self._check_calibration_compatibility(context["profile"])
             return dict(
                 running=self.started,
                 awaiting_first_frame=self.source == "remote" and self._first_frame_timer is not None,
@@ -1262,6 +1304,8 @@ class MultimodalHub:
                 age_seconds=age,
                 fresh=bool(self.started and age is not None and age < 3),
                 observation=self.last_observation,
+                calibration_context=context,
+                calibration_frame_current=self._observation_profile == context["profile"],
                 calibration_valid=cal_ok,
                 calibration_profile=getattr(self.features.gaze, "profile", None),
                 calibration_invalidated_reason=cal_reason,

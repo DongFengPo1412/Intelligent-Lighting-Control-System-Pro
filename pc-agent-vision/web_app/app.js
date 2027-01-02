@@ -209,6 +209,7 @@
   function navigate(page, anchor) {
     if (!names[page]) page = "overview";
     if (state.arcadeActive && state.page === "interaction" && page !== "interaction") releaseArcadeControls();
+    if (state.page === "interaction" && page !== "interaction") cancelCalibration();
     state.page = page;
     $$(".page").forEach((p) => {
       p.hidden = p.id !== "page-" + page;
@@ -3152,6 +3153,7 @@ if ($("rotatePhoneCameraBtn")) {
   $("rotatePhoneCameraBtn").addEventListener("click", (e) => {
     e.stopPropagation();
     e.preventDefault();
+    cancelCalibration();
     currentPhoneRotation = (currentPhoneRotation + 90) % 360;
     if (window.AmadeusNative && window.AmadeusNative.setCameraRotation) {
       window.AmadeusNative.setCameraRotation(currentPhoneRotation);
@@ -3176,45 +3178,52 @@ const targets = [
   [0.5, 0.9],
   [0.9, 0.9],
 ];
-let samples = [],
-  targetDot = null;
-function cancelCalibration() {
+let calibration = null, targetDot = null;
+function cancelCalibration(message = "校准已取消，请重新开始") {
+  if (calibration) $("calibration").textContent = message;
+  calibration = null;
   targetDot?.remove();
   targetDot = null;
 }
-function calibrationText() {
-  cancelCalibration();
-  const target = targets[samples.length];
-  $("calibration").textContent = target
-    ? `注视橙色圆点，点击采集或按空格 (${samples.length}/9)`
-    : "九点视线校准已完成";
-  if (target) {
-    targetDot = document.createElement("div");
-    targetDot.className = "calibration-dot";
-    targetDot.style.left = target[0] * 100 + "%";
-    targetDot.style.top = target[1] * 100 + "%";
-    document.body.append(targetDot);
+function checkCalibration(vision) {
+  if (!calibration) return false;
+  if (!vision?.running || !vision.calibration_context?.session_id ||
+      JSON.stringify(vision.calibration_context) !== JSON.stringify(calibration.context)) {
+    cancelCalibration("摄像头或画面设置已变化，请重新校准");
+    return false;
   }
+  return true;
+}
+function calibrationText() {
+  targetDot?.remove();
+  const index = calibration.samples.length, target = targets[index];
+  $("calibration").textContent = `注视橙色圆点，点击采集或按空格 (${index}/9)`;
+  targetDot = document.createElement("div");
+  targetDot.className = "calibration-dot";
+  targetDot.style.left = target[0] * 100 + "%";
+  targetDot.style.top = target[1] * 100 + "%";
+  document.body.append(targetDot);
 }
 bind("calibrate", () => {
   if (!state.vision?.running) throw Error("请先启用视觉");
-  samples = [];
+  calibration = { context: state.vision.calibration_context, samples: [] };
   calibrationText();
 });
 bind("sampleGaze", async () => {
-  if (!targetDot) throw Error("请先开始九点校准");
-  const s = await api("/api/pro/status", undefined, "GET"),
-    v = s.vision,
-    o = v.observation;
-  if (
-    !v.running ||
-    v.fresh === false ||
-    !o?.present ||
-    o.iris_x === undefined
-  )
+  const run = calibration;
+  if (!run || !targetDot) throw Error("请先开始九点校准");
+  const { vision } = await api("/api/pro/status", undefined, "GET");
+  if (run !== calibration || !checkCalibration(vision)) return;
+  const o = vision.observation;
+  if (!vision.fresh || !vision.calibration_frame_current || !o?.present ||
+      !Number.isFinite(o.iris_x) || !Number.isFinite(o.iris_y))
     throw Error("请正对摄像头以识别人脸与视线");
+  const samples = run.samples;
   samples.push([o.iris_x, o.iris_y, ...targets[samples.length]]);
-  if (samples.length === 9) {
+  if (samples.length < targets.length) return calibrationText();
+
+  const payload = { samples, calibration_context: run.context };
+  try {
     // The phone's calibration belongs to its upload session, including when
     // the browser has a stale admin credential from an earlier installation.
     const r = currentVisionSessionId && activeVisionToken && !nativeMode
@@ -3225,14 +3234,17 @@ bind("sampleGaze", async () => {
           "X-Vision-Token": activeVisionToken,
           "X-Vision-Session": currentVisionSessionId,
         },
-        body: JSON.stringify({ samples }),
+        body: JSON.stringify(payload),
       })
-      : await api("/api/pro/calibrate", { samples });
-    notice(
-      `视线校准已完成（误差 ${Number(r.rms_training_error).toFixed(4)}）`,
-    );
+      : await api("/api/pro/calibrate", payload);
+    if (run !== calibration) return;
+    cancelCalibration("九点视线校准已完成");
+    notice(`视线校准已完成（拟合误差 ${Number(r.rms_training_error).toFixed(4)}）`);
+  } catch (error) {
+    if (run !== calibration) return;
+    cancelCalibration("未能确认校准结果，请重新开始九点校准");
+    throw error;
   }
-  calibrationText();
 });
 document.addEventListener("keydown", (e) => {
   if (
@@ -3402,6 +3414,7 @@ bind("retryConnection", () => {
 });
 function updateVisionStatus(vision) {
   state.vision = vision;
+  checkCalibration(vision);
   $("visionStatus").textContent = JSON.stringify(vision, null, 2);
   if (currentVisionSessionId && (!vision.running || vision.source === "camera" ||
       (vision.session_id && vision.session_id !== currentVisionSessionId))) {
@@ -3539,6 +3552,7 @@ async function suspendPhoneVision() {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     syncDictation(null);
+    cancelCalibration();
     suspendPhoneVision();
     if (state.arcadeActive && state.page === "interaction") releaseArcadeControls();
     clearInterval(arcadeHeartbeatTimer);

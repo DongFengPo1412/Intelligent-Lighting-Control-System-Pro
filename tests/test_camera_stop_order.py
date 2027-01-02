@@ -180,12 +180,64 @@ class CameraOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.api._stop_scan.is_set())
         self.assertFalse(self.api._scan_worker.is_alive())
 
+    def test_restart_waits_for_actual_resource_release(self):
+        import web_server as server
+        import light_controller as controllers
+
+        memory = SimpleNamespace(closed=False)
+        controller = object()
+        with patch.multiple(server, shutting_down=True, controller=controller,
+                            agent=SimpleNamespace(memory=memory)), \
+                patch.object(controllers, "_controller_instance", controller):
+            with self.assertRaisesRegex(RuntimeError, "active controller"):
+                server.create_app(simulate=True)
+            self.assertTrue(server.shutting_down)
+            controllers.release_light_controller(controller)
+            with self.assertRaisesRegex(RuntimeError, "memory store"):
+                server.create_app(simulate=True)
+            self.assertTrue(server.shutting_down)
+            memory.closed = True
+            server.check_reinit_allowed()
+
+    def test_calibration_rechecks_capture_at_commit_and_preserves_last_fit(self):
+        import tempfile
+
+        hub = self.hub
+        hub.start_remote()
+        points = [[x, y, x, y] for x in (.1, .5, .9) for y in (.1, .5, .9)]
+        changed = [[x, y, y, x] for x, y, _, _ in points]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "gaze.json"
+            context = hub.status()["calibration_context"]
+            hub.calibrate(points, path, expected=context)
+            saved, active = path.read_bytes(), hub.features.gaze.to_payload()
+            with patch.object(Path, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(RuntimeError):
+                    hub.calibrate(changed, path, expected=context)
+            self.assertEqual(saved, path.read_bytes())
+            self.assertEqual(active, hub.features.gaze.to_payload())
+
+            write = Path.write_text
+            def switch_before_commit(file, *args, **kwargs):
+                write(file, *args, **kwargs)
+                hub.start_remote(rotation=90)
+
+            with patch.object(Path, "write_text", switch_before_commit):
+                with self.assertRaises(ValueError):
+                    hub.calibrate(changed, path, expected=context)
+            self.assertEqual(saved, path.read_bytes())
+            self.assertEqual(active, hub.features.gaze.to_payload())
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            hub.calibrate(changed, path, expected=hub.status()["calibration_context"])
+            self.assertNotEqual(saved, path.read_bytes())
+            self.assertEqual(hub.features.gaze.profile["rotation"], 90)
+
     async def test_shutdown_holds_resources_until_all_device_threads_exit(self):
         import web_server as server
         from unittest.mock import Mock
         import os
 
-        for kind in ("vision", "music", "barge"):
+        for kind in ("vision", "music", "barge", "handoff"):
             with self.subTest(kind=kind):
                 release = threading.Event()
                 worker = threading.Thread(target=release.wait, args=(8,), daemon=True)
@@ -198,7 +250,9 @@ class CameraOrderTests(unittest.IsolatedAsyncioTestCase):
                 api.agent = SimpleNamespace(memory=memory)
                 api.vision, api.music, api.playback = Mock(), Mock(), Mock()
                 api.life_task = api.scan_task = None
-                if kind != "barge":
+                if kind == "handoff":
+                    api.vision._pending_capture = worker
+                elif kind != "barge":
                     getattr(api, kind).thread = worker
                 state = {"retained_resources": {}}
                 app = {"cleanup_state": state, "warmup_state": {"abort_event": threading.Event(), "thread": None}}

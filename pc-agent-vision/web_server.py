@@ -23,7 +23,9 @@ if hasattr(sys.stderr, 'reconfigure'):
 from kurisu_agent import KurisuAgent
 from memory_store import MemoryCleared, memory_job
 from turn_scope import CommandCancelled, pending_command
-from light_controller import ArcadeSelectionChanged, get_light_controller, release_light_controller
+from light_controller import (
+    ArcadeSelectionChanged, get_light_controller, is_active_controller, release_light_controller,
+)
 
 # ==========================================
 # 全局状态与实例初始化
@@ -372,6 +374,10 @@ def _live_service_threads(api, voice_listener):
         worker = getattr(getattr(api, name, None), 'thread', None)
         if isinstance(worker, threading.Thread):
             candidates.append(worker)
+    # A candidate may still be opening its first frame after a handoff timeout.
+    pending = getattr(getattr(api, "vision", None), "_pending_capture", None)
+    if isinstance(pending, threading.Thread) and pending not in candidates:
+        candidates.append(pending)
     scan = getattr(api, "_scan_worker", None)
     if isinstance(scan, threading.Thread):
         candidates.append(scan)
@@ -408,6 +414,13 @@ def check_reinit_allowed():
                 raise RuntimeError(f"Cannot re-initialize application: previous warmup thread is still running ({th.name})")
             if "webserver_deferred_cleanup" in th.name:
                 raise RuntimeError(f"Cannot re-initialize application: previous deferred cleanup thread is still running ({th.name})")
+
+    if shutting_down:
+        # A failed close can leave resources live even after every worker exited.
+        if is_active_controller(controller):
+            raise RuntimeError("Close the active controller before starting another service")
+        if getattr(getattr(agent, "memory", None), "closed", True) is False:
+            raise RuntimeError("Close the previous memory store before starting another service")
 
     # 全部检查通过后，才安全清理容器状态
     if lock and jobs:
@@ -1872,6 +1885,9 @@ async def on_cleanup(app: web.Application):
         cleanup_state['deferred_cleanup_thread'] = deferred_th
 
 async def on_shutdown(app):
+    # Wake scan requests before aiohttp waits for outstanding HTTP handlers.
+    if hasattr(pro_api, "cancel_scans"):
+        pro_api.cancel_scans()
     for ws in list(active_websockets):await ws.close(code=1001,message=b'Server shutdown')
     connection=app.get('xiaozhi_connection')
     if connection:

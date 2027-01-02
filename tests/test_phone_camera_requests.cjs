@@ -1389,7 +1389,52 @@ async function runTests() {
       assert.strictEqual(env.elements.toast.textContent, '摄像头已停止');
     }
   }
-  console.log("ALL 33 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
+  // Calibration points belong to one capture. A failed ninth point is retryable.
+  {
+    let sid = "remote_a", reject = true, submitted = 0;
+    const ui = createEnvironment({ hash: "#interaction", fetchHook: async (url, _, data) => {
+      if (url === "/api/pro/status") return ok({ vision: {
+        running: true, source: "remote", session_id: sid, fresh: true,
+        calibration_context: { session_id: sid, profile: { rotation: 0 } },
+        calibration_frame_current: true, observation: { present: true, iris_x: .2, iris_y: .4 }
+      }, music: {} });
+      if (url === "/api/pro/calibrate") {
+        submitted++;
+        assert.strictEqual(data.calibration_context.session_id, sid);
+        assert.strictEqual(data.samples.length, 9);
+        if (reject) return { ok: false, status: 400, json: async () => ({ error: "bad fit" }) };
+        return ok({ rms_training_error: .01 });
+      }
+    } });
+    const { document } = ui.context;
+    let dot = false;
+    document.body.append = el => { dot = true; el.remove = () => { dot = false; }; };
+    const click = key => ui.eventListeners[key + ":click"]();
+    const sample = async n => { for (let k = 0; k < n; ++k) await click("sampleGaze"); };
+    await tick(); // Let the initial status poll finish.
+    await click("refreshStatus");
+    await click("calibrate");
+    await sample(4);
+    assert.ok(dot);
+    sid = "remote_b";
+    await sample(1);
+    assert.ok(!dot);
+    assert.strictEqual(submitted, 0);
+    await click("refreshStatus");
+    await click("calibrate");
+    await sample(9);
+    assert.ok(!dot);
+    assert.strictEqual(submitted, 1);
+    await sample(1);
+    assert.match(ui.elements.toast.textContent, /请先开始/);
+    reject = false;
+    await click("calibrate");
+    await sample(9);
+    assert.strictEqual(submitted, 2);
+    assert.match(ui.elements.calibration.textContent, /已完成/);
+    assert.ok(!dot);
+  }
+  console.log("ALL 34 JS VISION CAMERA LIFECYCLE TESTS PASSED!");
 }
 
 module.exports = { createEnvironment };

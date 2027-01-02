@@ -1895,6 +1895,81 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(api.playback.current["id"], first["id"])
                 self.assertEqual(api.controller.stats["audio_rx"], received)
 
+    async def test_upload_requested_during_rescan_survives_catalog_replacement(self):
+        api = self.web_server.pro_api
+        api.library.configure(str(self.songs))
+        (self.songs / "added.wav").touch()
+        upload = self.root / "new.wav"
+        sf.write(upload, np.zeros(160000), 16000)
+        entered, release = threading.Event(), threading.Event()
+        waiting = asyncio.Event()
+        wait = api._wait_for_library
+
+        def read_tags(_):
+            entered.set()
+            if not release.wait(8):
+                raise TimeoutError("metadata reader not released")
+            return {}
+
+        async def observe_upload():
+            waiting.set()
+            await wait()
+
+        with patch("music_library.read_tags", read_tags), \
+                patch.object(api, "_wait_for_library", observe_upload):
+            scan = asyncio.create_task(self.client.post("/api/pro/library", json={"action": "scan"}))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                job = asyncio.create_task(self.client.post("/api/pro/music-upload", data=upload.read_bytes()))
+                await asyncio.wait_for(waiting.wait(), 3)
+                self.assertFalse(api.music.running)
+            finally:
+                release.set()
+            self.assertEqual((await scan).status, 200)
+            self.assertEqual((await job).status, 200)
+        self.assertEqual(len(api.library.tracks), 2)
+        self.assertTrue(api.music.running)
+        self.assertEqual(len(api.music._full_pcm), 320000)
+        self.assertFalse(api.playback.queue)
+        self.assertIsNone(api.playback.current)
+
+    async def test_shutdown_cancels_manual_scan_before_publish(self):
+        api = self.web_server.pro_api
+        api.library.configure(str(self.songs))
+        initial = api.library.status()
+        settings = api.library.settings.read_bytes()
+        other = self.root / "other"
+        other.mkdir()
+        (other / "replacement.wav").touch()
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed_tags(_):
+            entered.set()
+            if not release.wait(8):
+                raise TimeoutError("metadata reader not released")
+            return {}
+
+        with patch("music_library.read_tags", delayed_tags):
+            job = asyncio.create_task(self.client.post(
+                "/api/pro/library", json={"action": "configure", "root": str(other)}
+            ))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                api.cancel_scans()
+                self.assertEqual((await asyncio.wait_for(job, 2)).status, 503)
+                self.assertTrue(api._scan_worker.is_alive())
+                # Stopping playback must not wait for a slow media file.
+                await asyncio.wait_for(asyncio.to_thread(api.playback.stop, False), 2)
+                with self.assertRaises(RuntimeError):
+                    self.web_server.check_reinit_allowed()
+            finally:
+                release.set()
+                await asyncio.gather(job, return_exceptions=True)
+                await asyncio.to_thread(api._scan_worker.join, 3)
+        self.assertFalse(api._scan_worker.is_alive())
+        self.assertEqual(initial, api.library.status())
+        self.assertEqual(settings, api.library.settings.read_bytes())
+
     async def test_folder_switch_keeps_old_state_only_on_failure(self):
         api = self.web_server.pro_api
         async def configure(folder):
