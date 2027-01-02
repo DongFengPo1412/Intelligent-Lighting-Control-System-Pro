@@ -190,8 +190,12 @@ def decode_av(raw):
         with av.open(source) as container:
             if not container.streams.audio:
                 raise ValueError("文件中没有音轨。")
+            stream = container.streams.audio[0]
+            # A partially written container may list a stream without a decoder.
+            if stream.codec_context is None:
+                raise ValueError("音频无法解码，请换一首歌或检查文件。")
             resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
-            for frame in container.decode(container.streams.audio[0]):
+            for frame in container.decode(stream):
                 for output in resampler.resample(frame):
                     count += output.samples
                     if count > 16000 * 1800:
@@ -200,7 +204,8 @@ def decode_av(raw):
             for output in resampler.resample(None):
                 count += output.samples
                 chunks.append(output.to_ndarray().astype("<i2").tobytes())
-    except (OSError, EOFError) as exc:
+    except (av.error.FFmpegError, OSError, EOFError) as exc:
+        # PyAV format errors may include the local file path.
         raise ValueError("音频无法解码，请换一首歌或检查文件。") from exc
     if not 0 < count <= 16000 * 1800:
         raise ValueError("Music duration outside limits")

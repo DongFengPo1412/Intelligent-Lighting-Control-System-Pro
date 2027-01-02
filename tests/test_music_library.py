@@ -19,7 +19,7 @@ import soundfile as sf
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pc-agent-vision"))
 from music_library import MusicLibrary, LibraryPlayback
 from music_commands import MusicCommands, parse_music_request
-from music_engine import MusicPlayer, decode_audio
+from music_engine import MusicPlayer, decode_audio, decode_av
 
 
 class Device:
@@ -1344,6 +1344,48 @@ class LibraryContracts(unittest.TestCase):
         self.assertEqual(len(self.device.played), 1)
         self.assertIsNone(self.queue.status()["music_attempt"])
 
+    def test_incomplete_metadata_falls_back_to_filename_for_this_track(self):
+        import av
+
+        path = self.music / "A - Partial.flac"
+        path.write_bytes(b"fLaC")
+        open_media = av.open
+
+        def read_media(name, *args, **kwargs):
+            if Path(name) == path:
+                raise av.error.EOFError(1, "Incomplete metadata", name)
+            return open_media(name, *args, **kwargs)
+
+        with patch.object(av, "open", side_effect=read_media):
+            result = self.library.scan()
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["count"], 5)
+        self.assertEqual(self.library.search("Partial")["items"][0]["artist"], "A")
+        self.assertEqual(self.library.search("晴天")["total"], 1)
+
+    def test_missing_decoder_is_rejected_before_resampling(self):
+        import av
+
+        stream = types.SimpleNamespace(codec_context=None)
+        with patch.object(av, "open") as open_media:
+            container = open_media.return_value.__enter__.return_value
+            container.streams.audio = [stream]
+            with self.assertRaisesRegex(ValueError, "无法解码"):
+                decode_av(b"partial recording")
+            container.decode.assert_not_called()
+
+    def test_undecodable_track_does_not_expose_path_on_auto_advance(self):
+        first, second = self.library.tracks[:2]
+        self.library.path(second["id"]).write_bytes(b"RIFF")
+        self.queue.play(first["id"])
+        self.wait_idle()
+        self.assertIn("自动切歌失败", self.queue.error)
+        self.assertNotIn(self.root.name, self.queue.error)
+        self.assertIn("无法解码", self.queue.error)
+        self.assertEqual(self.queue.current["id"], first["id"])
+        self.assertEqual(len(self.device.played), 1)
+        self.assertIsNone(self.queue.status()["music_attempt"])
+
     def test_local_files_do_not_have_the_upload_byte_limit(self):
         track = self.library.tracks[0]
         path = self.library.path(track["id"])
@@ -1819,6 +1861,39 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.playback.current["id"], first["id"])
         self.assertTrue(api.music.paused)
         self.assertEqual(api.music.position, 2.5)
+
+    async def test_broken_audio_reports_decode_error_without_changing_paused_track(self):
+        api = self.web_server.pro_api
+        good = self.songs / "A - Original.wav"
+        broken = self.songs / "B - Broken.wav"
+        sf.write(good, np.zeros(160000), 16000)
+        broken.write_bytes(b"")
+        api.library.configure(str(self.songs))
+        first, second = api.library.tracks[:2]
+        self.assertEqual((first["title"], second["title"]), ("Original", "Broken"))
+        await asyncio.to_thread(api.playback.play, first["id"])
+        await asyncio.to_thread(api.playback.pause)
+        await asyncio.to_thread(api.playback.seek, 3.125)
+        pcm, attempt = api.music._full_pcm, api.music.cancel
+        received = api.controller.stats["audio_rx"]
+
+        for endpoint, body, status, field in (
+            ("pro/music", {"track_id": second["id"]}, 400, "error"),
+            ("pro/music", {"action": "next"}, 400, "error"),
+            ("chat", {"message": "播放Broken"}, 200, "reply"),
+        ):
+            with self.subTest(body=body):
+                response = await self.client.post("/api/" + endpoint, json=body)
+                self.assertEqual(response.status, status)
+                message = (await response.json())[field]
+                self.assertNotIn(self.root.name, message)
+                self.assertIn("无法解码", message)
+                self.assertIs(api.music._full_pcm, pcm)
+                self.assertIs(api.music.cancel, attempt)
+                self.assertTrue(api.music.paused)
+                self.assertEqual(api.music.position, 3.125)
+                self.assertEqual(api.playback.current["id"], first["id"])
+                self.assertEqual(api.controller.stats["audio_rx"], received)
 
     async def test_folder_switch_keeps_old_state_only_on_failure(self):
         api = self.web_server.pro_api

@@ -84,13 +84,17 @@ def safe_directory(path, root):
 def read_tags(path):
     try:
         import av
+    except (ImportError, OSError):
+        return {}
 
+    try:
         with av.open(str(path)) as container:
             return {
                 key: str(container.metadata.get(key, "")).strip()[:500]
                 for key in ("title", "artist")
             }
-    except (ImportError, OSError, ValueError):
+    except (av.error.FFmpegError, OSError, EOFError, ValueError):
+        # Incomplete metadata must not prevent indexing the rest of the folder.
         return {}
 
 
