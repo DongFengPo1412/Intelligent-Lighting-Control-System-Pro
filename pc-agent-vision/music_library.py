@@ -26,6 +26,10 @@ from turn_scope import check_command, pending_command
 EXTENSIONS = {".mp3", ".flac", ".wav", ".ogg", ".opus", ".m4a", ".aac"}
 
 
+class TrackUnavailable(OSError):
+    """A catalog entry can disappear between scanning and playback."""
+
+
 def normalized(text):
     return "".join(
         c for c in unicodedata.normalize("NFKC", str(text)).casefold() if c.isalnum()
@@ -114,8 +118,8 @@ class MusicLibrary:
                 self.root = json.loads(self.settings.read_text(encoding="utf-8")).get(
                     "root", ""
                 )
-            except (OSError, ValueError, AttributeError) as exc:
-                self.error = str(exc)
+            except (OSError, ValueError, AttributeError):
+                self.error = "无法读取曲库设置，请重新选择音乐文件夹。"
 
     def configure(self, root):
         if (
@@ -236,10 +240,15 @@ class MusicLibrary:
                 except OSError:
                     pass  # The in-memory catalog remains usable without caching.
         except (OSError, ValueError) as exc:
+            # The scan status also reaches the web UI. Keep OS paths out of errors.
+            message = (
+                "请检查曲库目录和读写权限后重新扫描。"
+                if isinstance(exc, OSError) else str(exc)
+            )
             if new_root is not None:
-                raise ValueError(f"无法切换曲库：{exc}") from exc
+                raise ValueError(f"无法切换曲库：{message}") from exc
             with self.lock:
-                self.error = str(exc)
+                self.error = message
         finally:
             with self.lock:
                 self.scanning = False
@@ -372,11 +381,13 @@ class MusicLibrary:
             root = self.root
         if path is None:
             raise ValueError("曲目不存在，请刷新曲库后重新选择。")
-        resolved = path.resolve(strict=True)
-        if (
-            not resolved.is_relative_to(Path(root).resolve(strict=True))
-            or not resolved.is_file()
-        ):
+        try:
+            resolved = path.resolve(strict=True)
+            folder = Path(root).resolve(strict=True)
+            available = resolved.is_relative_to(folder) and resolved.is_file()
+        except OSError as exc:
+            raise TrackUnavailable("无法读取曲目文件，请检查文件后重新扫描曲库。") from exc
+        if not available:
             raise ValueError("歌曲已移出曲库，请重新扫描。")
         return resolved
 

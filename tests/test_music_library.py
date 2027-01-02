@@ -1304,6 +1304,46 @@ class LibraryContracts(unittest.TestCase):
             self.queue.play(track["id"])
         self.assertFalse(self.player.running)
 
+    def test_scan_io_errors_keep_the_catalog_and_omit_system_paths(self):
+        before = self.library.status()
+        failure = PermissionError(13, "denied", str(self.settings))
+        with patch.dict(os.environ, {"KURISU_MUSIC_DIR": ""}), \
+                patch.object(Path, "read_text", side_effect=failure):
+            restored = MusicLibrary(self.settings)
+        self.assertIn("曲库设置", restored.error)
+        self.assertNotIn(self.root.name, restored.error)
+        with patch.object(self.library, "_save_root", side_effect=failure):
+            with self.assertRaises(ValueError) as refused:
+                self.library.configure(str(self.root))
+        self.assertNotIn(self.root.name, str(refused.exception))
+        self.assertEqual(self.library.status(), before)
+
+        offline = self.root / "offline"
+        self.music.rename(offline)
+        try:
+            state = self.library.scan()
+            self.assertIn("重新扫描", state["error"])
+            self.assertNotIn(self.root.name, state["error"])
+            self.assertFalse(state["scanning"])
+            self.assertEqual(state["catalog_revision"], before["catalog_revision"])
+            self.assertEqual(state["count"], before["count"])
+        finally:
+            offline.rename(self.music)
+        self.assertIsNone(self.library.scan()["error"])
+
+    def test_automatic_advance_reports_a_missing_file_without_its_path(self):
+        first, second = self.library.tracks[:2]
+        path = self.library.path(second["id"])
+        path.rename(self.root / "retained-next.wav")
+        self.queue.play(first["id"])
+        self.wait_idle()
+        self.assertIn("自动切歌失败", self.queue.error)
+        self.assertIn("重新扫描", self.queue.error)
+        self.assertNotIn(self.root.name, self.queue.error)
+        self.assertEqual(self.queue.current["id"], first["id"])
+        self.assertEqual(len(self.device.played), 1)
+        self.assertIsNone(self.queue.status()["music_attempt"])
+
     def test_local_files_do_not_have_the_upload_byte_limit(self):
         track = self.library.tracks[0]
         path = self.library.path(track["id"])
@@ -1743,6 +1783,42 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((page["total"], page["count"], len(page["items"])), (1, 1, 1))
         fresh = await (await self.client.get("/api/pro/library")).json()
         self.assertEqual((fresh["count"], fresh["items"]), (0, []))
+
+    async def test_removed_song_rejects_selection_and_keeps_the_paused_source(self):
+        api = self.web_server.pro_api
+        original = self.songs / "A - Original.wav"
+        moved = self.songs / "B - Missing.wav"
+        sf.write(original, np.zeros(160000), 16000)
+        sf.write(moved, np.zeros(32000), 16000)
+        api.library.configure(str(self.songs))
+        first, missing = api.library.tracks[:2]
+        self.assertEqual((first["title"], missing["title"]), ("Original", "Missing"))
+        await asyncio.to_thread(api.playback.play, first["id"])
+        await asyncio.to_thread(api.playback.pause)
+        await asyncio.to_thread(api.playback.seek, 2.5)
+        pcm = api.music._full_pcm
+        token = api.music.cancel
+        samples = api.controller.stats["audio_rx"]
+        moved.rename(self.root / "retained.wav")
+
+        for body in ({"track_id": missing["id"]}, {"action": "next"}, {"query": "Missing"}):
+            with self.subTest(body=body):
+                response = await self.client.post("/api/pro/music", json=body)
+                self.assertEqual(response.status, 400)
+                message = (await response.json())["error"]
+                self.assertIn("重新扫描", message)
+                self.assertNotIn(self.root.name, message)
+        chat = await self.client.post("/api/chat", json={"message": "播放Missing"})
+        self.assertEqual(chat.status, 200)
+        reply = (await chat.json())["reply"]
+        self.assertIn("重新扫描", reply)
+        self.assertNotIn(self.root.name, reply)
+        self.assertIs(api.music._full_pcm, pcm)
+        self.assertIs(api.music.cancel, token)
+        self.assertEqual(api.controller.stats["audio_rx"], samples)
+        self.assertEqual(api.playback.current["id"], first["id"])
+        self.assertTrue(api.music.paused)
+        self.assertEqual(api.music.position, 2.5)
 
     async def test_folder_switch_keeps_old_state_only_on_failure(self):
         api = self.web_server.pro_api

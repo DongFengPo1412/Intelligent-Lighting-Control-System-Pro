@@ -13,7 +13,7 @@ from mcp_server import McpSession
 from memory_store import MemoryCleared, memory_job
 from multimodal_hub import MultimodalHub
 from music_engine import MusicPlayer
-from music_library import MusicLibrary, LibraryPlayback
+from music_library import MusicLibrary, LibraryPlayback, TrackUnavailable
 from music_commands import MusicCommands
 from pro_paths import data_dir, cache_dir
 
@@ -471,7 +471,7 @@ class ProApi:
             return web.json_response(result)
         except MemoryCleared:
             return web.json_response({"error": "memory_cleared"}, status=409)
-        except (KeyError, ValueError, TypeError, RuntimeError) as exc:
+        except (KeyError, ValueError, TypeError, RuntimeError, TrackUnavailable) as exc:
             return web.json_response({"error": str(exc)}, status=400)
         except ConnectionError as exc:
             return web.json_response({"error": str(exc)}, status=503)
