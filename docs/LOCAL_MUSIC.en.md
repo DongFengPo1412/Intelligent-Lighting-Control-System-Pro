@@ -18,6 +18,8 @@ Text chat checks intent before interrupting playback. `下一首？`, `暂停一
 
 A successful library switch or rescan clears the previous queue, choices and decoded audio. The web player checks `catalog_revision` and reloads the first page with the same search terms even when the track count stays the same. Refreshing without a configured folder prompts for one and preserves any temporary upload and pause position. Invalid folders and failed scans leave the previous library and playback state intact.
 
+If the selected file has moved or is inaccessible, the playback API returns HTTP 400 and prompts you to check the file and rescan. Chat and automatic track changes report the same issue without showing the file path. You can resume a paused track before rescanning.
+
 A lookup that finishes after a catalog or candidate change, a manual stop, pause, resume, seek or source change cannot replace newer choices or start the old track. Automatic advance preserves numbered choices. Invalid seeks leave automatic advance intact. Resuming after a paused seek to the end uses the clamped position. Both manual and automatic skips retain the current music visualization.
 
 The web selector reads `visual_fluid` from the player to show the halo (30) or spectrum (15). It stays locked during pause. The player requests a music mode only after the worker starts. Auto-advance and repeat send no mode command. An active countdown continues even if a phone started it directly or the PC missed the board’s acknowledgement. If the player still controls the display, it checks the current frame on completion or stop. It retries a busy read for up to one second and restores the pet (17) only after confirming a music mode.
