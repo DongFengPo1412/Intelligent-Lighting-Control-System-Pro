@@ -221,11 +221,13 @@ class MusicCommands:
                     speak=not self.playback.player.running,
                 )
             if action == "choose":
-                choices = self.playback.candidates
+                with self.playback.state:
+                    ticket = self._ticket()
+                    choices = self.playback.candidates
                 number = request["number"]
                 if not 1 <= number <= len(choices):
                     return self.reply("请先点歌，再按列出的候选编号选择。")
-                return self.started(self.playback.play(choices[number - 1]["id"]))
+                return self._play_match(ticket, choices[number - 1])
             return self.select(request["query"], request.get("collection", False))
         except CommandCancelled:
             raise
@@ -235,6 +237,8 @@ class MusicCommands:
     def select(self, query, collection=False):
         if not isinstance(query, str) or len(query) > 300:
             raise ValueError("点歌内容无效。")
+        check_command()
+        ticket = self._ticket()
         if self.library.scanning:
             return self.reply("曲库正在扫描，请稍后再点歌。")
         matches = (
@@ -253,8 +257,8 @@ class MusicCommands:
                 if top["strong_match"] and distinct:
                     matches = [top]
                 else:
-                    check_command()
-                    self.playback.candidates = suggestions
+                    if not self._publish_choices(ticket, suggestions):
+                        return self._expired()
                     return self.reply(
                         "可能是以下歌曲，请说“播放第几首”确认：\n"
                         + "\n".join(
@@ -275,7 +279,7 @@ class MusicCommands:
                 if self.playback.order == "shuffle"
                 else matches[0]
             )
-            return self.started(self.playback.play(selected["id"], scope=query))
+            return self._play_match(ticket, selected, query)
         words = "".join(search_words(query))
         def _clean_title(title):
             return re.sub(r"[（(](?:标清|高清|超清|原版|伴奏|Live|live|MV|mv)[）)]", "", str(title)).strip()
@@ -290,17 +294,43 @@ class MusicCommands:
         if len(exact) == 1:
             matches = exact
         if len(matches) == 1:
-            return self.started(self.playback.play(matches[0]["id"]))
-        check_command()
-        self.playback.candidates = matches[:10]
+            return self._play_match(ticket, matches[0])
+        options = matches[:10]
+        if not self._publish_choices(ticket, options):
+            return self._expired()
         lines = [
-            f"{i + 1}. {self.label(t)}" for i, t in enumerate(self.playback.candidates)
+            f"{i + 1}. {self.label(t)}" for i, t in enumerate(options)
         ]
         return self.reply(
             f"找到 {len(matches)} 首匹配歌曲，请说“播放第几首”，或补充歌手、版本：\n"
             + "\n".join(lines),
             spoken_reply="找到多首匹配歌曲，请看网页候选编号，或补充歌手和版本。\n複数の曲が見つかったわ。画面の番号を選ぶか、歌手やバージョンを教えてね。",
         )
+
+    def _ticket(self):
+        # Ranking and phonetic matching can outlive a successful rescan
+        # or a manual command. Recheck under the queue lock before commit.
+        return self.library.catalog_revision, self.playback.selection_epoch
+
+    def _expired(self):
+        return self.reply("曲库或播放状态已更新，请重新点歌。", speak=False, error=True)
+
+    def _publish_choices(self, ticket, options):
+        with self.playback.operations, self.playback.state:
+            check_command()
+            if ticket != self._ticket():
+                return False
+            self.playback.selection_epoch += 1
+            self.playback.candidates = options
+            return True
+
+    def _play_match(self, ticket, track, scope=""):
+        with self.playback.operations:
+            check_command()
+            if ticket != self._ticket():
+                return self._expired()
+            result = self.playback.play(track["id"], scope=scope)
+        return self.started(result)
 
     @staticmethod
     def label(track):

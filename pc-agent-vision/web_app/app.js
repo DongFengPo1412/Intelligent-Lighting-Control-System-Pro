@@ -880,6 +880,17 @@
         : "可通过网页选歌或发送文字指令。";
     if (m.transitioning) return;
     const l = m.library || {};
+    if (l.catalog_revision && l.catalog_revision !== state.catalogRevision) {
+      // Another client may have rescanned the same directory. Retire both
+      // the visible rows and any search still returning the previous page.
+      state.catalogRevision = l.catalog_revision;
+      state.libraryRequest++;
+      state.libraryOffset = 0;
+      libraryDirty = true;
+      $("libraryTracks").replaceChildren();
+      $("libraryPageState").textContent = "正在更新曲目…";
+      $("libraryPreviousPage").disabled = $("libraryNextPage").disabled = true;
+    }
     $("libraryCount").textContent = l.count ?? "—";
     $("librarySettingsCount").textContent = l.root
       ? `${l.count || 0} 首`
@@ -917,6 +928,13 @@
       "GET",
     );
     if (serial !== state.libraryRequest) return;
+    if (offset && (r.catalog_revision !== state.catalogRevision || offset >= r.total)) {
+      state.libraryOffset = 0;
+      libraryDirty = true;
+      $("libraryTracks").replaceChildren();
+      return loadLibrary();
+    }
+    state.catalogRevision = r.catalog_revision;
     state.libraryTotal = r.total;
     libraryDirty = !!r.scanning;
     $("libraryTracks").replaceChildren();

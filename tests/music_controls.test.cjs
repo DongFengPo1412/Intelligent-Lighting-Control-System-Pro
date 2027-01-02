@@ -134,3 +134,63 @@ test("pointer cancellation restores the committed value and sends no seek", asyn
   assert.equal(calls.length, 0);
   assert.equal(messages.length, 0);
 });
+
+test("a published catalog change retires the old page, even at equal counts", async () => {
+  const {context, state} = panel();
+  const snapshot = revision => ({library: {catalog_revision: revision, count: 35}});
+  let cleared = 0;
+  context.$("libraryTracks").replaceChildren = () => cleared++;
+  state.libraryRequest = 3;
+  state.libraryOffset = 30;
+  state.libraryQuery = "abc";
+  state.catalogRevision = "A";
+  context.updateMusic(snapshot("A"));
+  assert.equal(context.libraryDirty, false);
+  assert.equal(state.libraryOffset, 30);
+  context.updateMusic({transitioning: true, library: {}});
+  assert.equal(context.libraryDirty, false);
+  context.updateMusic(snapshot("B"));
+  assert.equal(context.libraryDirty, true);
+  assert.equal(state.libraryOffset, 0);
+  assert.equal(state.libraryQuery, "abc");
+  assert.equal(state.libraryRequest, 4);
+  assert.equal(cleared, 1);
+  context.libraryDirty = false;
+  context.updateMusic(snapshot("B"));
+  assert.equal(context.libraryDirty, false);
+});
+
+test("a late response cannot repopulate a retired page or keep an old offset", async () => {
+  const {context, state} = panel();
+  const table = context.$("libraryTracks");
+  let rows = [], release;
+  table.replaceChildren = () => { rows = []; };
+  table.append = node => rows.push(node);
+  context.document.createElement = () => ({dataset: {}, append() {}, setAttribute() {},
+    classList: {toggle() {}}});
+  context.URLSearchParams = URLSearchParams;
+  vm.runInNewContext(app.slice(app.indexOf("async function loadLibrary("),
+    app.indexOf('$("librarySearchForm").onsubmit')), context);
+  Object.assign(state, {catalogRevision: "A", libraryOffset: 30, libraryQuery: "Song", libraryRequest: 0});
+  context.api = () => new Promise(resolve => { release = resolve; });
+  const pending = context.loadLibrary();
+  context.updateMusic({library: {count: 1, catalog_revision: "B"}});
+  release({catalog_revision: "A", count: 40, items: [{id: "old"}]});
+  await pending;
+  assert.equal(rows.length, 0);
+  assert.equal(state.catalogRevision, "B");
+  // A page request can learn of a switch before the next status poll.
+  state.libraryOffset = 30;
+  const offsets = [];
+  context.api = async path => {
+    const q = new URL(path, "http://localhost/").searchParams;
+    offsets.push(q.get("offset"));
+    assert.equal(q.get("q"), "Song");
+    return {catalog_revision: "C", count: 1, total: 1,
+      items: q.get("offset") === "0" ? [{id: "new", title: "Song"}] : []};
+  };
+  await context.loadLibrary();
+  assert.deepEqual(offsets, ["30", "0"]);
+  assert.equal(rows[0].dataset.track, "new");
+  assert.equal(context.$("libraryPageState").textContent, "匹配 1 首 · 1–1");
+});

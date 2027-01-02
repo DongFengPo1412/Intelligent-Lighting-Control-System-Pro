@@ -478,6 +478,66 @@ class LibraryContracts(unittest.TestCase):
         self.assertLess(self.device.peaks[0], 0.026)
         self.assertGreater(max(self.device.energies), 0.25)
 
+    def test_delayed_lookup_cannot_undo_manual_playback_changes(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        for action in ("stop", "pause", "seek", "resume", "upload", "options", "invalid"):
+            with self.subTest(action=action), ThreadPoolExecutor(1) as pool:
+                self.queue.stop()
+                self.player._full_pcm = bytes(64000)
+                self.player.duration = 2
+                self.player.paused = True
+                entered, release = threading.Event(), threading.Event()
+                original = self.library.all_matches
+
+                def delayed(query, **kwargs):
+                    result = original(query, **kwargs)
+                    if query == "晴天":
+                        entered.set()
+                        if not release.wait(5):
+                            raise TimeoutError("pending title")
+                    return result
+
+                with patch.object(self.library, "all_matches", delayed), \
+                        patch.object(self.player, "play_file") as play:
+                    task = pool.submit(self.commands.handle, "播放晴天")
+                    try:
+                        self.assertTrue(entered.wait(3))
+                        if action == "options":
+                            self.queue.set_options(repeat="all")
+                        elif action == "invalid":
+                            with self.assertRaises(ValueError):
+                                self.queue.seek(-1)
+                        elif action == "seek":
+                            self.queue.seek(1)
+                        elif action == "upload":
+                            with patch.object(self.player, "play"):
+                                self.queue.play_upload(b"audio", True)
+                        elif action == "resume":
+                            with patch.object(self.player, "resume"):
+                                self.queue.resume()
+                        else:
+                            getattr(self.queue, action)()
+                    finally:
+                        release.set()
+                    reply = task.result(3)
+                    expired = action not in ("options", "invalid")
+                    self.assertEqual(reply["error"], expired)
+                    self.assertEqual(play.call_count, 0 if expired else 1)
+
+    def test_stale_suggestion_cannot_overwrite_another_selection(self):
+        old = self.library.all_matches("周杰伦")
+
+        def suggest(query):
+            self.commands.handle("播放同名")
+            return [dict(song, strong_match=False, match_score=0.8) for song in old]
+
+        with patch.object(self.library, "suggest", suggest):
+            reply = self.commands.select("unknown")
+        self.assertTrue(reply["error"])
+        self.assertEqual([t["title"] for t in self.queue.candidates], ["同名", "同名"])
+        self.assertFalse(self.device.played)
+
     def test_duplicate_title_clarifies_and_spoken_choice_selects_exact_id(self):
         result = self.commands.handle("播放同名")
         self.assertIn("2 首", result["reply"])
@@ -1574,6 +1634,115 @@ class MusicLibraryApi(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(api.playback.current["id"], track_id)
             finally:
                 await self.client.post("/api/pro/music", json={"stop": True})
+
+    async def test_catalog_handoff_retires_late_matches_and_preserves_new_choice(self):
+        api = self.web_server.pro_api
+        other = self.root / "other"
+        other.mkdir()
+        for singer in ("A", "B"):
+            sf.write(self.songs / f"{singer} - Old.wav", np.zeros(3200), 16000)
+            sf.write(other / f"{singer} - New.wav", np.zeros(32000), 16000)
+
+        async def configure(folder):
+            return await self.client.post(
+                "/api/pro/library", json={"action": "configure", "root": str(folder)}
+            )
+
+        for switch in (True, False):
+            with self.subTest(switch=switch):
+                self.assertEqual((await configure(self.songs)).status, 200)
+                entered, release = threading.Event(), threading.Event()
+                original = api.library.all_matches
+
+                def delayed(query):
+                    result = original(query)
+                    if query == "Old":
+                        entered.set()
+                        if not release.wait(5):
+                            raise TimeoutError("selection held")
+                    return result
+
+                with patch.object(api.library, "all_matches", delayed):
+                    pending = asyncio.create_task(asyncio.to_thread(api.music_commands.select, "Old"))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                        folder = other if switch else self.root / "missing"
+                        self.assertEqual((await configure(folder)).status, 200 if switch else 400)
+                        if switch:
+                            response = await self.client.post("/api/pro/music", json={"query": "New"})
+                            self.assertIn("B - New", (await response.json())["reply"])
+                    finally:
+                        release.set()
+                    reply = await pending
+                self.assertEqual(reply["error"], switch)
+                choices = api.playback.status()["candidates"]
+                title = "New" if switch else "Old"
+                self.assertEqual([t["title"] for t in choices], [title, title])
+                self.assertFalse(api.music.running)
+                selected = api.music_commands.handle("播放第2首")
+                self.assertFalse(selected["error"])
+                self.assertEqual(api.playback.current["id"], choices[1]["id"])
+                self.assertFalse(api.playback.candidates)
+
+    async def test_listing_revision_only_changes_on_publication(self):
+        async def listing():
+            return await (await self.client.get("/api/pro/library")).json()
+
+        await self.client.post("/api/pro/library", json={"action": "configure", "root": str(self.songs)})
+        old = await listing()
+        status = await (await self.client.get("/api/pro/status")).json()
+        self.assertEqual(old["catalog_revision"], status["music"]["library"]["catalog_revision"])
+        self.assertEqual(old["total"], 1)
+        failed = await self.client.post(
+            "/api/pro/library", json={"action": "configure", "root": str(self.root / "missing")}
+        )
+        self.assertEqual(failed.status, 400)
+        self.assertEqual((await listing())["catalog_revision"], old["catalog_revision"])
+        next(self.songs.glob("*.wav")).rename(self.songs / "New.wav")
+        await self.client.post("/api/pro/library", json={"action": "scan"})
+        fresh = await listing()
+        self.assertNotEqual(old["catalog_revision"], fresh["catalog_revision"])
+        self.assertEqual((fresh["count"], fresh["items"][0]["title"]), (1, "New"))
+
+    async def test_rescan_without_root_keeps_temporary_audio(self):
+        api = self.web_server.pro_api
+        self.assertFalse(api.library.root)
+        sf.write(self.songs / "upload.wav", np.zeros(64000), 16000)
+        response = await self.client.post(
+            "/api/pro/music-upload", data=(self.songs / "upload.wav").read_bytes()
+        )
+        self.assertEqual(response.status, 200)
+        await asyncio.to_thread(api.playback.pause)
+        api.playback.seek(1.25)
+        before = api.music._full_pcm
+        result = await self.client.post("/api/pro/library", json={"action": "scan"})
+        self.assertEqual(result.status, 400)
+        self.assertIn("曲库", (await result.json())["error"])
+        self.assertFalse(api.library.scanning)
+        self.assertIs(api.music._full_pcm, before)
+        self.assertTrue(api.music.paused)
+        self.assertEqual(api.music.position, 1.25)
+
+    async def test_catalog_snapshot_during_refresh(self):
+        api = self.web_server.pro_api
+        api.library.configure(str(self.songs))
+        old = api.library.status()
+        other = self.root / "empty"
+        other.mkdir()
+        ranked = api.library.ranked_matches
+
+        def refresh(*args, **kwargs):
+            matches = ranked(*args, **kwargs)
+            api.library.configure(str(other))
+            return matches
+
+        with patch.object(api.library, "ranked_matches", refresh):
+            page = await (await self.client.get("/api/pro/library")).json()
+        self.assertEqual(page["catalog_revision"], old["catalog_revision"])
+        self.assertEqual(page["root"], old["root"])
+        self.assertEqual((page["total"], page["count"], len(page["items"])), (1, 1, 1))
+        fresh = await (await self.client.get("/api/pro/library")).json()
+        self.assertEqual((fresh["count"], fresh["items"]), (0, []))
 
     async def test_folder_switch_keeps_old_state_only_on_failure(self):
         api = self.web_server.pro_api

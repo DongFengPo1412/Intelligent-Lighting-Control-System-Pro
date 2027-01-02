@@ -164,12 +164,13 @@ class ProApi:
             if action == "memory" and request.method == "GET":
                 return web.json_response(self.agent.memory.list())
             if action == "library" and request.method == "GET":
-                result = self.library.search(
+                result = await asyncio.to_thread(
+                    self.library.search,
                     request.query.get("q", ""),
                     int(request.query.get("offset", 0)),
                     int(request.query.get("limit", 30)),
                 )
-                return web.json_response(dict(**self.library.status(), **result))
+                return web.json_response(result)
             data = await request.json()
             if not isinstance(data, dict):
                 raise ValueError("JSON object required")

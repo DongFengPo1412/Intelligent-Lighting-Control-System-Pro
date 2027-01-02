@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 
 from turn_scope import check_command, pending_command
 
@@ -94,6 +95,7 @@ class MusicLibrary:
         self.settings = Path(settings)
         self.root = os.environ.get("KURISU_MUSIC_DIR", "")
         self.tracks = []
+        self.catalog_revision = uuid.uuid4().hex
         self._paths = {}
         self.lock = threading.RLock()
         self.error = None
@@ -144,11 +146,11 @@ class MusicLibrary:
         with self.lock:
             if self.scanning:
                 raise ValueError("曲库正在扫描，请稍后再试。")
-            self.scanning = True
             root = self.root if new_root is None else new_root
-        try:
             if not root:
-                return self.status()
+                raise ValueError("请先设置曲库文件夹。")
+            self.scanning = True
+        try:
             folder = Path(root).resolve(strict=True)
             if not folder.is_dir():
                 raise ValueError("曲库目录不可用，请检查磁盘连接。")
@@ -223,6 +225,8 @@ class MusicLibrary:
                     self.root = root
                 self.tracks, self._paths, self.error = tracks, paths, None
                 self._tags = tags_cache
+                # Same path and count can still mean different files, even after restart.
+                self.catalog_revision = uuid.uuid4().hex
             if self.tag_cache:
                 try:
                     self.tag_cache.parent.mkdir(parents=True, exist_ok=True)
@@ -246,6 +250,7 @@ class MusicLibrary:
             return dict(
                 root=self.root,
                 count=len(self.tracks),
+                catalog_revision=self.catalog_revision,
                 scanning=self.scanning,
                 error=self.error,
             )
@@ -260,18 +265,23 @@ class MusicLibrary:
             or not 1 <= limit <= 100
         ):
             raise ValueError("分页参数无效。")
-        matches = self.ranked_matches(query)
+        # A scan replaces the list, never mutates it. Rank this snapshot
+        # outside the lock and return its own metadata, even during a rescan.
+        with self.lock:
+            tracks, catalog = self.tracks, self.status()
+        matches = self.ranked_matches(query, tracks=tracks)
         return dict(
+            **catalog,
             total=len(matches),
             items=matches[offset : offset + limit],
             offset=offset,
             limit=limit,
         )
 
-    def ranked_matches(self, query=""):
+    def ranked_matches(self, query="", *, tracks=None):
         """The web results and sequential queue use one order before pagination."""
         words = search_words(query)
-        matches = self.all_matches(query)
+        matches = self.all_matches(query, tracks=tracks)
         whole = "".join(words)
         if whole:
             matches.sort(
@@ -283,26 +293,28 @@ class MusicLibrary:
             )
         return matches
 
-    def all_matches(self, query=""):
+    def all_matches(self, query="", *, tracks=None):
         words = search_words(query)
-        with self.lock:
-            matches = [
-                dict(t)
-                for t in self.tracks
-                if all(w in normalized(t["artist"] + t["title"]) for w in words)
-            ]
-            if (
-                matches
-                or not re.search(r"[\u4e00-\u9fff]", query)
-                or sum(map(len, words)) < 2
-            ):
-                return matches
-            sounds = [pronunciation(w) for w in words]
-            return [
-                dict(t)
-                for t in self.tracks
-                if all(w in pronunciation(t["artist"] + t["title"]) for w in sounds)
-            ]
+        if tracks is None:
+            with self.lock:
+                tracks = self.tracks
+        matches = [
+            dict(t)
+            for t in tracks
+            if all(w in normalized(t["artist"] + t["title"]) for w in words)
+        ]
+        if (
+            matches
+            or not re.search(r"[\u4e00-\u9fff]", query)
+            or sum(map(len, words)) < 2
+        ):
+            return matches
+        sounds = [pronunciation(w) for w in words]
+        return [
+            dict(t)
+            for t in tracks
+            if all(w in pronunciation(t["artist"] + t["title"]) for w in sounds)
+        ]
 
     def speech_hints(self):
         with self.lock:
@@ -386,6 +398,8 @@ class LibraryPlayback:
         self._stop_epoch = 0
         self.error = None
         self.candidates = []
+        # Unlike the end watcher, pending lookups survive automatic advance.
+        self.selection_epoch = 0
 
     def _seek_token(self):
         player = self.player
@@ -492,6 +506,7 @@ class LibraryPlayback:
             self.error = None
             # A song can end while the listener is choosing among matches.
             if not automatic:
+                self.selection_epoch += 1
                 self.candidates = []
         self._watch_end()
 
@@ -566,7 +581,15 @@ class LibraryPlayback:
     def pause(self):
         with self.operations:
             check_command()
-            if self.player.pause() is None:
+            try:
+                paused = self.player.pause()
+            except ConnectionError:
+                # A local pause already took effect even if the ACK is pending.
+                if self.player.stop_pending:
+                    self.selection_epoch += 1
+                raise
+            self.selection_epoch += 1
+            if paused is None:
                 self._restore_display()
                 raise ValueError("音乐已停止，无法暂停。")
             self.generation += 1
@@ -585,6 +608,7 @@ class LibraryPlayback:
             self.player.resume()
             with self.state:
                 self.generation += 1
+                self.selection_epoch += 1
                 self.error = None
             self._watch_end()
             return self.status()
@@ -599,6 +623,7 @@ class LibraryPlayback:
             self.player.seek(position_seconds)
             with self.state:
                 self.generation += 1
+                self.selection_epoch += 1
                 self.error = None
             if was_running:
                 self._watch_end()
@@ -623,6 +648,7 @@ class LibraryPlayback:
                         return self.status()
                 self.generation += 1
                 self._stop_epoch += 1
+                self.selection_epoch += 1
                 # Once committed, finish draining and checking the device ACK
                 # even if the requesting turn is replaced during the join.
                 with pending_command(None):
@@ -634,6 +660,7 @@ class LibraryPlayback:
     def _clear_queue(self):
         with self.state:
             self.generation += 1
+            self.selection_epoch += 1
             self.current, self.queue, self.cursor = None, [], -1
             self.sequential = []
             self.error, self.candidates = None, []
